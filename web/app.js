@@ -42,7 +42,7 @@ export function status(text, cls = '', ms = 0) {
 const voice = new Voice(api, { status, toast });
 const view = new DocView($('doc'), {
 	extraStyle: SCENE_STYLE + POINTER_STYLE,
-	onFocus: () => updateChip(),
+	onFocus: (b, source) => { updateChip(); for (const x of app.extensions) x.onFocus?.(b, source); },
 	onSelection: () => updateChip(),
 	onScroll: () => { scheduleChip(); for (const x of app.extensions) x.onScroll?.(); },
 	onManualScroll: () => { for (const x of app.extensions) x.onManualScroll?.(); },
@@ -55,7 +55,7 @@ const view = new DocView($('doc'), {
 	onReady: () => {},
 });
 const pointer = new Pointer(view, { speak: text => voice.speak({ text }), avoid: () => gazeAvoid() });
-Object.assign(app, { view, voice, pointer, api, getJson, postJson, toast, status, store, refreshFocus: () => scheduleChip(), talking: () => talk.recording });
+Object.assign(app, { view, voice, pointer, api, getJson, postJson, toast, status, store, ask, refreshFocus: () => scheduleChip(), talking: () => talk.recording });
 
 function gazeAvoid() {
 	const g = app.gaze; if (!g || Date.now() - g.t > 1500 || !g.inDoc) return [];
@@ -83,7 +83,14 @@ function updateChip() {
  * ask() - send a question about the current focus.
  * @question: text.  @o: {spoken, deep, focus} - focus overrides pickFocus().
  */
-export async function ask(question, o = {}) {
+export /** askExtras() - what extensions add to a question. Their `extra` lists ({name, text}) are joined; other keys are merged. */
+function askExtras() {
+	const out = {}, extra = [];
+	for (const x of app.extensions) { let r; try { r = x.onAsk?.(); } catch (e) { console.warn('plugin onAsk failed', e); } if (!r) continue; if (Array.isArray(r.extra)) extra.push(...r.extra); delete r.extra; Object.assign(out, r); }
+	if (extra.length) out.extra = extra;
+	return out;
+}
+async function ask(question, o = {}) {
 	question = String(question || '').trim();
 	if (!question || !app.doc) return;
 	const f = o.focus || view.pickFocus(app.gaze);
@@ -103,6 +110,7 @@ export async function ask(question, o = {}) {
 			selection: sel && !sel.isCollapsed ? sel.toString().slice(0, 1500) : '',
 			nearby: ctx.nearby, position: ctx.position, edits: ctx.edits,
 			model: app.settings.model, effort: o.deep ? 'high' : app.settings.effort,
+			...askExtras(),          // e.g. what the workspace shows
 		});
 	} catch (err) { endTurn(turn, { ok: false, error: String(err.message) }); }
 }
@@ -238,7 +246,8 @@ $('home').addEventListener('click', showWelcome);
 
 // ---------------------------------------------------------------------------------- keys
 
-const isTyping = e => { const t = e.target; return !!(t?.closest?.('input, textarea, select, [contenteditable=""], [contenteditable="true"], .cm-editor, .xterm, dialog')); };
+// A checkbox, radio button or button takes no text: single-key shortcuts still work after clicking one.
+const isTyping = e => { const t = e.target; return !!(t?.closest?.('input:not([type=checkbox],[type=radio],[type=button],[type=range]), textarea, select, [contenteditable=""], [contenteditable="true"], .xterm, dialog')); };
 const talk = voice.bindTalkKey({
 	isTyping,
 	onTap: () => view.win.scrollBy({ top: view.win.innerHeight * 0.85, behavior: 'smooth' }),
@@ -298,7 +307,8 @@ app.addPane = ({ id, title, mount, onShow, onHide }) => {
 };
 app.showPane = id => {
 	const p = panes.get(id); if (!p) return;
-	setSide(true);
+	app.pane = id;                              // set first: setSide() opens a pane only when none is chosen
+	if (!app.sideOpen) setSide(true);
 	for (const q of panes.values()) { const on = q === p; if (!on && q.el.classList.contains('on')) q.onHide?.(); q.el.classList.toggle('on', on); q.tab.setAttribute('aria-selected', String(on)); }
 	if (!p.mounted) { p.mounted = true; p.mount(p.el); }
 	p.onShow?.(); app.pane = id; store.set('pane', id);
@@ -349,9 +359,14 @@ async function boot() {
 		for (const x of app.extensions) x.onStatus?.(st);
 	}).catch(() => line('bad', 'The Margin server is not answering.'));
 	app.statusReady = ready;
-	for (const mod of ['/gaze/index.js', '/workspace.js']) {
+	const plugins = await getJson('/api/plugins').then(r => r.plugins.map(n => '/plugins/' + n)).catch(() => []);          // the reader's own, from <config>/plugins/
+	for (const mod of ['/gaze/index.js', '/workspace.js', ...plugins]) {
 		try { const m = await import(mod); const x = await m.init(app); if (x) app.extensions.push(x); }
-		catch (err) { if (!/Failed to fetch|not found|404|Importing a module script failed|error loading dynamically imported module/i.test(String(err))) console.error('extension', mod, err); }
+		catch (err) {
+			// A plugin of the reader's own that fails is reported and skipped; the reader goes on working.
+			if (mod.startsWith('/plugins/')) { console.warn('plugin', mod, String(err)); toast(`Plugin ${mod.slice(9)} did not start: ${err.message || err}`, 6000); }
+			else if (!/Failed to fetch|not found|404|Importing a module script failed|error loading dynamically imported module/i.test(String(err))) console.error('extension', mod, err);
+		}
 	}
 	const doc = new URLSearchParams(location.search).get('doc');
 	if (!(doc && await openDoc(doc))) await showWelcome();

@@ -12,6 +12,7 @@ mod claude;
 mod http;
 mod ops;
 mod prompt;
+mod pty;
 mod server;
 mod store;
 mod util;

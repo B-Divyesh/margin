@@ -105,3 +105,32 @@ dialog select{font:14px var(--sans);color:var(--ink);padding:6px}
 #calib .eye-preview{position:absolute;right:14px;bottom:14px;border:1px solid var(--rule);border-radius:6px;image-rendering:pixelated;width:192px;height:64px;background:#000}
 @keyframes pulse{50%{transform:scale(.72)}}
 @media (prefers-reduced-motion:reduce){*{transition-duration:.01ms !important;animation-duration:.01ms !important}}
+
+/* workspace */
+#ws-chip[data-mode="project"]{border-color:var(--accent);color:var(--accent)}
+.ws-code{display:grid;grid-template-rows:auto auto auto minmax(0,1fr);min-height:0;min-width:0;font:12.5px/18px var(--mono)}
+.ed-head{display:flex;gap:6px;align-items:center;padding:5px 8px;border-bottom:1px solid var(--rule)}
+.ed-head .ed-open{flex:0 1 220px;min-width:90px;font:inherit;padding:3px 6px;border:1px solid var(--rule);border-radius:4px;background:var(--bg);color:var(--ink)}
+.ed-why{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--accent)}
+.ed-alts{display:flex;gap:4px;flex-wrap:wrap;padding:0 8px}.ed-alts:not(:empty){padding:4px 8px;border-bottom:1px solid var(--rule)}
+.ed-flow{padding:6px 8px;border-bottom:1px solid var(--rule);display:flex;flex-wrap:wrap;gap:4px;align-items:center}
+.ed-body{overflow:auto;display:flex;min-height:0;background:var(--bg)}
+.ed-gutter{margin:0;padding:4px 8px 4px 10px;text-align:right;color:var(--mute);user-select:none;border-right:1px solid var(--rule);font:inherit;position:sticky;left:0;background:var(--bg);z-index:2;height:max-content;min-height:100%}
+.ed-stack{position:relative;flex:1;min-width:0}
+.ed-hl,.ed-text{margin:0;padding:4px 10px;font:inherit;tab-size:4;white-space:pre;border:0}
+.ed-hl{position:absolute;inset:0 auto auto 0;pointer-events:none;color:var(--ink)}
+.ed-text{position:relative;display:block;resize:none;outline:0;background:transparent;color:transparent;caret-color:var(--ink);overflow:hidden;min-width:100%}
+.ed-text::selection{background:rgb(109 40 168 / .25)}
+.ed-marks{position:absolute;inset:0;pointer-events:none}
+.ed-mark{position:absolute;left:0;right:0;background:rgb(109 40 168 / .10);border-left:3px solid var(--accent)}
+.ed-hl .c{color:var(--mute);font-style:italic}.ed-hl .s{color:light-dark(#0a6b3d,#7fd3a0)}.ed-hl .n{color:light-dark(#9a4a00,#f0b070)}.ed-hl .k{color:var(--accent);font-weight:600}.ed-hl .f{color:light-dark(#0b4fa8,#8ab8ff);font-weight:600}
+.flow-title{font:600 12px var(--mono);color:var(--mute);margin-right:4px}
+.flow-step{display:flex;gap:6px;align-items:baseline;text-align:left;background:none;border:1px solid var(--rule);border-radius:5px;padding:3px 7px;font:12px var(--sans);color:var(--ink)}
+.flow-step .n{font:600 11px var(--mono);color:var(--mute)}.flow-step.on{border-color:var(--accent);background:rgb(109 40 168 / .10)}.flow-step.on .n{color:var(--accent)}
+#flow-card{position:fixed;left:0;top:0;width:222px;z-index:6;background:var(--panel);border:1px solid var(--rule);border-radius:8px;padding:8px;display:grid;gap:4px;box-shadow:0 2px 10px rgb(0 0 0 / .08);transition:transform .35s cubic-bezier(.4,0,.2,1);opacity:.96}
+#flow-card[hidden]{display:none}#flow-card .flow-title{margin-bottom:2px}
+.ws-term{display:grid;grid-template-rows:auto minmax(0,1fr);min-height:0}.term-cmds{display:flex;gap:4px;flex-wrap:wrap}.term-cmds:not(:empty){padding:5px 8px;border-bottom:1px solid var(--rule)}.term-ask{margin-left:auto;border-color:var(--accent)!important;color:var(--accent)}.term-host{min-height:0;padding:4px 0 0 6px;overflow:hidden}
+.ws-sys{padding:12px 14px;display:grid;gap:10px;align-content:start;overflow:auto;font:13px var(--sans)}
+.sys-row{display:grid;grid-template-columns:64px minmax(60px,1fr) minmax(0,2fr);gap:10px;align-items:center;margin:5px 0;font:12.5px var(--mono)}
+.sys-row .bar{height:8px;border-radius:4px;background:var(--rule);overflow:hidden}.sys-row .fill{height:100%;background:var(--accent)}
+.sys-row .v{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.sys-note{color:var(--mute)}.sys-hosts{display:flex;gap:4px;flex-wrap:wrap;color:var(--mute)}

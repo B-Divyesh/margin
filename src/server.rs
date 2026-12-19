@@ -58,9 +58,6 @@ impl Hub {
     fn unsubscribe(&self, doc: &str, id: u64) {
         if let Some(list) = self.subs.lock().unwrap().get_mut(doc) { list.retain(|(i, _)| *i != id); }
     }
-    pub fn listeners(&self, doc: &str) -> usize {
-        self.subs.lock().unwrap().get(doc).map(Vec::len).unwrap_or(0)
-    }
 }
 
 // ------------------------------------------------------------------------------------ state
@@ -237,7 +234,8 @@ fn ask(ctx: &Arc<Ctx>, doc: store::Doc, q: Value) -> Response {
     let workspace = ctx.work.context(ctx, &doc, &q);
     let kind = ctx.work.kind_of(&doc.id);
     let text = prompt::build_turn(&doc.title, &doc.path.to_string_lossy(), &kind, &q, blocks.as_deref(), &workspace, now_ms());
-    let images: Vec<(String, String)> = q["images"].as_array().map(|a| a.iter().filter_map(|i| Some((i["mediaType"].as_str()?.to_string(), i["base64"].as_str()?.to_string()))).take(4).collect()).unwrap_or_default();
+    let mut images: Vec<(String, String)> = q["images"].as_array().map(|a| a.iter().filter_map(|i| Some((i["mediaType"].as_str()?.to_string(), i["base64"].as_str()?.to_string()))).take(4).collect()).unwrap_or_default();
+    if q["screen"] == true { if let Some(img) = work::screenshot() { images.push(img); } }      // only when the reader switched screen sharing on
     let session = ctx.session_for(&doc, model, effort);
     let timeout = Duration::from_secs(if effort.is_some_and(|e| e != "low" && !e.is_empty()) { 420 } else { 180 });
     let (ctx2, id, turn2) = (ctx.clone(), doc.id.clone(), turn.clone());
@@ -337,6 +335,7 @@ fn route(ctx: &Arc<Ctx>, req: Request) -> Result<Response, Response> {
             Ok(()) => Response::json(200, &json!({ "ok": true })),
             Err(voice::VoiceError(status, msg)) => fail(status, msg),
         },
+        ("GET", ["plugins", ..]) => match work::route(ctx, &req, &segs) { Some(r) => r?, None => fail(404, "no such route") },
         ("GET", _) if !req.path.starts_with("/api/") => static_file(ctx, &req),
         _ => match work::route(ctx, &req, &segs) { Some(r) => r?, None => fail(404, "no such route") },
     })

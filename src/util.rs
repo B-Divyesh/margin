@@ -26,6 +26,8 @@ pub fn dirs() -> &'static Dirs {
     static D: OnceLock<Dirs> = OnceLock::new();
     D.get_or_init(|| {
         let pick = |own: &str, xdg: &str, fallback: &str| -> PathBuf {
+            // Unit tests never touch the reader's own directories.
+            if cfg!(test) { return std::env::temp_dir().join(format!("margin-unit-{}", std::process::id())).join(fallback.replace('/', "-")); }
             if let Some(v) = std::env::var_os(own).filter(|v| !v.is_empty()) { return PathBuf::from(v); }
             match std::env::var_os(xdg).filter(|v| !v.is_empty()) {
                 Some(v) => PathBuf::from(v).join("margin"),

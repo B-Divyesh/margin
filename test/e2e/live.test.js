@@ -102,3 +102,42 @@ test('real speech: the note is read aloud when audio is on; a spoken question is
 	assert.equal(t.ok, true, t.error || '');
 	void target;
 });
+
+test('real Claude: a requirements document is linked to the code of its project in one background call', { skip: !LIVE }, async () => {
+	// a small project: two Python files and the requirements document that names them
+	const proj = path.join(server.dir, 'shop-project');
+	fs.mkdirSync(path.join(proj, '.git'), { recursive: true }); fs.mkdirSync(path.join(proj, 'shop')); fs.mkdirSync(path.join(proj, 'docs'));
+	fs.writeFileSync(path.join(proj, '.git/HEAD'), 'ref: refs/heads/main\n');
+	fs.writeFileSync(path.join(proj, 'shop/cart.py'), 'import math\n\n# Prices are in cents.\ndef cart_total(items):\n    """Sum of price times quantity."""\n    total = 0\n    for i in items:\n        total += i.price * i.qty\n    return total\n\ndef format_total(cents):\n    return f"{cents / 100:.2f}"\n');
+	fs.writeFileSync(path.join(proj, 'shop/address.py'), 'REQUIRED = ["street", "city", "zip"]\n\ndef validate_address(a):\n    for field in REQUIRED:\n        if not a.get(field):\n            return False, field\n    return True, None\n');
+	fs.writeFileSync(path.join(proj, 'Makefile'), 'test:\n\tpython -m pytest -q\n');
+	fs.copyFileSync(path.join(FIXTURES, 'prd.md'), path.join(proj, 'docs/prd.md'));
+	const t0 = Date.now();
+	const r2 = await Reader.open(browser, server, path.join(proj, 'docs/prd.md'));
+	assert.equal(await r2.ev(() => document.getElementById('ws-chip').textContent), 'spec · shop-project', 'found locally, before any call');
+	await r2.page.waitForFunction(() => { const w = window.__margin.extensions.find(e => e.workspace).workspace; return w.maps === 1 || /linking failed/.test(document.querySelector('.ed-why')?.textContent || ''); }, { timeout: 240e3, polling: 500 });
+	const ms = Date.now() - t0;
+	const id = await r2.ev(() => window.__margin.doc.id);
+	const mapFile = path.join(server.dir, 'data/docs', id, 'map.json');
+	assert.ok(fs.existsSync(mapFile), 'the call succeeded: ' + await r2.ev(() => document.querySelector('.ed-why').textContent));
+	const map = JSON.parse(fs.readFileSync(mapFile, 'utf8'));
+	const bundle = JSON.parse(fs.readFileSync(path.join(server.dir, 'data/bundles', fs.readdirSync(path.join(server.dir, 'data/bundles'))[0]), 'utf8'));
+	console.log(`live map: ${ms} ms; kind ${map.kind}; ${map.links.length} links; flow "${map.flow.title}" with ${map.flow.steps.length} steps; commands ${JSON.stringify(bundle.commands.map(c => c.cmd))}`);
+	for (const l of map.links) console.log(`  link ${l.block} -> ${l.file}:${l.start}-${l.end}  ${l.why}`);
+	for (const s of map.flow.steps) console.log(`  step ${s.label}${s.file ? `  (${s.file}:${s.start}-${s.end})` : ''}`);
+	assert.equal(map.kind, 'spec');
+	assert.ok(map.links.length >= 1, 'at least one passage is linked');
+	const lines = f => fs.readFileSync(path.join(proj, f), 'utf8').split('\n');
+	for (const l of map.links) assert.ok(l.start >= 1 && l.end <= lines(l.file).length && l.start <= l.end, `${l.file}:${l.start}-${l.end} lies inside the file`);
+	const cart = map.links.find(l => l.file === 'shop/cart.py');
+	assert.ok(cart, 'something links to shop/cart.py');
+	assert.ok(lines('shop/cart.py').slice(cart.start - 1, cart.end).some(x => x.includes('def cart_total')), 'and its lines hold cart_total');
+	assert.ok(map.links.some(l => l.file === 'shop/address.py' && lines(l.file).slice(l.start - 1, l.end).some(x => x.includes('def validate_address'))), 'validate_address is linked too');
+	assert.ok(map.flow.steps.length >= 2, 'a flow of at least two steps');
+	// the reader clicks the passage: the editor shows the linked lines
+	const blk = await r2.doc(() => [...document.querySelectorAll('p[data-mg]')].find(e => e.textContent.includes('The total is computed by')).dataset.mg);
+	await r2.ev(id => window.__margin.view.setFocus(id, 'click'), blk);
+	await r2.page.waitForFunction(() => /^probably: /.test(document.querySelector('.ed-why').textContent) && !!document.querySelector('.ed-mark'), { timeout: 5000 });
+	assert.deepEqual(r2.errors, []);
+	await r2.page.close();
+});
