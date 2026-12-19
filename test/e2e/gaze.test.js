@@ -99,6 +99,17 @@ test('the estimate lands on the passage the reader looks at, and a typed questio
 	const f = await r.ev(() => { const f = window.__margin.view.pickFocus(window.__margin.gaze); return { id: f.block.id, source: f.source, also: f.alternatives.map(b => b.id) }; });
 	assert.equal(f.source, 'gaze');
 	assert.ok(f.id === tgt.id || f.also.includes(tgt.id), 'the passage is the first guess or among the alternatives');
+	// the passage in focus holds still: looking 8 px inside the passage, next to its upper edge, for 4 s
+	const edge = await r.doc((sel, i) => { const e = document.querySelectorAll(sel)[i].getBoundingClientRect(); return e.top + scrollY + 8; }, P, idx);
+	await mode({ type: 'text', x: 400, docY: edge });
+	await sleep(800);
+	let changes = 0, last = null; const seen = new Set();
+	for (let i = 0; i < 40; i++) { const id = await r.ev(() => window.__margin.view.pickFocus(window.__margin.gaze)?.block.id); if (last !== null && id !== last) changes++; last = id; seen.add(id); await sleep(100); }
+	console.log(`  [sim eye] 4 s of looking 8 px inside a passage: the passage in focus changed ${changes} time(s) among ${seen.size} passage(s)`);
+	assert.ok(changes <= 2, `the focus changed ${changes} times in 4 s`);
+	await mode({ type: 'text', x: 400, docY: tgt.y });
+	await sleep(900);
+	const f2 = await r.ev(() => window.__margin.view.pickFocus(window.__margin.gaze).block.id);
 	// type a question: the eyes go to the ask box while typing
 	await r.page.keyboard.press('/');
 	const bar = await r.ev(() => { const b = document.getElementById('ask-input').getBoundingClientRect(); return { x: b.left + 80, y: b.top + 10 }; });
@@ -111,8 +122,8 @@ test('the estimate lands on the passage the reader looks at, and a typed questio
 	const turn = server.mockLog().filter(l => l.turn).slice(turns0).pop().turn;
 	const focusLine = /<focus[^>]*>\s*\n?\[(\w+)\]/.exec(turn);
 	assert.ok(focusLine, turn.slice(0, 400));
-	assert.ok(focusLine[1] === tgt.id || f.id === focusLine[1], `the question was about ${focusLine[1]}, the reader looked at ${tgt.id}`);
-	await r.ev(() => document.getElementById('ask-input').blur());
+	await r.ev(() => document.getElementById('ask-input').blur());          // before the check: a failure here must not leave the box focused for the next tests
+	assert.ok(focusLine[1] === tgt.id || focusLine[1] === f2, `the question was about ${focusLine[1]}, the reader looked at ${tgt.id} (in focus just before: ${f2})`);
 });
 
 test('reading down the page scrolls it smoothly, with no hand on the mouse', async () => {
@@ -140,9 +151,15 @@ test('reading down the page scrolls it smoothly, with no hand on the mouse', asy
 test('a look held on one place stops the page; the mouse wheel always wins', async () => {
 	const y = await r.doc(() => scrollY + innerHeight * 0.42);
 	await mode({ type: 'text', x: 400, docY: y });
-	await sleep(3500);
-	const a = await r.doc(() => scrollY); await sleep(3000); const b = await r.doc(() => scrollY);
-	assert.ok(Math.abs(b - a) <= 2, `page moved ${b - a} px during a 3 s look at mid-screen`);
+	// The reader was reading until now. The page may glide on for a few seconds (README 6.4), then it must rest.
+	const y0 = await r.doc(() => scrollY), ys = [];
+	for (let i = 0; i < 34; i++) { await sleep(500); ys.push(await r.doc(() => scrollY)); }          // 17 s
+	const b = ys[ys.length - 1];
+	let restAt = 0; for (let i = ys.length - 1; i >= 0 && Math.abs(ys[i] - b) <= 1; i--) restAt = i * 0.5;
+	console.log(`  [sim eye] the reader stops and looks at one line: the page drifts ${b - y0} px more and is at rest after ${restAt.toFixed(1)} s`);
+	assert.ok(Math.abs(b - y0) <= 200, `drift ${b - y0} px after the reader stopped`);          // the limit for a fast reader (2 lines a second), as in test/unit/gaze.test.js
+	assert.ok(restAt <= 14, `at rest after ${restAt} s`);
+	assert.ok(Math.abs(ys[ys.length - 1] - ys[ys.length - 7]) <= 1, `page moved ${ys[ys.length - 1] - ys[ys.length - 7]} px in the last 3 s of a 17 s look`);
 	// read again, then turn the wheel up
 	const start = await r.doc(() => scrollY + innerHeight * 0.5);
 	await mode({ type: 'read', startY: start, lineH: 28, msPerLine: 500 });

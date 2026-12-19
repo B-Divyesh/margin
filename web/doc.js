@@ -13,6 +13,7 @@
  * and edits elsewhere in the document.
  */
 import { isHidden } from '/lib/timefilter.js';
+import { weightsNear, FocusVote } from '/lib/vote.js';
 
 const DOMPurify = window.DOMPurify;      // loaded by index.html before any module
 const ATOMIC = 'pre, table, figure, svg, math, .code, .eq';
@@ -82,6 +83,7 @@ export class DocView {
 		this.edits = new Map();           // edit id -> {edit, el}
 		this.filter = { mode: 'all', amount: 30, unit: 'min' };
 		this.focus = null;                // {id, source, t}
+		this.vote = new FocusVote();      // steadies the block chosen by gaze
 		this.hover = null;
 		this.clicked = null;
 	}
@@ -92,7 +94,7 @@ export class DocView {
 	/** load() - show a document and apply its stored edits. */
 	async load(doc, edits = []) {
 		this.doc = doc;
-		this.blocks = []; this.byId.clear(); this.edits.clear(); this.focus = null;
+		this.blocks = []; this.byId.clear(); this.edits.clear(); this.focus = null; this.vote.reset(); this.voted = null;
 		await new Promise((resolve, reject) => {
 			this.frame.onload = resolve; this.frame.onerror = reject;
 			this.frame.src = `/docfile/${doc.id}/__doc__`;
@@ -238,17 +240,14 @@ export class DocView {
 	 * Return: [{block, weight}] sorted by weight, weights summing to 1.
 	 */
 	blocksNearY(y, sigma = 40) {
-		const out = [];
+		const rects = [];
 		for (const b of this.blocks) {
 			const r = b.el.getBoundingClientRect();
 			if (r.height === 0 || r.bottom < y - 3 * sigma) continue;
 			if (r.top > y + 3 * sigma) break;
-			const cdf = v => 0.5 * (1 + Math.tanh(((v - y) / sigma) * 0.8));        // smooth step, close to a normal CDF
-			const wgt = cdf(r.bottom) - cdf(r.top);
-			if (wgt > 0.02) out.push({ block: b, weight: wgt });
+			rects.push({ id: b.id, top: r.top, bottom: r.bottom });
 		}
-		const sum = out.reduce((s, o) => s + o.weight, 0) || 1;
-		return out.map(o => ({ block: o.block, weight: o.weight / sum })).sort((a, b) => b.weight - a.weight);
+		return weightsNear(rects, y, sigma).map(o => ({ block: this.byId.get(o.id), weight: o.weight }));
 	}
 
 	lineAt(id, y) {            // for code: the text of the line at viewport y
@@ -291,8 +290,15 @@ export class DocView {
 		const sel = w.getSelection();
 		if (sel && !sel.isCollapsed) { const b = this.#blockOf(sel.anchorNode?.parentElement); if (b) return { block: b, source: 'selection', confidence: 1, alternatives: [] }; }
 		if (gaze && now - gaze.t < 1500 && gaze.inDoc) {
-			const near = this.blocksNearY(gaze.y, gaze.sigma);
-			if (near.length) return { block: near[0].block, source: 'gaze', confidence: near[0].weight, alternatives: near.slice(1, 4).map(n => n.block), line: this.lineAt(near[0].block.id, gaze.y) };
+			// Each estimate votes once. The block in focus changes only when another is clearly ahead
+			// (lib/vote.js): near a boundary between two blocks one estimate alone flips between them.
+			if (gaze.t !== this.votedAt) {
+				this.votedAt = gaze.t;
+				const near = this.blocksNearY(gaze.y, gaze.sigma);
+				this.voted = this.vote.push(near.map(n => ({ id: n.block.id, weight: n.weight })), gaze.t);
+			}
+			const v = this.voted;
+			if (v && this.byId.has(v.id)) return { block: this.byId.get(v.id), source: 'gaze', confidence: v.confidence, alternatives: v.others.map(id => this.byId.get(id)).filter(Boolean), line: this.lineAt(v.id, gaze.y) };
 		}
 		if (this.clicked && now - this.clicked.t < 120e3 && this.#onScreen(this.clicked.id)) return { block: this.byId.get(this.clicked.id), source: 'click', confidence: 0.95, alternatives: [] };
 		if (this.hover && now - this.hover.t < 8e3 && this.#onScreen(this.hover.id)) return { block: this.byId.get(this.hover.id), source: 'pointer', confidence: 0.7, alternatives: [] };
