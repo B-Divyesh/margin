@@ -30,3 +30,17 @@ export function speechWav(text = 'I do not really get what that means. Can you e
 	}
 	return f;
 }
+
+/**
+ * faceVideo() - a video of a still face for the fake camera, or null when no source image is present.
+ * The image is test/.cache/portrait.jpg (any front-facing portrait; not committed).
+ */
+export function faceVideo() {
+	const img = path.join(CACHE, 'portrait.jpg'), f = path.join(CACHE, 'face.y4m');
+	if (!fs.existsSync(img)) return null;
+	if (!fs.existsSync(f)) run('ffmpeg', ['-y', '-loglevel', 'error', '-loop', '1', '-i', img, '-t', '2', '-r', '30', '-vf', 'scale=640:480:force_original_aspect_ratio=increase,crop=640:480', '-pix_fmt', 'yuv420p', f]);
+	return f;
+}
+
+/** simEyeSource() - source text of the synthetic face, to be evaluated inside the page. */
+export function simEyeSource() { return fs.readFileSync(path.join(ROOT, 'test/lib/simeye.js'), 'utf8').replace('export function makeSimEye', 'function makeSimEye'); }

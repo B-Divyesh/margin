@@ -106,6 +106,7 @@ export async function startBrowser(o = {}) {
 	const args = ['--no-first-run', '--disable-extensions', '--mute-audio', '--autoplay-policy=no-user-gesture-required', '--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream', '--force-prefers-reduced-motion=0', '--disable-features=Translate,BraveRewards', `--window-size=${o.width || 1280},${o.height || 800}`];
 	if (o.video) args.push('--use-file-for-fake-video-capture=' + o.video);
 	if (o.audio) args.push('--use-file-for-fake-audio-capture=' + o.audio);
+	if (o.args) args.push(...o.args);
 	const browser = await puppeteer.launch({ executablePath: exe, headless: o.headful ? false : 'new', args, defaultViewport: { width: o.width || 1280, height: o.height || 800 } });
 	return browser;
 }
@@ -121,8 +122,8 @@ export class Reader {
 		const r = new Reader(page, server);
 		page.on('pageerror', e => r.errors.push(String(e)));
 		page.on('console', m => { const t = m.text(); if (/Content Security Policy directive 'script-src 'none''/.test(t)) { r.blocked.push(t); return; }      // the document's own scripts, refused as intended
-			if (m.type() === 'error' && !/favicon|Failed to load resource: the server responded with a status of 404/.test(t)) r.errors.push('console: ' + t); r.console.push(t); });
-		await page.goto(file ? server.docUrl(file) : server.url('/'), { waitUntil: 'domcontentloaded' });
+			if (m.type() === 'error' && !/favicon|Failed to load resource: the server responded with a status of 404|^INFO: /.test(t)) r.errors.push('console: ' + t); r.console.push(t); });
+		await page.goto((file ? server.docUrl(file) : server.url('/')) + (o.query || ''), { waitUntil: 'domcontentloaded' });
 		await page.waitForFunction('document.documentElement.dataset.ready === "1"', { timeout: o.timeout || 20e3 });
 		return r;
 	}

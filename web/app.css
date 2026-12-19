@@ -82,7 +82,7 @@ button.chip{border-radius:999px;font-size:12px;max-width:34ch;white-space:nowrap
 #ask-status.listening{color:var(--on-accent);background:var(--accent);border-color:var(--accent)}
 #ask-status.bad{color:var(--bad)}
 
-#gaze-dot{position:absolute;width:26px;height:26px;margin:-13px 0 0 -13px;border-radius:50%;border:2px solid var(--accent);background:rgb(109 40 168 / .12);pointer-events:none;z-index:4;transition:left .12s linear,top .12s linear,opacity .2s}
+#gaze-dot{position:absolute;width:26px;height:26px;margin:-13px 0 0 -13px;border-radius:50%;border:2px solid var(--accent);background:rgb(109 40 168 / .12);pointer-events:none;z-index:4;left:0;top:0;transition:transform .12s linear,opacity .2s}
 
 dialog{border:1px solid var(--rule);border-radius:10px;background:var(--panel);color:var(--ink);padding:18px 20px;min-width:340px}
 dialog::backdrop{background:rgb(0 0 0 / .35)}

@@ -55,7 +55,7 @@ const view = new DocView($('doc'), {
 	onReady: () => {},
 });
 const pointer = new Pointer(view, { speak: text => voice.speak({ text }), avoid: () => gazeAvoid() });
-Object.assign(app, { view, voice, pointer, api, getJson, postJson, toast, status });
+Object.assign(app, { view, voice, pointer, api, getJson, postJson, toast, status, store, refreshFocus: () => scheduleChip(), talking: () => talk.recording });
 
 function gazeAvoid() {
 	const g = app.gaze; if (!g || Date.now() - g.t > 1500 || !g.inDoc) return [];

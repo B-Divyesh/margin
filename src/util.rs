@@ -99,7 +99,7 @@ pub fn read_json(file: &Path) -> Option<Value> {
 fn default_config() -> Value {
     json!({
         // Claude Code CLI. model "" means the CLI's own default model.
-        "claude": { "command": "claude", "model": "", "effort": "low", "idleMinutes": 10, "prewarm": true },
+        "claude": { "command": "claude", "model": "", "effort": "low", "idleMinutes": 10, "prewarm": false },
         // Speech. envFiles are searched for MISTRAL_API_KEY when the variable is not in the environment.
         "voice": { "envFiles": ["~/.config/margin/env"], "ttsModel": "voxtral-mini-tts-2603", "sttModel": "voxtral-mini-latest", "voice": "Paul - Neutral", "language": "en" },
         // Directories searched for git repositories when a document is matched to a project.
