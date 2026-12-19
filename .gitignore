@@ -1,0 +1,22 @@
+# build output
+target/
+node_modules/
+
+# eye-tracking runtime and model: 17 MB, installed by `npm run vendor`
+web/vendor/mediapipe/
+
+# test scratch: downloaded sample images, generated camera and microphone fixtures, screenshots
+test/.cache/
+test/out/
+
+# never commit credentials or local settings
+.env
+.env.*
+*.env
+env
+*.pem
+*.key
+config.local.json
+
+*.log
+.DS_Store
