@@ -14,16 +14,16 @@ it does, how it is built, how to run it, and what was measured.
   only what it wrote in the last N minutes, hours, days, weeks or months.
 - Answers come from the Claude account already signed into Claude Code on this machine. Margin
   holds no Claude API key.
-- One 1.65 MB binary serves the whole interface. Idle it uses 5.8 MB of memory.
+- One 1.87 MB binary serves the whole interface. Idle it uses 5.8 MB of memory.
 
 ## Map
 
       ┌──────────────────────── browser window (--app) ────────────────────────┐
       │ toolbar: Edits [Show|Hide last N unit|Hide all]   Audio  Eyes  Workspace│
       │ ┌───────────── document (iframe, scripts off) ──────────┐ ┌─ side ────┐ │
-      │ │ original text                                         │ │ (section 7)│ │
-      │ │ ▌note written by Claude, second colour                │ │           │ │
-      │ │ original text   ◀ pointer + caption                   │ │           │ │
+      │ │ original text                                         │ │ code      │ │
+      │ │ ▌note written by Claude, second colour                │ │ terminal  │ │
+      │ │ original text   ◀ pointer + caption                   │ │ machine   │ │
       │ └────────────────────────────────────────────────────────┘ └───────────┘ │
       │ ask bar: [passage in focus]  type, or hold Space and talk               │
       └───────────────┬──────────────────────────────────────────────────────────┘
@@ -54,9 +54,25 @@ Requirements: Rust 1.80 or later, a Chromium-based browser (Brave, Chromium, Chr
 eye-tracking model.
 
     cargo build --release                 # produces target/release/margin
-    install -Dm755 target/release/margin ~/.local/bin/margin
+    scripts/install.sh                    # ~/.local/bin/margin and an "Open with" entry
     margin path/to/document.html          # starts the server if needed, opens a window
     margin status | stop                  # server state; stop it
+
+`scripts/install.sh` writes only inside the home directory. It adds Margin to the "Open with"
+list of file managers and does not change what opens a file on double click.
+
+| Option | Effect |
+|--------|--------|
+| (none) | Copy the binary and the eye-tracking files. |
+| `--link` | Link to the checkout instead, so a rebuild is live at once. |
+| `--markdown` | Offer Margin for Markdown files even when that makes it their default. |
+| `--remove` | Take everything out again. Notes are kept. |
+
+Note: a desktop entry in the home directory becomes the default for every file type it lists
+that has no default set. The script checks each type after installing and takes back those
+where Margin became the default. On a machine with a default browser and no default for
+Markdown, Margin is therefore offered for HTML files only, unless `--markdown` is given.
+`margin FILE` opens any HTML, Markdown or text file regardless.
 
 Optional parts:
 
@@ -75,6 +91,11 @@ Configuration is `~/.config/margin/config.json`; every key is optional.
 | `voice.voice` | `"Paul - Neutral"` | Voxtral voice name. |
 | `port` | `47821` | Fixed, so the browser remembers camera and microphone permission. |
 | `browser` | `""` | Browser command; empty means the first of brave, chromium, google-chrome found. |
+| `projectRoots` | `[]` | Directories that hold your repositories, searched for the project a document refers to (section 7.1). |
+| `editor` | `"builtin"` | Command for **Open in editor**, with `{file}` and `{line}`. |
+| `follow.enabled`, `follow.maxPerHour` | `true`, `40` | Background Claude calls that link a specification to code (section 7.3). |
+| `remote.shareHosts` | `false` | Whether ssh host aliases may be named in what Claude is told. |
+| `screen.command` | `"grim -"` | Screenshot command for the opt-in screen sharing; must write a PNG to standard output. |
 
 ## 2. Reading and asking
 
@@ -215,11 +236,238 @@ Before the controller learned the pace, the same test gave 13 to 18 stop-starts 
 | Reader stops (3 s per line) | page drifts 60 px more, at rest after 9.3 s |
 | Reader stops (1.5 s per line) | page drifts 106 px more, at rest after 12 s |
 
+The same pipeline in the real page, with the synthetic face as the camera (program output,
+`test/e2e/gaze.test.js`):
+
+    calibration took 22.5 s; the page reports ±17 px vertical, ±21 px horizontal
+    16 s of reading at 40 px/s: page moved 391 px by itself; steady speed 39 px/s; backward steps 0;
+      largest step in one frame 1 px; line being read stayed between 63 % and 69 % of the height
+    the reader stops and looks at one line: the page drifts 95 px more and is at rest after 3.5 s
+
+### 6.5 Which passage is in focus
+
+One estimate alone picks the block nearest to it. With ±17 px of noise the nearest block
+changes from frame to frame, most of all near the boundary between two blocks. Each estimate
+therefore only votes: the weights of recent estimates are added, with a time constant of
+450 ms, and the block in focus changes only when another block's sum is 1.3 times higher
+(`web/lib/vote.js`).
+
+Program output, `node --test test/unit/vote.test.js`: blocks 60 px high, noise ±17 px, 10
+estimates per second, mean of 5 runs of 1 minute.
+
+| Reader's line, px inside the block | Changes of focus per minute, one estimate | With the vote | Time on the true block, one estimate | With the vote |
+|-----------------------------------:|------------------------------------------:|--------------:|-------------------------------------:|--------------:|
+| 30 (the middle) | 96.6 | 0.0 | 92 % | 100 % |
+| 15 | 186.6 | 0.8 | 81 % | 100 % |
+| 8 | 266.2 | 6.8 | 67 % | 95 % |
+| 3 | 295.4 | 20.0 | 57 % | 76 % |
+
+A real move to another block is followed after 300 to 400 ms (median 300 ms, 20 runs). In the
+real page, 4 s of looking 8 px inside a passage changed the focus 0 times.
+
+Note: the first column is the estimate fed straight to the choice. In the page the estimate
+is smoothed first, so the page before this change flickered less than the table's middle
+column; it did flicker, which is how the defect was found (a question went to the passage
+next to the one looked at, in 1 of 4 runs of the browser tests).
+
 ## 7. Workspace
 
-Not built yet in this revision. Planned: a side pane with a small editor, a terminal and a
-system monitor; detection of the kind of document and of the repository it refers to; links
-from passages to code.
+**Key points**
+
+- When a document opens, Margin decides what kind of document it is and which repository it
+  refers to. This step is local: no Claude call, 7 to 35 ms (section 9.4). The toolbar chip shows
+  the result, for example `spec · shop`; its tooltip lists the reasons.
+- With a project, the side pane shows the code a passage probably refers to and follows the
+  passage in focus (click or gaze). Without one, it holds a scratch file in the language of the
+  document's own code.
+- The pane also has a terminal in the project directory and the machine's load. A question asked
+  while the pane is open tells Claude what the editor and the terminal show.
+
+    open document
+         │  analyse(): keyword weights, file name, git ancestry, file paths named in the text
+         ▼
+    kind + project ───────────▶ chip "spec · shop"
+         │
+         ├─ project, kind spec ──▶ pane opens on the first file the text names;
+         │                         one background Claude call links passages to code (7.3)
+         ├─ project, other kind ─▶ chip only; a click opens the pane
+         └─ no project ──────────▶ scratch directory: scratch file, terminal, run command
+
+### 7.1 What a document is
+
+kind
+: One of `spec`, `learning`, `reference`, `ops`, or none. Each kind has a list of weighted
+  phrases ("acceptance criteria" 4, "worked example" 3, "runbook" 4, ...). A phrase counts at
+  most 6 times. A telling file name (`prd`, `design`, `tutorial`, `readme`, `runbook`, ...) adds 6.
+  A kind is stated only when its score is 6 or more and at least 1.5 times the runner-up;
+  otherwise the chip says `document` and nothing is assumed.
+
+project
+: The repository the document refers to. Each candidate repository collects points; the best
+  one with 3 or more points is taken.
+
+| Signal | Points |
+|--------|--------|
+| The document lies inside the repository | 5 |
+| A file path named in the text exists there (per file, at most 10 files) | 2 |
+| The text holds a `github.com/owner/name` address equal to the repository's origin | 6 |
+| The text names the repository's directory | 2 |
+
+Candidates are the repository the document lies in, the repositories in the document's
+directory and in its parent, and the repositories under each `projectRoots` entry.
+
+mode
+: `project` when a project was found, else `learning`. In learning mode the workspace is a
+  scratch directory, `<data>/work/<document>/`, with one file: `scratch.py`, `scratch.js`,
+  `scratch.rs` or `scratch.sh`, chosen by counting language words in the document's text. The
+  **Try this code** button adds the code block in focus to that file; the terminal offers the
+  command that runs it.
+
+Note: the keyword guess is replaced by Claude's reading when a map is made (7.3). The tooltip
+then says "Claude read it as spec".
+
+### 7.2 Code links
+
+The index lists the project's source and text files and its build files such as `Makefile` (at most 4,000; `.git`, `node_modules`, `target`, `dist`,
+`build`, `vendor` and hidden directories are skipped) and the line of each definition: a line
+that starts with `fn`, `def`, `class`, `function`, `struct`, `enum`, `trait`, `impl`, `func`,
+`type`, `interface`, `const`, `static` or `mod`, after optional `pub`, `async`, `export`. The
+index is brought up to date when it is more than 3 seconds old; only files whose modification
+time changed are read again.
+
+A passage links to:
+
+- the definition of each identifier it writes like code: `name(`, `snake_case` or `camelCase`,
+  4 letters or more;
+- each file path it names, at the line given (`src/main.rs:42`) or at the start.
+
+When the focus rests on a passage for 700 ms, the editor opens the first link, marks the lines
+and states the reason, for example `probably: defines cart_total (lines 3–4)`. Other links are
+one click away. The editor does not follow while the reader types in it.
+
+### 7.3 The map: one Claude call per document
+
+Local links cover only passages that name code. For the rest, Margin asks Claude once, in the
+background, with the document's blocks and the project's file list. Claude reads the project
+with `Read`, `Grep` and `Glob` and answers in a fixed JSON form:
+
+| Field | Content |
+|-------|---------|
+| `kind` | Claude's reading of the kind of document |
+| `links` | passage, file, first and last line, reason (at most 30) |
+| `flow` | the main path the document is about: 3 to 7 steps, each with file and lines |
+| `commands` | shell commands the project's own files declare (build, test, run) |
+
+Every entry is checked before it is used. A file must exist inside the project. Lines are
+limited to the file's length. A command that holds a line break is refused. The text of each
+link's first line is stored; when the file changes later, the range moves to the nearest line
+with that text, and the link is dropped when no such line is left.
+
+The links are stored for the document (`<data>/docs/<id>/map.json`). The flow and the commands
+are stored for the project (`<data>/bundles/<id>.json`) and reused by every document that
+refers to it.
+
+The call is made without being asked only for a `spec` with a project, when the document has
+no map or the project's HEAD commit changed since. `follow.enabled` turns this off;
+`follow.maxPerHour` (default 40) limits it. The **Link to code** button always works.
+
+Measured on the test project with the real service (program output of the last of three runs):
+
+    live map: 10801 ms; kind spec; 6 links; flow "Checkout: address validation and cart total" with 4 steps; commands ["make test","python -m pytest -q"]
+
+### 7.4 The flow card
+
+The flow is drawn as a card of numbered steps. The step whose lines the editor shows, or with
+the pane closed the step the passage in focus refers to, is marked. A click on a step shows its
+code.
+
+Placement:
+
+- The card sits in the empty margin beside the text column, when that margin is at least
+  230 px wide. It never lies on the text.
+- It is in the half of the window the reader is not in. It changes half only when the reading
+  line passes 62 % (going down) or 38 % (going up) of the height, and at most once in 1.2 s.
+- With no margin wide enough, the card is not shown; the same steps sit above the code in the
+  pane.
+
+### 7.5 Editor, terminal, machine
+
+| Tab | What it is |
+|-----|------------|
+| Code | A text area over a syntax-coloured layer (`web/lib/hl.js`, 48 lines). `Ctrl+S` saves. Unsaved text is kept per file while the editor moves between files. A save is refused when the file changed on disk; **Revert** loads the file as it is. **Open in editor** runs the `editor` command, e.g. `alacritty -e nvim +{line} {file}`. |
+| Terminal | `$SHELL` on a pseudo-terminal in the project (or scratch) directory. The terminal library is loaded on first use. Commands appear as chips: those the project declares (`Cargo.toml`, `package.json` scripts, `Makefile` targets, `go.mod`, pytest) and those from the map. |
+| Machine | Processor and memory load, and each GPU that reports load (`nvidia-smi`, AMD sysfs). With no such GPU, the host aliases of `~/.ssh/config` are offered as `ssh <host>` chips. |
+
+Note: a chip, and a command Claude suggests in a note, is typed onto the prompt. It is never
+run for the reader: the reader presses Enter.
+
+When a command's output holds a sign of failure (`Traceback`, `error:`, `command not found`,
+`No such file or directory`, `CUDA out of memory`, `FAILED`, ...), the Terminal tab shows an
+**Ask about this error** chip. One click asks Claude what went wrong; the last lines of the
+terminal go with the question. Nothing is sent before that click. Only output that follows
+Enter is read, so text being typed is not taken for a failure.
+
+Screen sharing is off by default. When switched on in the Machine tab, one screenshot is taken
+per question with `screen.command` (default `grim -`) and sent with it.
+
+### 7.6 What Claude is told
+
+With the pane open, each question carries a `<workspace>` section (program output of
+`scripts/workspace-sample.mjs`):
+
+    <workspace>
+    project: shop at /home/me/src/shop (document kind: spec)
+    the editor shows shop/cart.py, lines 1-4 of 4:
+        1  import math
+        2  
+        3  def cart_total(items):
+        4      return sum(i.price * i.qty for i in items)
+    the terminal shows (last lines):
+    sh-5.3$ python -c "import shop.cart as c; print(c.cart_total([]))"
+    0
+    sh-5.3$
+    machine: cpu 17.0% of 8 cores; memory 3458 of 7679 MB; gpu: none that reports load
+    </workspace>
+
+Host aliases are not included unless `remote.shareHosts` is true. Text that looks like a
+credential is replaced by `[hidden]` before it is sent: a word with a well-known key prefix
+(`sk-`, `ghp_`, `AKIA`, ...), the word after `Bearer`, the password in `scheme://user:password@host`,
+and, in terminal output and settings files, the value after a name such as `API_KEY=` or
+`password:`.
+
+Warning: this hiding is a pattern match, not a guarantee. The last 40 lines of the terminal go
+with every question asked while the pane is open. Close the pane to send none of it.
+
+### 7.7 Plugins
+
+A plugin is a JavaScript module in `~/.config/margin/plugins/`. The page loads each one after
+its own modules and calls `init(app)`. A plugin that fails to start is reported and skipped.
+
+    // ~/.config/margin/plugins/blender.js                    JavaScript
+    export function init(app) {
+        app.addPane({ id: 'blender', title: 'Blender',        // a tab in the side pane
+                      mount: host => { host.textContent = 'scene: Cube, Light, Camera'; } });
+        return {
+            onDoc: doc => { /* a document opened: doc.title, doc.work.kind, doc.work.project */ },
+            onFocus: block => { /* the passage in focus changed */ },
+            onAsk: () => ({ extra: [{ name: 'blender', text: 'active object: Cube; mode: EDIT' }] }),
+        };
+    }
+
+| Hook | Called when | May return |
+|------|-------------|------------|
+| `onDoc(doc)` | a document opens | |
+| `onFocus(block, source)` | the passage in focus changes (`click`, `gaze`, ...) | |
+| `onAsk()` | a question is sent | `{ extra: [{ name, text }] }`: text Claude is told with the question (3,000 characters per entry, 6 entries) |
+| `onRun(cmd)` | the reader presses a command Claude suggested | `true` if handled |
+| `onCodeLink(link)` | Claude points at code | |
+| `onEvent(ev)` | the server sends an event for this document | |
+
+Warning: a plugin runs with the page's rights. It can read the open document and send
+requests to the local server. Install only plugins you wrote or read.
+
+No Blender plugin is included. The example above is the one the tests load; it shows the
+parts such a plugin needs: a pane, text added to every question, and the screenshot option.
 
 ## 8. Design and security
 
@@ -232,6 +480,9 @@ from passages to code.
   Claude writes passes through DOMPurify before it reaches the page.
 - Claude Code is started with `--tools "Read,Grep,Glob"`, `--permission-mode dontAsk` and no
   MCP servers: it can read files, not change them or run commands.
+- The workspace reads and writes files only inside the project or scratch directory (checked
+  after resolving symbolic links). The terminal is the reader's own shell with the reader's
+  rights; Margin types into it only what the reader clicked, and never presses Enter.
 
 ## 9. Measurements
 
@@ -239,11 +490,16 @@ All numbers are from one laptop (Intel i7-8550U, 8 GB, Linux). `scripts/measure.
 
 ### 9.1 Size and start-up (program output)
 
-    binary size:        1651232 bytes
-    web UI embedded:    531926 bytes of source, gzip-compressed inside the binary
-    process start:      2.13 ms (median of 20 runs of --version)
-    server listening:   2.39 ms after exec (median of 5)
-    server idle memory: 5800 kB resident, 3 threads
+    binary size:        1867104 bytes
+    web UI embedded:    568712 bytes of source, gzip-compressed inside the binary
+    process start:      2.53 ms (median of 20 runs of --version)
+    server listening:   7.13 ms after exec (median of 5)
+    server idle memory: 5768 kB resident, 3 threads
+
+The time to listening varied between 2.4 and 8.8 ms over four runs of the script on this day.
+
+The `margin FILE` command returns in 12 ms when it has to start the server first (one run,
+`test/e2e/launch.test.js`).
 
 The first version of the server was written for Node.js: 70.5 MB resident, 93 ms to start. A Go
 build of the same probe was 7.1 MB on disk and 10.3 MB resident. Rust was chosen on these numbers.
@@ -255,8 +511,8 @@ build of the same probe was 7.1 MB on disk and 10.3 MB resident. Rust was chosen
 | Question to first text, Claude Code started for this question | 1974, 2321, 3182 ms (median 2321) |
 | Question to first text, Claude Code started in advance | 2422, 1434, 2358 ms (median 2358) |
 | Question to finished note, two sentences | 2.0 to 3.9 s |
-| Finished note to first sound (Voxtral) | 2697 ms (one run) |
-| Spoken question to text (Voxtral) | 276 ms (one run) |
+| Finished note to first sound (Voxtral) | 2697 and 2386 ms (two runs) |
+| Spoken question to text (Voxtral) | 276 and 299 ms (two runs) |
 
 ### 9.3 Eye tracking cost
 
@@ -272,16 +528,45 @@ build of the same probe was 7.1 MB on disk and 10.3 MB resident. Rust was chosen
 Eye tracking therefore costs about a quarter of one core on this laptop. It costs nothing when
 **Eyes** is off: the model is not loaded.
 
+### 9.4 Workspace (program output of `scripts/worktime.mjs`)
+
+Local steps, timed over HTTP from a second process, on two repositories of this machine.
+
+| Step | 820 indexed files | 54 indexed files |
+|------|-------------------|------------------|
+| Open the document, classify it, find its project | 28.2 and 35.4 ms (two runs) | 6.8 and 28.0 ms (two runs) |
+| Index: first build (files and definitions) | 33.6 and 78.5 ms (two runs) | 7.2 ms |
+| Index: refresh with nothing changed | 8.0 and 17.3 ms (two runs) | 4.0 ms |
+| Links for one passage | median 0.6 ms, 95th percentile 1.4 ms (39 passages) | median 0.8 ms, 95th percentile 1.9 ms (56 passages) |
+| Machine state | median 1.1 ms | median 0.7 ms |
+
+The first machine-state request takes 121 ms: processor load is the difference of two samples
+120 ms apart. Later requests use the time since the previous one.
+
+The background map call (section 7.3) took 11.8, 9.8 and 10.8 s with the real service (three runs).
+
 ## 10. Tests
 
-    cargo test                            # 22 tests: HTTP parser, reply parser, store, speech text
-    node --test test/unit/                # 35 tests: time filter, placement, scenes, gaze simulation
-    node --test --test-concurrency=1 test/e2e/     # 34 browser tests in a headless browser
-    MARGIN_E2E_LIVE=1 node --test test/e2e/live.test.js    # 3 tests against the real services
+    cargo test                            # 34 tests: HTTP parser, reply parser, store, speech text,
+                                          #   terminal, document triage, index, links, credential hiding
+    node --test test/unit/                # 42 tests: time filter, placement, scenes, gaze simulation, focus vote, highlighter
+    node --test --test-concurrency=1 test/e2e/     # 56 browser and launcher tests
+    MARGIN_E2E_LIVE=1 node --test test/e2e/live.test.js    # 4 tests against the real services
+
+| File | Tests | Subject |
+|------|-------|---------|
+| `test/e2e/core.test.js` | 13 | open, ask, the six kinds of edit, hiding by time, security headers |
+| `test/e2e/voice.test.js` | 8 | audio on and off, hold Space to talk |
+| `test/e2e/draw.test.js` | 5 | pointer, caption placement, animated scenes |
+| `test/e2e/gaze.test.js` | 9 | calibration, gaze focus, scrolling, triple blink, camera path |
+| `test/e2e/work.test.js` | 16 | triage, code links, moved code, editor, terminal, failed command, machine, plugins, flow card, lesson |
+| `test/e2e/launch.test.js` | 5 | the `margin` command: start, reuse, errors, stop; the install script in a home of its own |
 
 The browser tests drive the built binary with real mouse and key events. Claude is replaced by
-`test/mock-claude.js`, the speech service by a local server, the microphone by a WAV file and
-the camera by a video of a still face or by the synthetic face.
+`test/mock-claude.js`, the speech service by a local server, the microphone by a WAV file, the
+camera by a video of a still face or by the synthetic face, the browser of the launcher test
+by a script that records its arguments. Unit tests never write to the reader's own
+directories.
 
 ## 11. Limits
 
@@ -290,6 +575,11 @@ the camera by a video of a still face or by the synthetic face.
 - The scroll controller keeps gliding for a few seconds after a reader stops (section 6.4).
 - Face-model inference runs on the page's main thread and blocks it for 20 to 40 ms per frame.
 - Linux only. The window is the user's Chromium-based browser in app mode, not a native window.
+- The kind of a document is a keyword guess until Claude has read it. Definitions are found by
+  the first word of a line, not by parsing: a definition written in another form is not indexed.
+- Not verified: a real screenshot command on a desktop, a GPU that reports load, an ssh
+  connection to a remote machine, any plugin for a third-party program such as Blender. The
+  tests use a stand-in screenshot command and a stand-in editor.
 
 ## References
 
