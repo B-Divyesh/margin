@@ -59,6 +59,43 @@ export async function startServer(o = {}) {
 }
 
 /**
+ * startMistral() - a local stand-in for the speech API, so tests need no key and cost nothing.
+ * @o: {audio: Buffer returned as synthesised speech, heard: text returned for every recording,
+ *      delay: ms before each reply}
+ *
+ * Return: {url, calls: [{path, auth, body|fields}], stop()}.
+ */
+export async function startMistral(o = {}) {
+	const http = await import('node:http');
+	const calls = [];
+	const srv = http.createServer((req, res) => {
+		const chunks = [];
+		req.on('data', c => chunks.push(c));
+		req.on('end', async () => {
+			const raw = Buffer.concat(chunks);
+			const call = { path: req.url, method: req.method, auth: req.headers.authorization || '', type: req.headers['content-type'] || '', bytes: raw.length, t: Date.now() };
+			if (call.type.startsWith('application/json')) call.body = JSON.parse(raw.toString('utf8'));
+			if (call.type.startsWith('multipart/form-data')) {
+				const text = raw.toString('latin1');
+				call.fields = Object.fromEntries([...text.matchAll(/name="(\w+)"\r\n\r\n([^\r]*)\r\n/g)].map(m => [m[1], m[2]]));
+				const f = /name="file"; filename="([^"]+)"\r\nContent-Type: ([^\r]+)\r\n\r\n/.exec(text);
+				if (f) { call.file = { name: f[1], type: f[2], bytes: raw.length - (f.index + f[0].length) - (call.type.split('boundary=')[1].length + 8) }; }
+			}
+			calls.push(call);
+			if (o.delay) await sleep(o.delay);
+			const send = (status, body) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(body)); };
+			if (!/^Bearer .{8,}/.test(call.auth)) return send(401, { message: 'Unauthorized' });
+			if (req.url === '/v1/audio/voices') return send(200, { items: [{ id: 'voice-1', name: 'Jane - Calm' }, { id: 'voice-2', name: 'Paul - Neutral' }], total: 2 });
+			if (req.url === '/v1/audio/speech') return send(200, { audio_data: (o.audio || Buffer.alloc(0)).toString('base64') });
+			if (req.url === '/v1/audio/transcriptions') return send(200, { text: o.heard ?? 'why is that' });
+			send(404, { message: 'no such route' });
+		});
+	});
+	await new Promise(r => srv.listen(0, '127.0.0.1', r));
+	return { url: `http://127.0.0.1:${srv.address().port}/v1`, calls, stop: () => new Promise(r => { srv.closeAllConnections?.(); srv.close(r); }) };
+}
+
+/**
  * startBrowser() - launch a headless browser.
  * @o: {video: .y4m or .mjpeg file for the fake camera, audio: .wav file for the fake
  *      microphone, width, height, headful}

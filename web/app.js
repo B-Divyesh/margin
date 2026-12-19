@@ -127,6 +127,7 @@ function onClaude(ev) {
 		if (edit.tag === 'codelink') { for (const x of app.extensions) x.onCodeLink?.({ block: edit.anchor.block, file: edit.attrs.file, start: +edit.attrs.start || 1, end: +edit.attrs.end || +edit.attrs.start || 1, why: ev.content.trim() }); return; }
 		const done = op.handle?.commit(ev.content);
 		if (!done) return;
+		view.reveal(done.id);                                 // the finished edit may have grown past the bottom of the view
 		turn.made.push(done.id);
 		const { live, ...stored } = done;
 		postJson(`/api/doc/${app.doc.id}/edits`, stored).catch(err => toast('Could not save the edit: ' + err.message));

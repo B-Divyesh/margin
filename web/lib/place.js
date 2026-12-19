@@ -2,8 +2,9 @@
  * place.js - where to put something that floats over the document.
  *
  * A callout (pointer caption, flow card) must not cover what the reader is reading. place()
- * tries the four sides of the target and returns the position that covers the least of the
- * rectangles to avoid, with a small preference for staying close and for the right-hand side.
+ * tries the four sides of the target, each in three alignments, and returns the position that
+ * covers the least of the rectangles to avoid, with a small preference for the right-hand
+ * side. A position that covers the target itself is used only when no other exists.
  *
  * Rectangles are {x, y, w, h} in one coordinate system (viewport pixels).
  */
@@ -25,19 +26,18 @@ const clamp = (v, lo, hi) => Math.min(Math.max(v, lo), Math.max(lo, hi));
 export function place({ target, size, viewport, avoid = [], gap = 12, margin = 8 }) {
 	const vp = { x: viewport.x || 0, y: viewport.y || 0, w: viewport.w, h: viewport.h };
 	const cx = target.x + target.w / 2, cy = target.y + target.h / 2;
-	const raw = [
-		{ side: 'right', x: target.x + target.w + gap, y: cy - size.h / 2, bias: 0 },
-		{ side: 'below', x: cx - size.w / 2, y: target.y + target.h + gap, bias: 40 },
-		{ side: 'left', x: target.x - gap - size.w, y: cy - size.h / 2, bias: 80 },
-		{ side: 'above', x: cx - size.w / 2, y: target.y - gap - size.h, bias: 120 },
-	];
+	// Each side in three alignments: centred on the target, and flush with either end of it.
+	const along = (start, len, own) => [[start + len / 2 - own / 2, 0], [start, 6], [start + len - own, 6]];
+	const raw = [];
+	for (const [y, b] of along(target.y, target.h, size.h)) raw.push({ side: 'right', x: target.x + target.w + gap, y, bias: b }, { side: 'left', x: target.x - gap - size.w, y, bias: 80 + b });
+	for (const [x, b] of along(target.x, target.w, size.w)) raw.push({ side: 'below', x, y: target.y + target.h + gap, bias: 40 + b }, { side: 'above', x, y: target.y - gap - size.h, bias: 120 + b });
 	let best = null;
 	for (const c of raw) {
 		const x = clamp(c.x, vp.x + margin, vp.x + vp.w - size.w - margin);
 		const y = clamp(c.y, vp.y + margin, vp.y + vp.h - size.h - margin);
 		const r = { x, y, w: size.w, h: size.h };
 		let cost = c.bias + Math.abs(x - c.x) + Math.abs(y - c.y);          // being pushed by the edge
-		cost += overlap(r, target) * 50;                                     // never sit on the target
+		cost += overlap(r, target) * 1e6;                                    // covering the target loses to anything else
 		for (const a of avoid) cost += overlap(r, a) * (a.weight ?? 1);
 		if (!best || cost < best.cost) best = { x, y, side: c.side, cost };
 	}

@@ -323,6 +323,12 @@ fn route(ctx: &Arc<Ctx>, req: Request) -> Result<Response, Response> {
                 Err(voice::VoiceError(status, msg)) => fail(status, msg),
             }
         }
+        // The pieces a text is spoken in. The reader fetches the audio of each piece with /api/tts.
+        ("POST", ["api", "tts", "plan"]) => {
+            let b = req.json()?;
+            let text = match b["html"].as_str() { Some(h) => voice::speakable(h), None => b["text"].as_str().unwrap_or("").to_string() };
+            Response::json(200, &json!({ "chunks": voice::plan(&text) }))
+        }
         ("POST", ["api", "stt"]) => match voice::transcribe(&req.body, req.header("content-type").unwrap_or("audio/webm")) {
             Ok(text) => Response::json(200, &json!({ "text": text })),
             Err(voice::VoiceError(status, msg)) => fail(status, msg),

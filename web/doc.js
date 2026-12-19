@@ -501,12 +501,21 @@ export class DocView {
 
 	editTimes() { return [...this.edits.values()].map(r => r.edit.t); }
 
-	/** scrollTo() - bring a block (or an edit) into view if it is not already comfortably visible. */
+	/**
+	 * reveal() - bring a block or an edit into view with the smallest scroll that does it.
+	 * The comfortable band excludes the top 60 px and the bottom 120 px (the ask bar). If the
+	 * element is taller than the band its start is shown.
+	 */
 	reveal(target, { smooth = true } = {}) {
-		const el = typeof target === 'string' ? (this.edits.get(target)?.el || this.byId.get(target)?.el) : target;
-		if (!el) return;
-		const r = el.getBoundingClientRect(), h = this.win.innerHeight;
-		if (r.top >= 60 && r.bottom <= h - 110) return;
-		this.win.scrollBy({ top: r.top - h * 0.3, behavior: smooth ? 'smooth' : 'auto' });
+		const el = typeof target === 'string' ? (this.edits.get(target)?.el || (this.byId.get(target) && this.#visibleEl(this.byId.get(target)))) : target;
+		if (!el) return 0;
+		const r = el.getBoundingClientRect(), top = 60, bottom = this.win.innerHeight - 120;
+		if (r.top >= top && r.bottom <= bottom) return 0;
+		let dy = r.bottom > bottom ? r.bottom - bottom : r.top - top;
+		if (r.top - dy < top) dy = r.top - top;
+		if (Math.abs(dy) < 1) return 0;
+		this.hooks.onAutoScroll?.();
+		this.win.scrollBy({ top: dy, behavior: smooth ? 'smooth' : 'auto' });
+		return dy;
 	}
 }

@@ -1,7 +1,10 @@
 /**
  * voice.js (client) - speaking and listening.
  *
- * Speaking happens only while audio is on: each finished note is read aloud, in order.
+ * Speaking happens only while audio is on: each finished note is read aloud, in order. A note
+ * is spoken in pieces (first one sentence, then groups of sentences): the first piece starts
+ * as soon as it is synthesised and the next is fetched while it plays.
+ *
  * Listening is push-to-talk: hold Space, speak, release. A short tap of Space still scrolls.
  */
 const HOLD_MS = 230;          // Space held longer than this is talking, shorter is a page scroll
@@ -12,12 +15,16 @@ export class Voice {
 		this.api = api; this.ui = ui;
 		this.audioOn = false; this.queue = []; this.playing = null; this.gen = 0;
 		this.available = false;
+		this.stats = { spoken: 0, firstAudioMs: [] };
 	}
 
 	setAudio(on) {
 		this.audioOn = !!on;
-		if (!on) this.stopSpeaking();
+		if (on) this.warm(); else this.stopSpeaking();
 	}
+
+	/** warm() - open the connection to the speech service before it is needed. */
+	warm() { if (this.available) this.api('/api/voice/warm', { method: 'POST' }).catch(() => {}); }
 
 	/**
 	 * speak() - read text aloud if audio is on.
@@ -28,26 +35,42 @@ export class Voice {
 	 */
 	speak(payload) {
 		if (!this.audioOn || !this.available) return null;
-		return new Promise(resolve => { this.queue.push({ payload, resolve, gen: this.gen }); this.#pump(); });
+		return new Promise(resolve => { this.queue.push({ payload, resolve, gen: this.gen, t0: performance.now() }); this.#pump(); });
 	}
+
+	async #json(path, body) {
+		const r = await this.api(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+		if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || 'speech failed');
+		return r;
+	}
+	async #audio(text) { return URL.createObjectURL(await (await this.#json('/api/tts', { text })).blob()); }
 
 	async #pump() {
 		if (this.playing) return;
 		const item = this.queue.shift(); if (!item) return;
 		this.playing = item;
+		const live = () => item.gen === this.gen && this.audioOn;
 		try {
-			const r = await this.api('/api/tts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(item.payload) });
-			if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || 'speech failed');
-			const url = URL.createObjectURL(await r.blob());
-			if (item.gen === this.gen && this.audioOn) {
-				await new Promise(done => {
-					const a = new Audio(url); item.audio = a;
-					a.onended = a.onerror = done; item.done = done;
-					a.play().catch(done);
-				});
+			const p = item.payload;
+			const chunks = p.text && p.text.length < 200 ? [p.text] : (await (await this.#json('/api/tts/plan', p)).json()).chunks;
+			let next = chunks.length ? this.#audio(chunks[0]) : null;
+			for (let i = 0; i < chunks.length && live(); i++) {
+				const url = await next;
+				next = i + 1 < chunks.length ? this.#audio(chunks[i + 1]) : null;        // fetched while this piece plays
+				next?.catch(() => {});
+				if (live()) {
+					await new Promise(done => {
+						const a = new Audio(url); item.audio = a; item.done = done;
+						a.onended = a.onerror = done;
+						a.onplaying = () => { if (i === 0) this.stats.firstAudioMs.push(Math.round(performance.now() - item.t0)); };
+						a.play().catch(done);
+					});
+					this.stats.spoken++;
+				}
+				URL.revokeObjectURL(url);
 			}
-			URL.revokeObjectURL(url);
-		} catch (err) { this.ui.toast?.(String(err.message || err)); }
+			if (next) next.then(u => URL.revokeObjectURL(u), () => {});
+		} catch (err) { if (live()) this.ui.toast?.(String(err.message || err)); }
 		item.resolve(); this.playing = null;
 		this.#pump();
 	}
@@ -69,12 +92,15 @@ export class Voice {
 	 * Return: {keydown(event), keyup(event)} to attach to every document that can have focus.
 	 */
 	bindTalkKey(o) {
-		let downAt = 0, timer = 0, rec = null, chunks = [], stream = null, recording = false, cancelled = false;
+		let downAt = 0, timer = 0, rec = null, chunks = [], stream = null, recording = false, cancelled = false, starting = false;
 		const begin = async () => {
 			if (!this.available) { this.ui.status?.('Talking needs a Mistral key (see README). Type your question instead.', 'bad'); return; }
+			starting = true;
+			this.warm();
 			try {
 				stream = stream || await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 } });
-			} catch { this.ui.status?.('Microphone is not available.', 'bad'); return; }
+			} catch { starting = false; this.ui.status?.('Microphone is not available.', 'bad'); return; }
+			starting = false;
 			if (!downAt) return;                                             // released while the permission prompt was open
 			this.stopSpeaking();
 			chunks = []; cancelled = false;
@@ -83,13 +109,17 @@ export class Voice {
 			rec.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
 			rec.onstop = async () => {
 				recording = false; o.onEnd?.();
-				const blob = new Blob(chunks, { type: rec.mimeType || 'audio/webm' });
-				if (cancelled || blob.size < 1200) { this.ui.status?.(cancelled ? '' : 'Too short. Hold Space while you speak.', cancelled ? '' : 'bad'); return; }
+				const type = (rec.mimeType || 'audio/webm').split(';')[0];
+				const blob = new Blob(chunks, { type });
+				if (cancelled) { this.ui.status?.(''); return; }
+				if (blob.size < 1200) { this.ui.status?.('Too short. Hold Space while you speak.', 'bad'); return; }
 				this.ui.status?.('transcribing …');
 				try {
-					const r = await this.api('/api/stt', { method: 'POST', headers: { 'Content-Type': (rec.mimeType || 'audio/webm').split(';')[0] }, body: blob });
+					const t0 = performance.now();
+					const r = await this.api('/api/stt', { method: 'POST', headers: { 'Content-Type': type }, body: blob });
 					const j = await r.json();
 					if (!r.ok) throw new Error(j.error || 'transcription failed');
+					this.stats.sttMs = Math.round(performance.now() - t0);
 					if (j.text) o.onText(j.text); else this.ui.status?.('Heard nothing.', 'bad');
 				} catch (err) { this.ui.status?.(String(err.message || err), 'bad'); }
 			};
@@ -112,7 +142,7 @@ export class Voice {
 				if (e.code !== 'Space' || !downAt) return false;
 				e.preventDefault();
 				const held = performance.now() - downAt; downAt = 0; clearTimeout(timer);
-				if (recording) end(); else if (held < HOLD_MS) o.onTap?.();
+				if (recording) end(); else if (held < HOLD_MS && !starting) o.onTap?.();
 				return true;
 			},
 			release: () => { stream?.getTracks().forEach(t => t.stop()); stream = null; },

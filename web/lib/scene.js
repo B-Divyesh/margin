@@ -77,8 +77,8 @@ export function normalizeScene(input) {
 			else continue;
 		} else {
 			const hasPos = Number.isFinite(Number(r.x)) && Number.isFinite(Number(r.y));
-			if (r.type === 'box') { it.w = num(r.w, Math.max(70, it.text.length * 8 + 24), 24, w); it.h = num(r.h, 44, 20, h); }
-			if (r.type === 'circle') it.r = num(r.r, 24, 6, Math.min(w, h) / 2);
+			if (r.type === 'box') { it.w = num(r.w, Math.max(70, it.text.length * 8 + 24), 24, w - 8); it.h = num(r.h, 44, 20, h - 8); }
+			if (r.type === 'circle') it.r = num(r.r, 24, 6, (Math.min(w, h) - 8) / 2);
 			if (r.type === 'matrix') {
 				it.rows = (Array.isArray(r.rows) ? r.rows : []).slice(0, 6).map(row => (Array.isArray(row) ? row : [row]).slice(0, 8).map(v => str(typeof v === 'number' ? +v.toFixed(3) : v, 9)));
 				if (!it.rows.length) continue;
@@ -87,9 +87,9 @@ export function normalizeScene(input) {
 			it.x = hasPos ? num(r.x, 0, 0, w) : 30 + (auto % 4) * 170 + (r.type === 'circle' || r.type === 'text' ? 60 : 0);
 			it.y = hasPos ? num(r.y, 0, 0, h) : 40 + Math.floor(auto / 4) * 80 + (r.type === 'circle' || r.type === 'text' ? 22 : 0);
 			if (!hasPos) auto++;
-			const b = bounds(it);                                                // keep it on the stage
-			const dx = Math.min(0, w - 4 - (b.x + b.w)) + Math.max(0, 4 - b.x), dy = Math.min(0, h - 4 - (b.y + b.h)) + Math.max(0, 4 - b.y);
-			it.x += dx; it.y += dy;
+			const b = bounds(it);                                                // keep it on the stage, 4 px from every edge
+			it.x += Math.min(Math.max(b.x, 4), Math.max(4, w - 4 - b.w)) - b.x;
+			it.y += Math.min(Math.max(b.y, 4), Math.max(4, h - 4 - b.h)) - b.y;
 		}
 		ids.add(id); items.push(it);
 	}

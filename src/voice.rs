@@ -14,7 +14,10 @@ use std::fs;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-const API: &str = "https://api.mistral.ai/v1";
+/// api() - base URL of the speech API. MARGIN_MISTRAL_URL replaces it; the tests point it at a local mock.
+fn api() -> String {
+    std::env::var("MARGIN_MISTRAL_URL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "https://api.mistral.ai/v1".into())
+}
 
 /// A failure with the HTTP status the reader should see.
 pub struct VoiceError(pub u16, pub String);
@@ -85,7 +88,7 @@ fn voice_id() -> Result<String, VoiceError> {
     static V: Mutex<Option<String>> = Mutex::new(None);
     if let Some(v) = V.lock().unwrap().clone() { return Ok(v); }
     let k = need_key()?;
-    let d = finish("/audio/voices", agent().get(&format!("{API}/audio/voices")).header("Authorization", &format!("Bearer {k}")).call())?;
+    let d = finish("/audio/voices", agent().get(&format!("{}/audio/voices", api())).header("Authorization", &format!("Bearer {k}")).call())?;
     let want = cfg_str("voice", "voice");
     let items = d["items"].as_array().or(d["data"].as_array()).cloned().unwrap_or_default();
     let name = |v: &Value| v["name"].as_str().unwrap_or("").to_lowercase();
@@ -115,11 +118,53 @@ pub fn speak(text: &str) -> Result<Vec<u8>, VoiceError> {
     let file = dirs().cache.join("tts").join(format!("{:016x}{:016x}.mp3", fnv64(format!("{model}|{vid}|{text}").as_bytes()), fnv64(text.as_bytes())));
     if let Ok(b) = fs::read(&file) { if !b.is_empty() { return Ok(b); } }
     let body = json!({ "model": model, "input": text, "voice_id": vid, "response_format": "mp3" }).to_string();
-    let d = finish("/audio/speech", agent().post(&format!("{API}/audio/speech")).header("Authorization", &format!("Bearer {k}")).header("Content-Type", "application/json").send(body.as_bytes()))?;
+    let d = finish("/audio/speech", agent().post(&format!("{}/audio/speech", api())).header("Authorization", &format!("Bearer {k}")).header("Content-Type", "application/json").send(body.as_bytes()))?;
     let b64 = d["audio_data"].as_str().ok_or_else(|| VoiceError(502, "Mistral speech: no audio in the reply".into()))?;
     let audio = base64::engine::general_purpose::STANDARD.decode(b64.trim()).map_err(|_| VoiceError(502, "Mistral speech: audio is not base64".into()))?;
     let _ = write_atomic(&file, &audio);
     Ok(audio)
+}
+
+/// plan() - split text into pieces to synthesise one after another.
+///
+/// The first piece is one sentence, so speech starts after the time it takes to synthesise a
+/// sentence, not the whole note. Later pieces are groups of sentences up to about 400
+/// characters; each is fetched while the one before it plays.
+pub fn plan(text: &str) -> Vec<String> {
+    let text: String = squash(text).chars().take(6000).collect();
+    let chars: Vec<char> = text.chars().collect();
+    let len = |s: &str| s.chars().count();
+    let mut sentences: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for (i, c) in chars.iter().enumerate() {
+        cur.push(*c);
+        if !matches!(c, '.' | '?' | '!') || chars.get(i + 1).is_some_and(|n| *n != ' ') { continue; }      // "0.5" and "a.b" are not sentence ends
+        let word = cur.trim_end_matches('.').rsplit(' ').next().unwrap_or("").to_lowercase();
+        if *c == '.' && matches!(word.as_str(), "e.g" | "i.e" | "vs" | "cf" | "fig" | "eq" | "no" | "approx") { continue; }
+        if len(cur.trim()) >= 2 { sentences.push(cur.trim().to_string()); cur.clear(); }
+    }
+    if !cur.trim().is_empty() { sentences.push(cur.trim().to_string()); }
+    let mut out: Vec<String> = Vec::new();
+    for s in sentences {
+        let join = match out.last() {
+            None => false,
+            Some(last) if out.len() == 1 => len(last) < 16,                 // the first piece is one sentence, unless it is as short as "Yes."
+            Some(last) => len(last) + len(&s) < 400,
+        };
+        if join { let last = out.last_mut().unwrap(); last.push(' '); last.push_str(&s); } else { out.push(s); }
+    }
+    // a single very long sentence is cut at spaces
+    out.into_iter().flat_map(|p| {
+        if len(&p) <= 600 { return vec![p]; }
+        let (mut parts, mut cur) = (Vec::new(), String::new());
+        for w in p.split(' ') {
+            if len(&cur) + len(w) > 380 && !cur.is_empty() { parts.push(std::mem::take(&mut cur)); }
+            if !cur.is_empty() { cur.push(' '); }
+            cur.push_str(w);
+        }
+        if !cur.is_empty() { parts.push(cur); }
+        parts
+    }).collect()
 }
 
 /// multipart() - a multipart/form-data body. Return: (content type, body).
@@ -149,7 +194,7 @@ pub fn transcribe(audio: &[u8], mime: &str) -> Result<String, VoiceError> {
     let mut fields = vec![("model", model.as_str())];
     if !lang.is_empty() { fields.push(("language", lang.as_str())); }
     let (ctype, body) = multipart(&fields, &format!("speech.{ext}"), mime, audio);
-    let d = finish("/audio/transcriptions", agent().post(&format!("{API}/audio/transcriptions")).header("Authorization", &format!("Bearer {k}")).header("Content-Type", &ctype).send(&body[..]))?;
+    let d = finish("/audio/transcriptions", agent().post(&format!("{}/audio/transcriptions", api())).header("Authorization", &format!("Bearer {k}")).header("Content-Type", &ctype).send(&body[..]))?;
     Ok(d["text"].as_str().unwrap_or("").trim().to_string())
 }
 
@@ -169,7 +214,7 @@ pub fn speakable(html: &str) -> String {
             let close = format!("</{name}");
             i = crate::store::find_ci(html, &close, end).and_then(|c| html[c..].find('>').map(|o| c + o + 1)).unwrap_or(html.len());
             out.push(' ');
-        } else if tag == "sub" { out.push(' '); }
+        } else if tag == "sub" || tag == "/sub" || tag == "/sup" { out.push(' '); }
         else if tag == "sup" { out.push_str(" to the "); }
         else if tag.starts_with('/') && matches!(name.as_str(), "p" | "li" | "dd" | "dt" | "tr") || name == "br" { out.push_str(". "); }
     }
@@ -192,9 +237,30 @@ mod tests {
 
     #[test]
     fn speech_text() {
-        assert_eq!(speakable("<p>The sum is w<sub>1</sub>x<sub>1</sub>.</p><p>Then x<sup>2</sup> &lt; 4</p>"), "The sum is w 1x 1. Then x to the 2 less than 4.");
+        assert_eq!(speakable("<p>The sum is w<sub>1</sub>x<sub>1</sub>.</p><p>Then x<sup>2</sup> &lt; 4</p>"), "The sum is w 1 x 1. Then x to the 2 less than 4.");
         assert_eq!(speakable("<p>Before</p><pre>code\nhere</pre><ul><li>one</li><li>two</li></ul>"), "Before. one. two.");
         assert_eq!(speakable("plain"), "plain");
+    }
+
+    #[test]
+    fn pieces() {
+        assert_eq!(plan("The sum adds one term per input, weighted by w. With x = 0.5 and w = 2 the term is 1.0. Then the bias is added."),
+            vec!["The sum adds one term per input, weighted by w.", "With x = 0.5 and w = 2 the term is 1.0. Then the bias is added."]);
+        // a very short opener is joined with the next sentence; "e.g." does not end a sentence
+        assert_eq!(plan("Yes. It is the bias, e.g. a constant added at the end. More follows here."), vec!["Yes. It is the bias, e.g. a constant added at the end.", "More follows here."]);
+        assert_eq!(plan("Yes. It is the bias. Done. And more."), vec!["Yes. It is the bias.", "Done. And more."]);
+        assert_eq!(plan("The ratio is: a to b. Next."), vec!["The ratio is: a to b.", "Next."]);
+        assert_eq!(plan("no sentence end"), vec!["no sentence end"]);
+        assert!(plan("").is_empty());
+        let long = "word ".repeat(300);
+        let parts = plan(&long);
+        assert!(parts.len() >= 3 && parts.iter().all(|p| p.chars().count() <= 400), "{:?}", parts.iter().map(|p| p.len()).collect::<Vec<_>>());
+        assert_eq!(parts.join(" "), long.trim());
+        let many = (1..=30).map(|i| format!("Sentence number {i} is here.")).collect::<Vec<_>>().join(" ");
+        let parts = plan(&many);
+        assert_eq!(parts[0], "Sentence number 1 is here.");
+        assert!(parts[1..].iter().all(|p| p.chars().count() < 400));
+        assert_eq!(parts.join(" "), many);
     }
 
     #[test]

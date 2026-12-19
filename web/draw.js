@@ -12,7 +12,7 @@ export const POINTER_STYLE = `
 #mg-layer{position:fixed;inset:0;pointer-events:none;z-index:30}
 #mg-pointer{position:absolute;left:0;top:0;width:22px;height:22px;margin:-3px 0 0 -3px;opacity:0;transition:opacity .25s;color:var(--mg-accent);filter:drop-shadow(0 2px 3px rgb(0 0 0 / .3))}
 #mg-pointer.on{opacity:1}
-#mg-spot{position:absolute;border:2px solid var(--mg-accent);border-radius:5px;opacity:0;transition:opacity .25s,left .2s,top .2s,width .2s,height .2s;box-shadow:0 0 0 4px color-mix(in srgb,var(--mg-accent) 18%,transparent)}
+#mg-spot{position:absolute;box-sizing:border-box;border:2px solid var(--mg-accent);border-radius:5px;opacity:0;transition:opacity .25s,left .2s,top .2s,width .2s,height .2s;box-shadow:0 0 0 4px color-mix(in srgb,var(--mg-accent) 18%,transparent)}
 #mg-spot.on{opacity:1}
 #mg-callout{position:absolute;max-width:min(40ch,60vw);padding:8px 12px;background:var(--mg-bg);color:var(--mg-ink);border:1px solid var(--mg-rule);border-left:3px solid var(--mg-accent);border-radius:0 6px 6px 0;font-size:.95em;line-height:1.4;opacity:0;transition:opacity .25s,left .25s,top .25s;box-shadow:0 6px 20px rgb(0 0 0 / .22);pointer-events:auto}
 #mg-callout.on{opacity:1}
@@ -93,6 +93,7 @@ export class Pointer {
 			const to = { x: Math.max(6, r.left - 6), y: Math.min(vh - 10, Math.max(8, r.top + Math.min(r.height / 2, 14))) };
 			const from = this.pos || { x: vw - 60, y: vh - 120 };
 			this.callout.classList.remove('on');
+			this.ptr.style.transform = `translate(${from.x}px,${from.y}px)`;      // place it before it becomes visible
 			this.ptr.classList.add('on');
 			const ms = flightMs(from, to), t0 = w.performance.now();
 			await new Promise(done => {
