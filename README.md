@@ -274,6 +274,7 @@ Configuration is `~/.config/margin/config.json`; every key is optional.
 | `coach.model` | `"haiku"` | Model alias for coach turns. |
 | `coach.maxPerHour`, `coach.minGapSeconds` | `20`, `15` | Ceilings: coach turns per hour over all documents; seconds between two turns of one document. |
 | `coach.timeoutSeconds` | `20` | A coach turn that takes longer is given up. |
+| `coach.policy` | none | Numbers of the page's coach policy, by the names of the first table of section 7.10.2, in ms: `{ "pauseMs": 20000 }`. A name the table does not have is ignored. The tests shorten the waits here. |
 | `remote.shareHosts` | `false` | Whether ssh host aliases may be named in what Claude is told. |
 | `screen.command` | `"grim -"` | Screenshot command for the `screen` switch in the ask line (section 7.6); must write a PNG to standard output. |
 | `plugins.<name>.commands` | none | Commands the plugin `<name>.js` may run through `app.run()`: `{ "<command>": ["program", "argument", ...] }` (section 7.7). |
@@ -404,7 +405,7 @@ Super: a tiling window manager owns it.
 | `Enter` | In the ask box: ask |
 | `Shift+Enter` | In the ask box: ask for a deeper answer |
 | `Up` | In the ask box: earlier questions |
-| `Esc` | Leave a box; then stop the pointer, the answer, the voice |
+| `Esc` | Leave a box; then stop the pointer, the answer, a walk, the voice |
 | `hold Space` | Talk; release to ask (needs a speech key) |
 | `Space`, `PageDown` | Page down |
 | `Shift+Space`, `PageUp`, `b` | Page up |
@@ -427,6 +428,9 @@ Super: a tiling window manager owns it.
 | `]` | Workspace: the next tab |
 | `Alt+Right` | Keys to the Workspace |
 | `Alt+Left` | Keys back to the document |
+| `Alt+H` | Coach: a hint for the line of code you are on |
+| `Right`, `Enter` | In a walk: the next step |
+| `Left` | In a walk: the step before |
 | `Alt+Shift+Left` | Divider: 5 % less for the document |
 | `Alt+Shift+Right` | Divider: 5 % more for the document |
 | `,` | Settings |
@@ -816,6 +820,9 @@ next to the one looked at, in 1 of 4 runs of the browser tests).
   each part and lets the reader leave it out (7.6).
 - Text typed into the editor is not lost: it is kept as a draft until saved or discarded, and the
   editor does not leave a file that holds unsaved text (7.5.1).
+- Claude can open the pane, propose code, give a hint and walk the reader through the document
+  (7.8). While the reader writes code a coach may put one line under the code; it never moves
+  the caret, takes the keyboard, saves or runs anything (7.10).
 
     open document
          │  analyse(): keyword weights, file name, git ancestry, file paths named in the text
@@ -824,8 +831,14 @@ next to the one looked at, in 1 of 4 runs of the browser tests).
          │
          ├─ project, kind spec ──▶ pane opens on the first file the text names;
          │                         one background Claude call links passages to code (7.3)
+         ├─ project, kind learning,
+         │  or a folder of the
+         │  files the text names ─▶ pane opens on the first file the text names (7.10.1)
          ├─ project, other kind ─▶ chip only; the Workspace button opens the pane
          └─ no project ──────────▶ scratch directory: scratch file, terminal, run command
+
+The pane opens by itself only where the window shows both parts (2.5), and not for a document
+whose pane the reader closed. The keyboard stays in the document.
 
 ### 7.1 What a document is
 
@@ -1273,8 +1286,8 @@ A reply that held `<open file="../../etc/passwd" line="1"/>` (same run):
 
     {"id":"op1","kind":"claude","tag":"open","turn":"tn6u47lm","type":"dropped","why":"outside the workspace"}
 
-Note: this section and 7.9 describe the server and the wire format. At this commit the page
-does not act on the six tags or on coach events yet: `web/` is unchanged.
+This section and 7.9 describe the server and the wire format. What the page does with the six
+tags and with coach events is section 7.10.
 
 ### 7.9 Coach
 
@@ -1484,6 +1497,245 @@ fills `<passage>` of a coach message. The first step that finds a passage wins.
 Note: the block list keeps a code block as one line of text with its white space squeezed.
 Step 1 therefore asks whether a squeezed line occurs in a block, bounded by spaces, not
 whether two lines are equal.
+
+### 7.10 The coach in the page
+
+**Key points**
+
+- Help comes in three tiers. Tier 0 is local and costs no Claude call: the pane opens for a
+  lesson, the strip under the code names the passage the code belongs to, the document follows
+  the code. Tier 1 is the coach turn of 7.9, asked for at a pause, a save or a failed command,
+  and mostly answered with nothing. Tier 2 is everything the reader asks for.
+- Nothing is drawn over the code or over the passage being read. The coach never moves the
+  caret, never takes the keyboard, never saves a file, never presses Enter in the terminal,
+  never shows a toast and never runs a timed pointer animation.
+- One setting: `calm` (default), `eager` or `off`, in the strip and in Settings. The strip
+  always says which.
+
+    reader types code ──▶ tier 0, local ──▶ passage link in the strip; the document follows
+          │
+          │ pause, save, failed command          (web/lib/coach.js decides; 7.10.2)
+          ▼
+    tier 1, coach turn ──▶ POST coach (7.9) ──▶ none | hint | goto | note ──▶ placed by 7.10.3
+          │
+          │ the reader asks: ask line, voice, Hint, More, Show me, Walk me through
+          ▼
+    tier 2, the reader's session ──▶ open | propose | hint | goto | step | none   (7.10.4)
+
+Source files: `web/lib/coach.js` (policy, attention, places; no DOM), `web/coach.js` (strip,
+hint, proposal, requests), `web/walk.js` (walk, way back), `web/app.js` (`workOp()`),
+`web/workspace.js` (opening the pane).
+
+#### 7.10.1 Tier 0: without a Claude call
+
+| What | Rule |
+|------|------|
+| The pane opens by itself | The document has a project and is a specification or a lesson, or its project is a folder of the files it names (7.1). The Code tab shows the first file the text names. The keyboard stays in the document. |
+| ... and when it does not | The window shows one part at a time (2.5). The reader closed the pane for this document: the choice is kept per document. |
+| Passage link | Line 1 of the strip names the passage the caret's code belongs to: `§ 2. The backward pass · names backward()`. Looked up by `POST work/passage` (7.9.6) after the caret has rested for `passageMs`. A click shows the passage and offers the way back. |
+| The document follows the code | While the reader works in the Workspace, that passage gets a thin dashed outline and is scrolled into view. A passage already in view is not scrolled. At most one scroll in `followGapMs`; none for `followHoldMs` after the reader scrolled the document by hand; none while the reader is in the document, during a walk, or with the coach `off`. |
+
+#### 7.10.2 Tier 1: when a coach turn is asked for
+
+The policy is `CoachPolicy` in `web/lib/coach.js`: a state machine fed with the reader's
+input, without timers of its own. `test/unit/coach.test.js` runs it against a scripted clock.
+
+| Event | Conditions, all of them | Result |
+|-------|-------------------------|--------|
+| typing | a key less than `typingMs` ago | Nothing is asked. A coach turn in flight is stopped (`POST coach/stop`); its reply is never shown. |
+| pause | the last key was in the editor; no key for `pauseMs`; `pauseMinLines` lines changed since the last coach turn; `minGapMs` since the last request; fewer than `maxPerHour` in the last 60 minutes | turn `pause` |
+| save | `saveMinLines` lines changed; no key for `typingMs`, within `saveWindowMs` of the save; the same gap and budget | turn `save` |
+| a command failed | the terminal quiet for `failSettleMs`; `minGapFailMs` since the last request; fewer than `maxFailPerHour` in the last 60 minutes | turn `fail`. A hint that arrives while the reader types waits for a pause, `holdFailMs` at most. |
+| a question is asked | | The coach turn in flight is ended by the server; its reply is not shown. |
+| away | no input for `awayMs`, or the window hidden | Nothing is asked. |
+| **Hint**, `Alt+H` | any time, also when quiet or `off` | turn `asked`: outside all budgets, costs no back-off. |
+
+The numbers (program output of `node scripts/coach.mjs`; the server's ceilings at their
+defaults; `eager` is empty where it equals `calm`):
+
+| Name | calm | eager | Meaning |
+|------|------|-------|---------|
+| `typingMs` | 2 s |  | A key within this time: the reader is typing. Nothing is asked, nothing new is drawn. |
+| `pauseMs` | 15 s | 8 s | No key for this long after typing: a pause. |
+| `pauseMinLines` | 3 |  | Lines changed since the last coach turn that make a pause worth a turn. |
+| `saveMinLines` | 3 |  | The same for a save. |
+| `saveWindowMs` | 5 s |  | A save counts for this long. |
+| `failSettleMs` | 1.5 s |  | The terminal is quiet this long after a failed command. |
+| `minGapMs` | 90 s | 30 s | From any coach request to the next one at a pause or a save. |
+| `minGapFailMs` | 20 s | 15 s | From any coach request to one after a failed command. |
+| `maxPerHour` | 12 | 20 | Requests at a pause or a save, in any 60 minutes. |
+| `maxFailPerHour` | 8 | 20 | Requests after a failed command, in any 60 minutes. |
+| `shownGapMs` | 60 s | 30 s | From one hint nobody asked for to the next. |
+| `maxShownPerHour` | 6 | 20 | Hints shown at a pause or a save, in any 60 minutes. |
+| `holdFailMs` | 60 s |  | A hint after a failure that arrives while the reader types waits this long at most. |
+| `replyTimeoutMs` | 20 s |  | A request without a reply is given up. |
+| `backoffDismiss` | x2 |  | A hint closed with x: the pause and the gaps grow by this factor. |
+| `backoffIgnore` | x1.5 |  | A hint left alone until it goes: the same, smaller. |
+| `pauseMaxMs` | 2 min |  | The pause never grows beyond this. |
+| `gapMaxMs` | 10 min |  | The gap never grows beyond this. |
+| `quietAfter` | 3 |  | Hints closed with x ... |
+| `quietWindowMs` | 10 min |  | ... within this time ... |
+| `quietMs` | 15 min |  | ... make the coach quiet for this long. |
+| `awayMs` | 3 min |  | No input for this long: the reader is away. Nothing is asked. |
+| `passageMs` | 2 s |  | The caret rests this long before the passage of its code is looked up. |
+| `followGapMs` | 10 s |  | The document is scrolled to follow the code at most once in this time. |
+| `followHoldMs` | 20 s |  | After the reader scrolled the document by hand it is not scrolled for this long. |
+| `hintMs` | 2 min |  | A hint nobody touched goes after this long (ignored). |
+| `acceptMs` | 60 s |  | The hinted line edited within this time: accepted. |
+| `linkMs` | 2 min |  | A passage offered as a link stays this long. |
+| `backMs` | 30 s |  | The way back after a scroll is offered this long. |
+| `notesPerHour` | 2 |  | Notes a coach turn may write into the document, in any 60 minutes. |
+
+`coach.policy` in config.json replaces single numbers by name (1.6). No gap is planned
+shorter than `coach.minGapSeconds` and no budget larger than `coach.maxPerHour`: the server
+would refuse the request (7.9.1).
+
+| Outcome of a hint | Detected by | Effect |
+|-------------------|-------------|--------|
+| accepted | a click on the hint, its line or its passage link, **More**, **Show me**, **Walk me through**, or the hinted line edited within `acceptMs` | The pause and the gaps return to the table's values. |
+| ignored | the hint went after `hintMs`, or another replaced it | `backoffIgnore` |
+| dismissed | `x`, or `Esc` with the keyboard in the strip | `backoffDismiss`; `quietAfter` of them within `quietWindowMs` make the coach quiet for `quietMs`. The strip then reads `quiet until HH:MM`. |
+
+Every outcome is sent to the server (`POST coach/outcome`), which lists it for the next turn
+(7.9.5).
+
+Where the numbers come from:
+
+| Rule | Source |
+|------|--------|
+| Nothing while the reader types; a suggestion is dropped when typing resumes | Chen et al. 2025: the variant that suggested after 5 s idle and kept suggesting was preferred by 47 % of participants, the two calmer ones by 90 % and 80 %. |
+| `pauseMs` 15 s, `awayMs` 180 s | Shrestha et al. 2022: pauses of programmers fall in classes, 2 to 15 s (thinking about the line) and 15 to 180 s (planning). A turn is asked at the end of the first class; the end of the second is "away". |
+| A turn only after several changed lines, a save or a failed command | Pu et al. 2025: of 398 unasked interventions, those after a multi-line change were taken up in 73.1 % of cases, after a program run in 66.7 %. Kuo et al. 2026: 52 % at a boundary against 31 % in the middle of a task. |
+| At least 20 s between requests | Chen et al. 2025: the preferred variants kept 20 s between suggestions. |
+| Longer waits after an ignored or dismissed hint; quiet after three | Horvitz 1999: keep the cost of a poor guess low, remember recent interactions. Pu et al. 2025 added 30 s of idle time per ignored intervention. |
+| Budgets of 12 and 8 an hour, apart | The design's simulation of four kinds of reader, 300 hours each (not part of this repository): 7.2 to 10.1 requests and 2.6 to 4.3 hints an hour. With one shared budget the pause turns used up the hour in 31 % of hours, so failures have their own. |
+| One setting, and Quiet | Chen et al. 2025 and Kuo et al. 2026: let the reader decide when and how often. |
+
+Note: the percentages are those of the cited studies. They were not measured with Margin.
+
+#### 7.10.3 Where an answer is drawn
+
+| Output | Place | Why it cannot cover the caret or the reading line | It goes when |
+|--------|-------|----------------------------------------------------|--------------|
+| hint | Line 2 of the strip under the code, one line, the whole text in the tooltip and after a click. A dot in the gutter at its line. | The strip is a grid row of its own under the code; the gutter is its own column. When the row appears the code scrolls so that the caret line stays in view. | `x`, `Esc` in the strip, after `hintMs`, or its line is edited. |
+| hint for a file or tab not shown | The same strip line; the line number is a link `FILE:N`; a ring on the Code tab. | No tab or file is switched. | the same |
+| proposal (asked) | A row between the code and the strip: label, place, **Keep**, **Discard**, the code as a diff. A dashed line (insert) or a tinted band (replace) marks the place in the code. | The text is not touched until **Keep**. | **Keep**: one edit, `Ctrl+Z` takes it back; not saved. **Discard**: the text is byte for byte as it was. |
+| goto | The document scrolls by the smallest amount and the passage flashes; no pointer, no caption, no speech. From a coach turn only while the reader works in the Workspace; else the passage link in the strip reads `→ § ...` for `linkMs`. | The reader is not reading the document then. | **Back to where you were** for `backMs`. |
+| note of a coach turn | After its passage, written without a scroll. At the passage the reader's mark is on, or one beside it, it waits until the mark has moved on (10 minutes at most). | Outside the lines being read. | The controls of every edit (section 3). |
+| walk (asked) | A row above the ask line: `Step 2 of 3`, the caption, the file and line as a button, **Back**, **Next**, **End**. The passage gets an outline; with a file, the lines are marked in the editor. | Outside the text. The editor is not changed while the keyboard is in it. | **End**, `Esc`. |
+| coach at work | A dot in line 1 of the strip. | | the reply |
+
+The decisions, as `placeOf()` makes them (program output of `node scripts/coach.mjs`):
+
+| Output | Situation | `place` | `mark` |
+|--------|-----------|---------|--------|
+| `hint` | the file is on screen | `strip` | `gutter` |
+| `hint` | another file is on screen | `strip` | `tab` |
+| `hint` | the Terminal or the Machine tab is in front | `strip` | `tab` |
+| `goto` | coach turn; the reader works in the Workspace | `reveal` |  |
+| `goto` | coach turn; the reader is in the document | `link` |  |
+| `goto` | coach turn; the reader scrolled the document by hand less than 20 s ago | `link` |  |
+| `goto` | coach turn; where the reader is cannot be told | `link` |  |
+| `goto` | the reader asked | `reveal` |  |
+| `note` | coach turn; the reader reads another passage, or is in the Workspace | `doc` |  |
+| `note` | coach turn; the reader reads that passage or one beside it | `held` |  |
+
+Where the reader is working is decided by `Attention` in `web/lib/coach.js`. The first rule
+that applies wins:
+
+| Order | Signal | Meaning |
+|-------|--------|---------|
+| 1 | a key less than 2 s ago in a part | typing there |
+| 2 | the part that has the keyboard, with a key less than 30 s ago | that part |
+| 3 | the pointer moved or clicked in a part less than 8 s ago | that part |
+| 4 | a part scrolled by hand less than 3 s ago | that part |
+| 5 | gaze, only side by side, fresher than 1.5 s, error at most 60 px, beyond the divider by more than twice the error for 600 ms | that side |
+| 6 | none of these | the part of the last input; after 180 s: away |
+
+Gaze is one signal of six. Without eye tracking rules 1 to 4 and 6 decide.
+
+#### 7.10.4 Tier 2: the six tags in the page
+
+| Tag | The page | Stays with the reader |
+|-----|----------|-----------------------|
+| `open` | Opens the pane, the tab, the file, and marks the lines (`opened for you`). | The keyboard. Unsaved text of the file shown before is kept as a draft, one click away in the row of files (7.5.1). While the keyboard is in the editor the file is not changed: it is offered in the header instead. Asked for, the open pane counts as the reader's choice for this document. |
+| `propose` | Shows the file (a file that does not exist: an empty unsaved buffer) and the proposal row. With `replace` the reader's lines stay and the row shows the difference. The mark follows its lines while the reader types above them. Out of view, its place is scrolled into view once, unless the reader is typing there. | **Keep** and **Discard**. Never saved, never run. One proposal per file. Cut by Stop: marked `incomplete`. When the lines it replaces have changed, **Keep** is off and the row says so. |
+| `hint` | Line 2 of the strip and the gutter dot; with `block`, the passage link names that passage. | `x`. **More** asks why (a hint of level 2), **Show me** asks for the code as a proposal, **Walk me through** asks for steps: three questions to the reader's own session. |
+| `goto` | Scrolls and flashes; **Back to where you were** for `backMs`. | The way back. |
+| `step` | Consecutive steps are one walk. It waits at every step: **Next** `Right` or `Enter`, **Back** `Left`, **End** `Esc`. Typing in the editor does not end it. | The pace. |
+| `none` | Draws nothing. The ask line reads `Nothing to add`, with the reason when one is given. | |
+
+An op the server dropped (7.8) is reported in the ask line: `Left out: a file outside the
+workspace.`
+
+Limits: a walk is not stored with the document's edits and is gone after a reload. The six
+tags are acted on in answers to questions from the ask line and the voice; an answer to **Ask
+Claude** in the terminal pane shows only its text.
+
+#### 7.10.5 What a coach turn sends, and how to turn it off
+
+The page sends the request of 7.9.1; the server makes the message of 7.9.2 from it, at most
+3,000 characters.
+
+| Sent | How much |
+|------|----------|
+| the text on screen around the caret, unsaved lines included | 12 lines before the caret, 8 after |
+| what changed since the last coach turn | 12 places at most, 20 lines each; the server keeps 20 lines |
+| after a failed command, the end of the terminal | 40 lines; the server keeps 10 |
+| the hints of before and what became of them | 4 |
+| the passage the code belongs to | its id; the server adds 500 characters of its text |
+| file name, caret line and column, language, time since the last key | one line |
+
+Not sent: the rest of the file, other files, the rest of the document, a screenshot, gaze,
+the machine's load. A file whose name says it holds settings or credentials, and a file
+outside the workspace, never start a coach turn.
+
+| Control | Effect |
+|---------|--------|
+| strip, **Coach**: `calm`, `eager`, `off` | The setting, kept in the browser. The same choice is in Settings. |
+| strip, **Coach**: `quiet for 5 min`, `quiet for 30 min` | No coach turn until then. |
+| `coach.enabled: false` in config.json | The server refuses every coach turn (403). The strip reads `off (config.json)`. |
+| Machine tab, **Coach** | The last 20 coach turns of the document: time, event, file and line, what was said or `nothing`, what the reader did with it (`GET coach/log`). |
+
+With the coach `off` or quiet the passage link stays, the document is not scrolled, and
+**Hint** still works: it is a question the reader asks. With the coach off in config.json,
+**Hint** asks the reader's own session instead.
+
+#### 7.10.6 Cost
+
+Measured by the design research on 2026-12-20: 22 real calls of Claude Haiku 5.5 through
+Claude Code 2.1.353, no tools, no settings files, caching off. The programs that made these
+numbers are not part of this repository, and the numbers were not measured again with this
+build (section 11).
+
+| | pause or save turn | failure turn |
+|---|--------------------|--------------|
+| message, tokens | 841 | 1,146 |
+| whole input: Claude Code 651 + coach instructions 579 + message | 2,071 | 2,376 |
+| output tokens, thinking included | 100 to 367 for `<none/>` | 290 to 567 for a hint |
+| process start to reply | 1.7 to 3.8 s for `<none/>` | 2.9 to 4.4 s for a hint |
+
+| USD per hour, list price of 2026-12-20 | Haiku 5.5 (measured) | Sonnet 5.5 | Opus 5.5 | Fable 5.2 |
+|----------------------------------------|----------------------|------------|----------|-----------|
+| simulated readers, 7.2 to 10.1 turns an hour | 0.003 to 0.004 | 0.06 to 0.07 | 0.12 to 0.14 | 0.23 to 0.29 |
+| the ceiling: 20 turns, every reply a hint | 0.009 | 0.18 | 0.36 | 0.71 |
+
+Note: only the Haiku 5.5 column rests on measured token counts. The other three are the same
+counts at those models' prices; a larger model may think longer, which was not measured.
+`coach.model` chooses the model (1.6).
+
+#### 7.10.7 Keys and controls
+
+| Key or control | Effect |
+|----------------|--------|
+| `Alt+H`, **Hint** | A hint for the line of code the caret is on. |
+| click on the hint | Shows it in full; counts as accepted. |
+| **More**, **Show me**, **Walk me through** | Ask the reader's session: why; the code as a proposal; steps through the document. |
+| `x` on the hint | Dismisses it. |
+| passage link | Shows the passage in the document. |
+| **Keep**, **Discard** | Put a proposal into the text, or drop it. `Ctrl+Z` takes a **Keep** back. |
+| `Right` or `Enter`, `Left`, `Esc` | In a walk, while the keyboard is in the document: next step, step before, end. |
+| **Coach** in the strip | `calm`, `eager`, `off`, quiet for 5 or 30 minutes. |
 
 ## 8. Design and security
 
@@ -1724,6 +1976,8 @@ model for a prompt of the same kind (the script's header gives the two measureme
 | `test/e2e/gaze.test.js` | 9 | calibration, gaze focus, scrolling, triple blink, camera path |
 | `test/e2e/work.test.js` | 27 | triage, code links, moved code, drafts, undo, files changed on disk, what Claude is told, pane widths 409 and 280 px, keys, terminal, failed command, ask-line chips, machine, plugins and their commands, flow card, correcting kind and project, pane memory, lesson |
 | `test/e2e/launch.test.js` | 5 | the `margin` command: start, reuse, errors, stop; the install script in a home of its own |
+| `test/e2e/coach.test.js` | 21 | the page side of 7.10 with real clicks and keys: a lesson opens with its code; `open`, `propose` with Keep and Discard byte for byte, a proposal cut by Stop, a new file; Hint and its three buttons; `goto` while typing; walk keys; no request while typing, one after a pause, a reply after renewed typing dropped; budgets, back-off and away on the coach's clock; a failed command; Quiet, off, off in config.json; `<none/>`; the document follows the code; a coach note; the log in the Machine tab; the strip at 944 x 504. One more test calls the real service and is skipped unless `MARGIN_E2E_LIVE=1`; it has not been run. |
+| `test/unit/coach.test.js` | 20 | the policy against a scripted clock (the 34 checks of the design research and a count of them), attention, places, line difference, proposals |
 | `test/e2e/coachapi.test.js` | 21 | no browser: workspace tags, the path check, coach turns, ceilings, stopping, settings files, the log, the passage lookup, `--setting-sources`. Two more tests in the file call the real service and are skipped unless `MARGIN_E2E_LIVE=1`; they have not been run. |
 | `test/e2e/ux.test.js` | 29 | the bar at tile sizes, ask line, keys and the `?` sheet, line editing, palettes, start screen, typed paths and refusals, Workspace placement, reading position, colour scheme |
 | `test/e2e/work.test.js` | 16 | triage, code links, moved code, editor, terminal, failed command, machine, plugins, flow card, lesson |
@@ -1743,6 +1997,7 @@ the stand-in was started with and was sent; the examples of 7.8 and 7.9 are its 
 | `node scripts/shots.mjs DIR [WxH ...]` | A picture of every state at each window size; per picture the bar height, the placement of the Workspace, and in capitals anything cut off or scrolling sideways. `SHOTS_DARK=1` for the dark scheme. |
 | `node scripts/contrast.mjs` | The contrast ratio of every pair of colours the shell uses, in both schemes. |
 | `node scripts/keys.mjs` | The key table of section 2.3. |
+| `node scripts/coach.mjs` | The coach's numbers and places: the two program-output tables of section 7.10. |
 
 Note: every page of the test browser reports no preference for reduced motion, set per page
 in `test/e2e/harness.js`: the page glides and the pointer flies as on a reader's desktop. Two
@@ -1763,11 +2018,18 @@ directories.
   window (section 12).
 - The kind of a document is a keyword guess until Claude has read it. Definitions are found by
   the first word of a line, not by parsing: a definition written in another form is not indexed.
-- Workspace tags and coach turns (7.8, 7.9) exist on the server only: the page does not act on
-  them yet. Of that part the page sends the state of the pane with every question (7.6) and
-  nothing else. They were tested with the stand-in for Claude. Not measured: what the real model
-  replies to the new instructions, and the time and cost of a coach turn; the token counts of
-  9.5 are estimates.
+- Workspace tags and coach turns (7.8 to 7.10) were tested with the stand-in for Claude only.
+  Not measured with this build: what the real model replies to the instructions, and the time
+  and cost of a coach turn. The figures of 7.10.6 are the design research's; the token counts
+  of 9.5 are estimates. `test/e2e/coach.test.js` holds one test against the real Claude Code;
+  it is skipped unless `MARGIN_E2E_LIVE=1` and has not been run.
+- The coach's waits and budgets (7.10.2) rest on studies of other tools and on a simulated
+  reader. How often a real reader finds a hint useful was not measured.
+- A walk is not stored with the document's edits. The six workspace tags are acted on in
+  answers to the ask line and the voice, not in an answer to **Ask Claude** of the terminal
+  pane (7.10.4).
+- The page's coach policy keeps its counts in memory: a reload of the window starts its
+  budgets and back-off again. The server's ceilings (7.9.1) hold across reloads.
 - A folder is taken as the project by the file names in the text (7.1). A document that names
   two files of a folder it has nothing to do with gets that folder as its workspace.
 - Not verified in the installed application window: that `Ctrl+W`, `Ctrl+N` and `Ctrl+T` typed
@@ -1896,6 +2158,12 @@ in the own profile, and they are separate again after a change of this setting.
 
 - Casiez, Roussel, Vogel. "1€ Filter: A Simple Speed-based Low-pass Filter for Noisy Input in
   Interactive Systems." CHI 2012.
+- Horvitz. "Principles of Mixed-Initiative User Interfaces." CHI 1999.
+- Chen et al. "Need Help? Designing Proactive AI Assistants for Programming." CHI 2025.
+  arXiv:2410.04596.
+- Pu et al. "Assistance or Disruption?" CHI 2025. arXiv:2502.18658.
+- Kuo et al. IUI 2026. arXiv:2601.10253 (229 unasked interventions of a coding assistant).
+- Shrestha et al. "Pausing While Programming." ICSE-SEET 2022.
 - MediaPipe Face Landmarker. https://ai.google.dev/edge/mediapipe/solutions/vision/face_landmarker
 - Claude Code headless mode. https://code.claude.com/docs/en/headless
 - Mistral audio API. https://docs.mistral.ai/api/

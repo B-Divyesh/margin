@@ -131,15 +131,18 @@ export function initCoach(app, E) {
 	backBtn.addEventListener('click', () => { document.querySelector('#guide .g-back')?.click(); drawPassage(); });
 	/**
 	 * follow() - the document follows the code: while the reader works in the Workspace, the passage of the
-	 * caret's code is brought into view. At most once in followGapMs, never within followHoldMs of a scroll
-	 * of the document by hand, never while the reader is in the document, never with the coach off.
+	 * caret's code is brought into view. At most one scroll in followGapMs, never within followHoldMs of a scroll
+	 * of the document by hand, never while the reader is in the document, never with the coach off. A passage
+	 * that is in view already needs no scroll and uses up no time.
 	 */
 	function follow() {
 		const p = C.passage, t = now(); if (!p || p.block === C.followed || mode() === 'off' || oneBehind() || app.guide?.open) return;
 		const w = where(); if (w.side !== 'side' || w.away) return;
+		const q = app.view.block(p.block)?.el.getBoundingClientRect();
+		if (q && q.top >= 0 && q.bottom <= app.view.win.innerHeight) { C.followed = p.block; return; }
 		if (t - C.followAt < C.cfg.followGapMs || t - C.docScrollAt < C.cfg.followHoldMs) return;
 		C.followed = p.block; C.followAt = t;
-		app.view.markBlock('at', p.block); app.view.reveal(p.block);
+		app.view.reveal(p.block);
 	}
 
 	// ------------------------------------------------------------------------------ a hint: line 2 of the strip, and a dot at its line

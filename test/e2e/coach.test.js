@@ -632,19 +632,28 @@ test('the document follows the code: the passage of the caret\'s code comes into
 	await until(() => document.querySelector('.ed-passage')?.textContent.startsWith('§ 1.'), 'the passage of forward()');
 	await until(() => document.getElementById('doc').contentDocument.querySelector('.mg-at'), 'its outline');
 	assert.deepEqual([await docY(), await at()], [0, { text: 'Run 01_mlp.py, then re', seen: true }], 'already in view: outlined, not scrolled');
-	// into backward(): its passage is far down
+	// into backward(): its passage is far down, and the document goes there
 	await lineClick(12);
 	await until(() => document.querySelector('.ed-passage')?.textContent.startsWith('§ 2.'), 'the passage of backward()');
-	await sleep(700);
-	assert.equal(await docY(), 0, 'not twice within ten seconds');
-	await advance(10000);
 	await until(() => document.getElementById('doc').contentWindow.scrollY > 200, 'the document at the passage');
 	await r.settle();
+	const y2 = await docY();
 	assert.deepEqual(await at(), { text: 'The gradient of a weig', seen: true });
 	assert.deepEqual([await focus(), (await caretLine()).n], ['editor', 12], 'the reader\'s hands are where they were');
+	// back into forward() right away: the passage is named, the document waits
+	await lineClick(4);
+	await until(() => document.querySelector('.ed-passage')?.textContent.startsWith('§ 1.'), 'the passage of forward()');
+	await sleep(700);
+	assert.equal(await docY(), y2, 'not twice within ten seconds');
+	await advance(10000);
+	await until(y => document.getElementById('doc').contentWindow.scrollY < y - 100, 'then it follows', 6000, y2);
+	await r.settle();
 	// the reader scrolls the document by hand: it is left alone for twenty seconds
-	await wheelDoc(-300); await r.settle();
-	const mine = await docY(); assert.ok(mine > 200);
+	await advance(11000);
+	await lineClick(12);
+	await until(() => document.getElementById('doc').contentWindow.scrollY > 200, 'the document at the passage of backward() again');
+	await r.settle(); await wheelDoc(-300); await r.settle();
+	const mine = await docY(); assert.ok(mine > 200 && mine < y2);
 	await advance(11000);
 	await lineClick(4);
 	await until(() => document.querySelector('.ed-passage')?.textContent.startsWith('§ 1.'), 'the passage of forward()');
@@ -661,6 +670,45 @@ test('the document follows the code: the passage of the caret\'s code comes into
 	const y = await docY();
 	await advance(40000); await sleep(900);
 	assert.deepEqual([await docY(), (await coach()).where.side], [y, 'doc'], 'never while the reader is in the document');
+});
+
+test('a note of a coach turn is written after its passage without a scroll or a toast; at the passage the reader is reading it waits until the mark has moved on', async () => {
+	await clean();
+	const notes = async () => (await r.edits()).filter(e => /mg-note/.test(e.cls) && /not the columns/.test(e.text));
+	const n0 = (await notes()).length;
+	// the reader is in the editor: the note goes after the passage of this code, far down in the document, which does not move
+	await lineClick(13);
+	await until(() => document.getElementById('doc').contentWindow.scrollY > 200, 'the document at the passage of this code');
+	await r.settle(); await wheelDoc(-9000); await r.settle();          // the reader scrolls back up: the document is left alone now
+	assert.equal(await docY(), 0);
+	await type('\na = 1\nb = 2  # MOCK_NOTE\nc = 3', 20);
+	await until(() => window.__margin.coach.C.last?.res === 'show', 'the reply', 6000);
+	await until(() => document.getElementById('doc').contentDocument.querySelector('.mg-note b'), 'the note in the document', 4000);
+	const mine = (await notes()).at(-1), y0 = await docY();
+	assert.deepEqual([(await notes()).length, mine.text, mine.shown, await r.doc(id => document.querySelector(`[data-mg="${id}"]`)?.textContent.slice(0, 24), mine.prev), y0], [n0 + 1, 'The sum runs over the rows, not the columns.', true, 'The gradient of a weight', 0], 'after its passage, as marked-up text; the document did not move');
+	assert.deepEqual([await focus(), await ev(() => document.getElementById('toast').classList.contains('on')), (await strip()).hint], ['editor', false, null], 'no toast, no hint, the keyboard in the code');
+	const stored = (await (await server.api(`/api/doc/${await ev(() => window.__margin.coach.C.docId)}/edits`)).json()).edits.filter(e => e.source === 'coach');
+	assert.deepEqual([stored.length, stored.at(-1).question, stored.at(-1).attrs.after], [1, 'From the coach, while you were writing code', mine.prev], 'stored with the document\'s edits, and it says where it came from');
+	// the reader reads that very passage when the next note comes: it is not put under their eyes
+	await advance(200000);
+	const before = (await r.edits()).length, sel = `[data-mg="${mine.prev}"]`;
+	await r.click(sel);          // the reader's mark is on the passage
+	const q = await r.rect(sel);
+	await lineClick(16); await type('\nd = 4\ne = 5\nf = 6', 20);
+	await r.page.mouse.click(q.x + 40, q.y + 10);          // three lines written, and back to the passage
+	await until(() => window.__margin.coach.C.heldNote, 'the note held back', 6000);
+	await sleep(700);
+	assert.equal((await r.edits()).length, before, 'nothing written yet');
+	const far = await r.doc(id => [...document.querySelectorAll('[data-mg]')].findIndex(e => e.dataset.mg === id) + 4, mine.prev);
+	await r.click('[data-mg]', far);          // the mark moves on
+	await until(() => window.__margin.coach.C.heldNote === null && window.__margin.coach.C.notes.length === 2, 'the note placed', 4000);
+	assert.equal((await r.edits()).length, before + 1);
+	// two notes an hour: a third is not written
+	await advance(200000);
+	await lineClick(19); await type('\ng = 7\nh = 8\ni = 9', 20);
+	await until(k => window.__margin.coach.P.reqs.length > k, 'a third turn', 6000, 2);
+	await until(() => !window.__margin.coach.C.turn, 'its reply'); await sleep(300);
+	assert.equal((await r.edits()).length, before + 1, 'at most two notes an hour');
 });
 
 test('the Machine tab lists what the coach did: when, after what, what it said or "nothing", and what the reader did with it', async () => {
