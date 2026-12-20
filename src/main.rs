@@ -10,6 +10,7 @@
 mod assets;
 mod claude;
 mod coach;
+mod gazerec;
 mod http;
 mod ops;
 mod prompt;

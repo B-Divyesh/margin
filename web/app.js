@@ -80,7 +80,7 @@ const view = new DocView($('doc'), {
 	onReady: () => {},
 });
 const pointer = new Pointer(view, { speak: text => voice.speak({ text }), avoid: () => gazeAvoid() });
-const guide = initWalk(app);          // the row above the ask line: a walk in steps, the way back after a goto
+const guide = app.guide = initWalk(app);          // the row above the ask line: a walk in steps, the way back after a goto
 Object.assign(app, { view, voice, pointer, guide, api, getJson, postJson, toast, status, store, ask, calm, focusDoc, refreshFocus: () => scheduleChip(), talking: () => talk.recording });
 
 function gazeAvoid() {
@@ -771,6 +771,9 @@ function onEscape(e) {
 }
 /** onKey() - keys of the page and, passed on by doc.js, of the document's frame. */
 function onKey(e) {
+	// A full-window screen (calibration, a test recording) has every key while it is up. It listens on this window; a key
+	// pressed while the document's frame has the keyboard arrives only here, and is handed on.
+	if (app.screen) { if (e.view !== window && e.type === 'keydown') { app.screen(e); if (!e.ctrlKey && !e.metaKey && !e.altKey) e.preventDefault(); } return; }
 	if (e.type === 'keyup') { talk.keyup(e); return; }
 	if (keys.sheetKey(e) || e.isComposing) return;
 	if (keys.take(e, 'always', !!app.doc)) return;
@@ -792,6 +795,7 @@ document.addEventListener('keyup', onKey);
 // Before anything in the page sees the key: the keys that work everywhere (also in the editor and
 // the terminal of the Workspace), and the shell's editing keys in the one-line boxes.
 addEventListener('keydown', e => {
+	if (app.screen) return;                                                  // see onKey()
 	if (keys.sheetKey(e)) { e.stopPropagation(); return; }
 	if (e.isComposing) return;
 	if (keys.take(e, 'always', !!app.doc)) { e.stopPropagation(); return; }

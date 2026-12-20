@@ -451,6 +451,15 @@ test('a page learns where its own window is on the screen, and how large the scr
 		// the page asks for itself, by its own title
 		const r = await Reader.open(browser, server, SAMPLE);
 		assert.deepEqual(await r.ev(async () => { const res = await fetch('/api/sys/window?title=' + encodeURIComponent(document.title)); return [res.status, await res.json()]; }), [200, place]);
+		// and so does eye tracking, which keeps gaze in screen coordinates: it must not fall back to guessing while a compositor answers
+		const geo = await r.ev(async () => {
+			const e = window.__margin.eyes;
+			e.useSource(() => ({ start: async () => {}, read: () => null, stop() {}, size: [640, 480] }));
+			await e.start({ bare: true });
+			const { source, sw, sh, pxCm } = e.G.geo; e.stop();
+			return { source, sw, sh, pxCm: Math.round(pxCm * 10) / 10 };
+		});
+		assert.deepEqual(geo, { source: 'server', sw: 1920, sh: 1080, pxCm: 55.8 }, 'the place and the panel size come from the compositor');
 		// the window moved to the right half of the screen (a tile change): the next answer says so
 		const recorded = JSON.parse(fs.readFileSync(path.join(FIXTURES, 'hypr-clients.json'), 'utf8'));
 		hypr.setClients(recorded.map(w => (w.title === 'Sample: a small network · Margin' ? { ...w, at: [966, 50], size: [944, 1020] } : w)));
