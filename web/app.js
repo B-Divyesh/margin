@@ -677,7 +677,6 @@ function removeMarked() {
 	if (!rec) { status('No edit at the marked passage.', '', 3000); return; }
 	(app.removeEdit || removeEdit)(rec.edit.id);
 }
-function undoRemove() { if (app.undoRemove) app.undoRemove(); else status('Nothing to undo.', '', 3000); }
 
 const PRESSED_BY_SPACE = 'button, a[href], summary, [role=tab], [role=option]';
 const talk = voice.bindTalkKey({
