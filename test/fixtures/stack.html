@@ -1,0 +1,8 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>A table that stacks when narrow</title>
+<style>body{font:17px/1.6 Georgia,serif;margin:0;color:#1b1b1b;background:#fff}main{max-width:44rem;margin:0 auto;padding:2rem 1.5rem 20rem}table{border-collapse:collapse}td,th{border:1px solid #ccc;padding:4px 10px;text-align:left}
+@media (max-width:600px){.stack thead{display:none}.stack tr{display:block;margin:0 0 .8em}.stack td{display:block}.stack td[data-l]::before{content:attr(data-l);display:block;font:700 12px sans-serif}}</style></head><body><main>
+<h1>A table that stacks when narrow</h1>
+<p>The page labels each cell with its column heading only below 600 px. Its own script would set the labels; a reader that does not run scripts sets them instead.</p>
+<table class="stack"><thead><tr><th>Symbol</th><th>Meaning</th><th>Example value</th></tr></thead><tbody><tr><td>N</td><td>examples in a batch</td><td>2 here</td></tr><tr><td>D</td><td>inputs per example</td><td>3</td></tr></tbody></table>
+<p>A paragraph after the table.</p>
+</main></body></html>

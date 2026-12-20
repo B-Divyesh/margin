@@ -30,7 +30,16 @@ window.__margin = app;        // inspection and tests
 // ---------------------------------------------------------------------------------- ui bits
 
 let toastTimer = 0;
-export function toast(text, ms = 3200) { const t = $('toast'); t.textContent = text; t.classList.add('on'); clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove('on'), ms); }
+/**
+ * toast() - a short message at the top of the window.
+ * @action: {label, run}: a button after the text; the toast then takes clicks until it goes.
+ */
+export function toast(text, ms = 3200, action = null) {
+	const t = $('toast'); t.textContent = text;
+	if (action) { const b = document.createElement('button'); b.type = 'button'; b.textContent = action.label; b.addEventListener('click', () => { t.classList.remove('on', 'act'); action.run(); }); t.append(' ', b); }
+	t.classList.toggle('act', !!action); t.classList.add('on');
+	clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove('on', 'act'), ms);
+}
 let statusTimer = 0;
 export function status(text, cls = '', ms = 0) {
 	const s = $('ask-status'); clearTimeout(statusTimer);
@@ -163,10 +172,56 @@ function endTurn(id, r) {
 	for (const x of app.extensions) x.onTurnEnd?.(turn);
 }
 
-async function removeEdit(editId) {
-	view.remove(editId); refreshCounts();
-	try { await postJson(`/api/doc/${app.doc.id}/edits/${editId}`, { removed: true }, 'PATCH'); } catch (err) { toast('Could not remove: ' + err.message); }
+// Edits removed since the page was loaded, newest last. The store keeps every removed record, so
+// bringing one back is one request; nothing is lost when the eight seconds of the toast are over.
+const removed = [];
+
+/**
+ * removeEdit() - take an edit out of the document and offer to undo it.
+ * @editId: the edit; left out, the edit under the focus marker.
+ *
+ * Return: true if an edit was removed.
+ */
+async function removeEdit(editId = view.editAtFocus()) {
+	const doc = app.doc?.id, edit = doc && view.remove(editId);
+	if (!edit) return false;
+	removed.push({ doc, edit });
+	refreshCounts();
+	toast('Edit removed.', 8000, { label: 'Undo (u)', run: undoRemove });
+	try { await postJson(`/api/doc/${doc}/edits/${edit.id}`, { removed: true }, 'PATCH'); }
+	catch (err) {
+		// The store still holds it, so it would be back after a reload: put it back now and say so.
+		removed.splice(removed.findIndex(r => r.edit === edit), 1);
+		if (app.doc?.id === doc) { view.apply(edit, { quiet: true, restored: true }); refreshCounts(); }
+		toast('Could not remove: ' + err.message, 5000);
+		return false;
+	}
+	return true;
 }
+
+/**
+ * undoRemove() - bring back the edit removed last, with its original time and in its original place.
+ * Called again, it brings back the one removed before that.
+ *
+ * Return: true if an edit was brought back.
+ */
+async function undoRemove() {
+	const doc = app.doc?.id;
+	const i = removed.findLastIndex(r => r.doc === doc);                     // a removal in another document is out of reach from here
+	if (i < 0) { toast('No removed edit to bring back.'); return false; }
+	const [last] = removed.splice(i, 1);
+	let edit;
+	try { edit = (await postJson(`/api/doc/${doc}/edits/${last.edit.id}`, { removed: false }, 'PATCH')).edit; }
+	catch (err) { removed.splice(i, 0, last); toast('Could not bring the edit back: ' + err.message, 5000); return false; }
+	if (app.doc?.id !== doc) return false;
+	const placed = view.apply(edit, { restored: true });                     // the stored record: its own time and anchor
+	refreshCounts();
+	if (placed) view.reveal(edit.id);
+	toast(placed ? 'Edit restored.' : 'The edit is restored, but its place is not on this page.');
+	return placed;
+}
+Object.assign(app, { removeEdit, undoRemove });
+view.hooks.onPeek = () => refreshCounts();            // a passage opened through its tick changes how many edits are hidden
 
 // ---------------------------------------------------------------------------------- edits filter
 

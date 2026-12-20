@@ -131,6 +131,6 @@ export function mountScene(host, input, ctx = {}) {
 	ctl.appendChild(count);
 
 	i = 0; render();
-	if (ctx.autoplay) api.play();
+	if (ctx.autoplay && !w.matchMedia('(prefers-reduced-motion: reduce)').matches) api.play();      // less motion asked for: the reader starts it
 	return api;
 }
