@@ -318,11 +318,18 @@ test('windows of other programs are listed, and the one the reader chooses is ph
 		assert.deepEqual(grim.calls().pop(), ['-s', '1', '-']);
 		assert.ok(hypr.requests().every(q => q === 'j/clients' || q === 'j/monitors'), 'the compositor was only asked, never told');
 		// a window whose title is one long word: the row wraps inside the pane, nothing is cut off at the side
-		const recorded = JSON.parse(fs.readFileSync(path.join(FIXTURES, 'hypr-clients.json'), 'utf8'));
-		hypr.setClients([{ ...recorded[0], title: 'build_log_' + 'x'.repeat(300) }]);
+		const recorded = JSON.parse(fs.readFileSync(path.join(FIXTURES, 'hypr-clients.json'), 'utf8')), long = 'build_log_' + 'x'.repeat(300);
+		hypr.setClients([{ ...recorded[3], title: long }]);
 		await r.page.click('#pane-window button');
 		await r.page.waitForFunction(() => document.querySelectorAll('#pane-window label').length === 2, { timeout: 5000 });
 		assert.deepEqual(await r.ev(() => { const b = document.querySelector('#pane-window > div'); return [b.scrollWidth <= b.clientWidth, document.documentElement.scrollWidth <= innerWidth]; }), [true, true]);
+		// it cannot be captured (a workspace that is not shown): the message names it by the start of its title and stays inside its box
+		fs.writeFileSync(mode, 'no-T');
+		await r.page.click('#pane-window label:nth-of-type(2) input');
+		await r.ask('and that one');
+		assert.equal(await pictures(), 0);
+		assert.deepEqual(await r.ev(() => { const t = document.getElementById('toast'); return [t.textContent, t.scrollWidth <= t.clientWidth]; }),
+			[`No picture was sent: the window "${long.slice(0, 59)}…" is on a workspace that is not shown; nothing was sent`, true]);
 		hypr.setClients(recorded);
 		assert.deepEqual(r.errors, []);
 	} finally { await server.stop(); }

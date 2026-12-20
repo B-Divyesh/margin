@@ -309,6 +309,13 @@ fn on_visible_workspace(w: &Win) -> bool {
 
 // ------------------------------------------------------------------------------------ capture
 
+/// short() - @text cut to @max characters, the last one an ellipsis: a window title can be a whole
+/// path, and the message that names the window is shown in one small box.
+fn short(text: &str, max: usize) -> String {
+    if text.chars().count() <= max { return text.to_string(); }
+    text.chars().take(max - 1).chain(std::iter::once('…')).collect()
+}
+
 /// png_of() - run a capture command, given as an argument vector, and take the PNG it writes.
 fn png_of(argv: &[String]) -> Option<(String, String)> {
     let out = Command::new(argv.first()?).args(&argv[1..]).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
@@ -338,9 +345,10 @@ pub fn capture(what: &Value) -> Result<Option<(String, String)>, String> {
     let w = wins.iter().find(|w| w.stable_id == id && w.mapped && !w.own()).ok_or("that window is no longer open")?;
     let prog = crate::util::cfg_str("screen", "command").split_whitespace().next().unwrap_or("grim").to_string();
     if let Some(img) = png_of(&[prog.clone(), "-T".into(), id.into(), "-".into()]) { return Ok(Some(img)); }
-    if !on_visible_workspace(w) { return Err(format!("the window \"{}\" is on a workspace that is not shown; nothing was sent", w.title)); }
+    let name = short(&w.title, 60);
+    if !on_visible_workspace(w) { return Err(format!("the window \"{name}\" is on a workspace that is not shown; nothing was sent")); }
     let geometry = format!("{},{} {}x{}", w.at.0, w.at.1, w.size.0, w.size.1);
-    png_of(&[prog, "-s".into(), "1".into(), "-g".into(), geometry, "-".into()]).map(Some).ok_or_else(|| format!("the window \"{}\" could not be captured; nothing was sent", w.title))
+    png_of(&[prog, "-s".into(), "1".into(), "-g".into(), geometry, "-".into()]).map(Some).ok_or_else(|| format!("the window \"{name}\" could not be captured; nothing was sent"))
 }
 
 // ------------------------------------------------------------------------------------ links
@@ -472,6 +480,14 @@ mod tests {
         assert!(prepare(&dir, 47821, true).is_err());
         assert_eq!(fs::read_to_string(dir.join("Default/Preferences")).unwrap(), r#"{"profile":"a string where an object is expected"}"#);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_long_title_is_cut() {
+        assert_eq!(short("Blender", 60), "Blender");
+        assert_eq!(short(&"é".repeat(60), 60), "é".repeat(60), "characters are counted, not bytes");
+        let cut = short(&"é".repeat(61), 60);
+        assert_eq!((cut.chars().count(), cut.chars().last()), (60, Some('…')));
     }
 
     #[test]

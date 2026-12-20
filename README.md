@@ -229,7 +229,7 @@ chosen there is photographed once per question and sent with it. Nothing is capt
 |------|---------------------------|
 | The chosen window, by its identifier | `grim -T <stableId> -` |
 | If that fails and the window is on a workspace that is shown | `grim -s 1 -g "X,Y WxH" -`: the rectangle of the window, with whatever covers it there |
-| If the window is on a workspace that is not shown | Nothing. The page says that no picture was sent. The whole screen is never sent in its place. |
+| If the window is on a workspace that is not shown | Nothing. The page says that no picture was sent and names the window (the first 60 characters of its title). The whole screen is never sent in its place. |
 
 The program is the first word of `screen.command`. Each argument is passed as such; no shell
 reads the line. The whole-screen option of the Machine tab (section 7.5) is unchanged.
@@ -736,7 +736,7 @@ The background map call (section 7.3) took 11.8, 9.8 and 10.8 s with the real se
 
 ## 10. Tests
 
-    cargo test                            # 41 tests: HTTP parser, reply parser, store, speech text,
+    cargo test                            # 42 tests: HTTP parser, reply parser, store, speech text,
                                           #   terminal, document triage, index, links, credential hiding,
                                           #   window class, browser arguments, profile, links that leave
     node --test test/unit/                # 42 tests: time filter, placement, scenes, gaze simulation, focus vote, highlighter
