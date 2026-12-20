@@ -27,14 +27,27 @@ const docId = () => W(() => window.__margin.doc.id);
 const stored = k => W(k => localStorage.getItem('margin.' + k), k);
 const turns = () => server.mockLog().filter(l => l.turn);
 const extras = () => W(() => [...document.querySelectorAll('#ask-extras .ask-x')].map(c => c.querySelector('.lab').textContent + (c.classList.contains('off') ? ' (off)' : '')));
-/** openPath() - click the file box, select what it holds, type a path and press Enter, as the reader does. */
+/**
+ * openPath() - click the file box, empty it, type a path and press Enter, as the reader does. The box is
+ * emptied the way a shell line is (Ctrl+A to its start, Ctrl+K to its end): the one-line boxes of the
+ * page take the shell's editing keys, so Ctrl+A no longer selects.
+ */
 const frame = () => r.ev(() => new Promise(f => requestAnimationFrame(() => requestAnimationFrame(f))));
-const openPath = async p => { await r.page.click('.ed-open'); await frame(); await key('Control', 'a'); await r.page.keyboard.type(p, { delay: 2 }); await r.page.keyboard.press('Enter'); await r.page.waitForFunction(p => window.__margin.extensions.find(e => e.workspace).workspace.file === p, { timeout: 4000 }, p); await r.ev(() => new Promise(f => requestAnimationFrame(() => requestAnimationFrame(f)))); };
+const openPath = async p => { await r.page.click('.ed-open'); await frame(); await key('Control', 'a'); await key('Control', 'k'); assert.equal(await r.page.$eval('.ed-open', e => e.value), '', 'Ctrl+A, Ctrl+K empty the file box'); await r.page.keyboard.type(p, { delay: 2 }); await r.page.keyboard.press('Enter'); await r.page.waitForFunction(p => window.__margin.extensions.find(e => e.workspace).workspace.file === p, { timeout: 4000 }, p); await r.ev(() => new Promise(f => requestAnimationFrame(() => requestAnimationFrame(f)))); };
 /** askBox() - click the ask line, type a question, press Enter; wait for the turn to end. (r.ask() presses "/", which the editor takes as text.) */
 const askBox = async q => { const n = await r.turnsDone(); await r.page.click('#ask-input'); await r.page.keyboard.type(q, { delay: 2 }); await r.page.keyboard.press('Enter'); await r.page.waitForFunction(n => (window.__margin.turnsDone || 0) > n, { timeout: 30e3 }, n); await sleep(80); };
-/** fromList() - leave the document (the Margin button) and open it again from the list of recent documents; wait until it can be read. */
+/**
+ * fromList() - leave the document and open it again from the list of recent documents; wait until it can
+ * be read. Leaving is a command now (the Margin button offers another document in the palette instead):
+ * Alt+Left takes the keys out of the pane, ":" opens the command line, "close doc" finds the command.
+ */
 const fromList = async () => {
-	await r.page.click('#home');
+	await key('Alt', 'ArrowLeft');
+	await r.page.keyboard.press(':');
+	await r.page.waitForFunction(() => document.getElementById('palette').open, { timeout: 4000 });
+	await r.page.keyboard.type('close doc');
+	await r.page.waitForFunction(() => document.querySelector('#pal-list li[aria-selected="true"] .l')?.textContent === 'Close the document', { timeout: 4000 });
+	await r.page.keyboard.press('Enter');
 	await r.page.waitForFunction(() => !document.getElementById('welcome').hidden && document.querySelectorAll('#recent button').length > 0, { timeout: 4000 });
 	await r.page.click('#recent button');
 	await r.page.waitForFunction(() => window.__margin.doc && window.__margin.view?.blocks?.length > 0 && document.getElementById('doc').contentDocument?.readyState === 'complete' && !!document.getElementById('doc').contentDocument.querySelector('[data-mg]'), { timeout: 8000 });
@@ -428,7 +441,8 @@ test('the terminal runs in the project; a chip shows the command itself; command
 	await key('Control', 'c');
 });
 
-test('keys: readline keys reach the shell; Alt+Left, F6 and Ctrl+Shift+letter pass through the terminal and the editor; each tab has a place for the keyboard', async () => {
+test('keys: readline keys reach the shell; Alt+Left and Alt+Right leave the terminal and the editor for the document and come back; F6 and Ctrl+Shift+letter pass through; each tab has a place for the keyboard', async () => {
+	const inDoc = () => W(() => document.activeElement === document.getElementById('doc'));
 	const seen = () => W(() => window.__keys.splice(0));
 	await W(() => { window.__keys = []; document.addEventListener('keydown', e => { if (!['Alt', 'Control', 'Shift'].includes(e.key) && (e.altKey || e.ctrlKey || /^F\d+$/.test(e.key))) window.__keys.push(`${e.altKey ? 'Alt+' : ''}${e.ctrlKey ? 'Ctrl+' : ''}${e.shiftKey ? 'Shift+' : ''}${e.key}${e.defaultPrevented ? ' (taken)' : ''}`); }); });
 	await r.page.click('.term-host');
@@ -442,21 +456,31 @@ test('keys: readline keys reach the shell; Alt+Left, F6 and Ctrl+Shift+letter pa
 	assert.deepEqual(await seen(), [], 'Ctrl+W, Ctrl+A and Ctrl+R went to the shell and no further');
 	// keys that move about the window are not sent to the shell: "cat -v" prints every byte it is given
 	await r.page.keyboard.type('cat -v\n', { delay: 5 }); await sleep(300);
-	await key('Alt', 'ArrowLeft'); await key('Alt', 'ArrowRight'); await r.page.keyboard.press('F6');
+	// Alt+Left and Alt+Right are the frame's keys (keys.js, taken before the page sees them): out to the document, and back to where the keys were
+	await key('Alt', 'ArrowLeft');
+	assert.equal(await inDoc(), true, 'Alt+Left in the terminal: the keys are in the document');
+	await key('Alt', 'ArrowRight');
+	assert.equal(await W(() => document.activeElement.classList.contains('xterm-helper-textarea')), true, 'Alt+Right: back in the terminal');
+	await r.page.keyboard.press('F6');
 	await r.page.keyboard.down('Control'); await key('Shift', 'P'); await r.page.keyboard.up('Control');
 	await r.page.keyboard.type('x\n', { delay: 5 });
 	await r.page.waitForFunction(() => /cat -v\nx\nx\n/.test(ws().term.text()), { timeout: 4000 });
 	await key('Control', 'd'); await sleep(200);
 	assert.ok(!/\^\[|\^P/.test((await termText()).split('cat -v').pop()), 'the shell was sent nothing but the x');
-	assert.deepEqual(await seen(), ['Alt+ArrowLeft', 'Alt+ArrowRight', 'F6', 'Ctrl+Shift+P'], 'the four keys reached the window, untouched');
+	assert.deepEqual(await seen(), ['F6', 'Ctrl+Shift+P'], 'F6 and Ctrl+Shift+P reached the window, untouched');
 	assert.equal(await W(() => location.pathname + '|' + !!window.__margin.doc), '/|true', 'and the page is where it was');
-	// the editor: the same keys pass, and change nothing in the text
+	// the editor: the same keys, and nothing changes in the text
 	await W(() => window.__margin.showPane('code', { focus: true }));
 	assert.equal(await W(() => document.activeElement === document.querySelector('.ed-text')), true, 'Code: the keyboard goes to the text');
 	const text = (await editor()).text;
-	await key('Alt', 'ArrowLeft'); await key('Alt', 'ArrowRight'); await r.page.keyboard.press('F6');
+	await key('Alt', 'ArrowLeft');
+	assert.equal(await inDoc(), true, 'Alt+Left in the editor: the keys are in the document');
+	await r.page.keyboard.press('j');                         // a single key is the document's again, not text for the editor
+	await key('Alt', 'ArrowRight');
+	assert.equal(await W(() => document.activeElement === document.querySelector('.ed-text')), true, 'Alt+Right: back in the text');
+	await r.page.keyboard.press('F6');
 	await r.page.keyboard.down('Control'); await key('Shift', 'P'); await r.page.keyboard.up('Control');
-	assert.deepEqual(await seen(), ['Alt+ArrowLeft', 'Alt+ArrowRight', 'F6', 'Ctrl+Shift+P']);
+	assert.deepEqual(await seen(), ['F6', 'Ctrl+Shift+P']);
 	assert.deepEqual([(await editor()).text, (await editor()).dirty], [text, false]);
 	// the other tabs
 	await W(() => window.__margin.showPane('term', { focus: true }));
@@ -573,7 +597,7 @@ test('the Code header keeps two rows of fixed height whatever they hold; the str
 	await discard();
 });
 
-test('at pane widths of 409 and 280 px nothing is wider than the pane, Save is inside it, and the page does not scroll sideways', async () => {
+test('at the pane sizes the three dock layouts give, and in the narrowest pane beside a document, nothing is wider than the pane, Save is inside it, and the page does not scroll sideways', async t => {
 	const fit = () => W(() => {
 		const pane = document.getElementById('side').getBoundingClientRect(), out = [];
 		// every box of the pane that is not cut off or scrolled by a part of the pane around it (the code, the terminal's
@@ -584,35 +608,48 @@ test('at pane widths of 409 and 280 px nothing is wider than the pane, Save is i
 			const q = e.getBoundingClientRect();
 			if (q.width > pane.width + 0.5 || q.right > pane.right + 0.5 || q.left < pane.left - 0.5) out.push(`${e.className || e.tagName} ${Math.round(q.left)}..${Math.round(q.right)}`);
 		}
-		const save = document.querySelector('.ed-save').getBoundingClientRect();
-		return { pane: Math.round(pane.width), right: Math.round(pane.right), out, save: save.width > 20 && save.left >= pane.left && save.right <= pane.right, page: document.documentElement.scrollWidth <= innerWidth, rows: ['.ed-head', '.ed-row2'].map(s => Math.round(document.querySelector(s).getBoundingClientRect().height)) };
+		const save = document.querySelector('.ed-save').getBoundingClientRect(), st = document.getElementById('stage');
+		return { pane: Math.round(pane.width), high: Math.round(pane.height), right: Math.round(pane.right), dock: st.dataset.dock, front: st.dataset.front || null, out, save: save.width > 20 && save.left >= pane.left && save.right <= pane.right && save.top >= pane.top && save.bottom <= pane.bottom,
+			page: document.documentElement.scrollWidth <= innerWidth && pane.bottom <= innerHeight + 0.5, rows: ['.ed-head', '.ed-row2'].map(s => Math.round(document.querySelector(s).getBoundingClientRect().height)) };
 	});
-	for (const [w, pane] of [[944, 409], [624, 280]]) {
-		await r.page.setViewport({ width: w, height: 1020 }); await sleep(350);
-		await tab(1);
+	// The tiles of the reader's screen, and the layout each gives the pane (app.js layout()): beside the document it has
+	// 44 % of the width less the divider; under it and in its place, the whole width. The last case is the narrowest pane
+	// there is: a window of 1100 px, the least that stands side by side, with the divider moved as far right as it goes.
+	const CASES = [[1900, 1020, 'right', 830], [944, 1020, 'bottom', 944], [944, 504, 'one', 944], [624, 1020, 'bottom', 624], [1100, 800, 'right', 280, 'narrow']];
+	const toDoc = async dock => { if (dock === 'one') await key('Alt', 'ArrowLeft'); }, toPane = async dock => { if (dock === 'one') await key('Alt', 'ArrowRight'); };      // one at a time: the one to be clicked comes to the front first
+	for (const [w, h, dock, pane, narrow] of CASES) {
+		const at = `${w}x${h}${narrow ? ', divider at the right' : ''}`;
+		await r.page.setViewport({ width: w, height: h }); await sleep(350);
+		if (narrow) { for (let i = 0; i < 6; i++) { await r.page.keyboard.down('Alt'); await key('Shift', 'ArrowRight'); await r.page.keyboard.up('Alt'); } await sleep(200); }
+		await toPane(dock); await tab(1);
 		// the worst case for the header: a long reason, alternatives, unsaved text, a note in the strip
+		await toDoc(dock);
 		await clickBlock(await blockWith('Validate each address field')); await sleep(900); await clickBlock(await blockWith('The total is computed by'));
 		await r.page.waitForFunction(() => /defines validate_address/.test(document.querySelector('.ed-why').textContent), { timeout: 5000 });
+		await toPane(dock);
 		await below(); await r.page.keyboard.type('# a long line of unsaved text that runs far past the right edge of a narrow pane, as code often does');
 		await W(() => ws().strip.add({ id: 'fit', kind: 'coach', text: 'A note from another module that is long enough to need more than one line in a narrow pane.', line: 1, actions: [{ label: 'Explain' }] }));
 		await sleep(200);
 		let f = await fit();
-		assert.equal(f.pane, pane, `window ${w} px: the pane is ${pane} px`);
-		assert.equal(await W(() => { const t = document.querySelector('#side-tabs [aria-selected="true"]').getBoundingClientRect(), s = document.getElementById('side').getBoundingClientRect(); return t.left >= s.left && t.right <= s.right; }), true, 'the tab that is shown is in view');
-		assert.deepEqual([f.out, f.save, f.page, f.rows], [[], true, true, [30, 28]], `Code tab at ${pane} px: ${f.out.join('; ')}`);
-		assert.equal(await W(() => document.querySelector('.ed-body').scrollWidth > document.querySelector('.ed-body').clientWidth), true, 'the long line scrolls inside the code, not the pane');
-		await shot(`code-${pane}`);
+		t.diagnostic(`${at}: dock ${f.dock}, pane ${f.pane} x ${f.high} px`);
+		assert.deepEqual([f.dock, f.pane], [dock, pane], `${at}: the Workspace is ${dock === 'right' ? 'beside the document' : dock === 'bottom' ? 'under the document' : 'in the place of the document'}, ${pane} px wide`);
+		if (dock === 'one') assert.equal(f.front, 'side');
+		assert.equal(await W(() => { const t = document.querySelector('#side-tabs [aria-selected="true"]').getBoundingClientRect(), s = document.getElementById('side').getBoundingClientRect(); return t.left >= s.left && t.right <= s.right; }), true, `${at}: the tab that is shown is in view`);
+		assert.deepEqual([f.out, f.save, f.page, f.rows], [[], true, true, [30, 28]], `Code tab at ${at}: ${f.out.join('; ')}`);
+		if (pane < 700) assert.equal(await W(() => document.querySelector('.ed-body').scrollWidth > document.querySelector('.ed-body').clientWidth), true, `${at}: the long line (about 800 px) scrolls inside the code, not the pane`);
+		await shot(`code-${w}x${h}-${pane}`);
 		await W(() => ws().strip.remove('fit')); await discard();
 		await tab(2); await sleep(400);
 		f = await fit();
-		assert.deepEqual([f.out, f.page], [[], true], `Terminal tab at ${pane} px: ${f.out.join('; ')}`);
-		assert.equal(await W(() => { const h = document.querySelector('.term-host').getBoundingClientRect(), x = document.querySelector('.term-host .xterm-screen').getBoundingClientRect(); return x.right <= h.right + 1; }), true, 'the terminal was fitted to its box');
-		await shot(`terminal-${pane}`);
+		assert.deepEqual([f.out, f.page], [[], true], `Terminal tab at ${at}: ${f.out.join('; ')}`);
+		assert.equal(await W(() => { const h = document.querySelector('.term-host').getBoundingClientRect(), x = document.querySelector('.term-host .xterm-screen').getBoundingClientRect(); return (x.right <= h.right + 1 && x.bottom <= h.bottom + 1) || `screen ${x.width} x ${x.height} at ${x.left},${x.top} in a box of ${h.width} x ${h.height} at ${h.left},${h.top}`; }), true, `${at}: the terminal was fitted to its box, the last row whole`);
+		await shot(`terminal-${w}x${h}-${pane}`);
 		await tab(3); await r.page.waitForFunction(() => document.querySelectorAll('.sys-row').length >= 2, { timeout: 5000 });
 		f = await fit();
-		assert.deepEqual([f.out, f.page], [[], true], `Machine tab at ${pane} px: ${f.out.join('; ')}`);
-		await shot(`machine-${pane}`);
+		assert.deepEqual([f.out, f.page], [[], true], `Machine tab at ${at}: ${f.out.join('; ')}`);
+		await shot(`machine-${w}x${h}-${pane}`);
 	}
+	await W(() => { localStorage.removeItem('margin.docWidth'); document.getElementById('stage').style.removeProperty('--doc-w'); });          // the divider as it was
 	await r.page.setViewport({ width: 1500, height: 860 }); await sleep(350);
 	await tab(1);
 });
@@ -739,6 +776,8 @@ test('files outside the workspace cannot be read or written; a file that is not 
 test('"Try this code" in a project: the code block in focus goes to a scratch file outside the project; its run command saves it first', async () => {
 	const id = await docId(), scratch = path.join(server.dir, 'data/work', id, 'scratch.py'), code = 'def cart_total(items):\n    return sum(i.price * i.qty for i in items)\n';
 	await tab(1);
+	await clickBlock(await blockWith('Keep the cart total visible'));      // a passage of prose is marked (which block the reading line is on depends on the size of the window)
+	await r.page.waitForFunction(() => document.querySelector('.ed-try').hidden, { timeout: 2000 });
 	assert.equal(await W(() => document.querySelector('.ed-try').hidden), true, 'no code block in focus: no button');
 	const pre = await r.doc(() => { const e = document.querySelector('pre'); e.scrollIntoView({ block: 'center' }); const q = e.getBoundingClientRect(); return { x: q.left + 40, y: q.top + q.height / 2 }; });
 	const f = await prect('#doc');

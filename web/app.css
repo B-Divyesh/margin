@@ -299,7 +299,8 @@ dialog select{font:14px var(--sans);color:var(--ink);padding:6px;border:1px soli
 .ws-term{display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr) auto auto;min-height:0;container:term/size}
 .term-cmds{display:flex;gap:4px;flex-wrap:wrap}.term-cmds:not(:empty){padding:5px 8px;border-bottom:1px solid var(--rule)}
 .term-cmds .chip,.term-run{font-family:var(--mono);color:var(--ink);max-width:100%}
-.term-host{min-height:0;min-width:0;padding:4px 0 0 6px;overflow:hidden}
+.term-host{min-height:0;min-width:0;overflow:hidden}
+.term-host .xterm{padding:4px 0 0 6px}          /* on the terminal, not on its box: the fit takes this padding off, and the last row is not cut */
 .term-bar{display:flex;gap:6px;align-items:center;padding:4px 8px;border-top:1px solid var(--rule);background:var(--accent-bg);font:12.5px var(--sans)}
 .term-bar .msg{color:var(--ink)}
 .term-ask{border-color:var(--accent)!important;color:var(--accent)}
