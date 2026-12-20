@@ -1,12 +1,12 @@
 //! margin - a document reader in which Claude writes explanations into the text.
 //!
-//!     margin [FILE]            open the reader, with FILE if given
+//!     margin [FILE ...]        open the reader, one window per FILE
 //!     margin serve [--port N]  run the server in the foreground
 //!     margin stop              stop the running server
-//!     margin status            say whether a server is running
+//!     margin status            server, browser profile, window class, windows
 //!
 //! One executable is both the server and the launcher. The launcher starts the server if none
-//! is running, then opens a browser window on it.
+//! is running, then opens a window of Margin's own on it (src/shell.rs).
 mod assets;
 mod claude;
 mod coach;
@@ -15,6 +15,7 @@ mod ops;
 mod prompt;
 mod pty;
 mod server;
+mod shell;
 mod store;
 mod util;
 mod voice;
@@ -24,39 +25,53 @@ use serde_json::Value;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const DEFAULT_PORT: u16 = 47821;
+/// The most pages one server can have. A browser opens at most six connections to one address
+/// and every page keeps one for its event stream: with six pages open no page can send a
+/// request any more (measured: scripts/shell-measure.mjs).
+const MAX_PAGES: usize = 5;
 const HELP: &str = "margin - read a document; ask about what you are looking at; Claude writes the answer into the text.
 
 USAGE
-    margin [FILE]            open the reader, with FILE (.html, .md, .txt) if given
+    margin [FILE ...]        open the reader; one window per FILE (.html, .md, .txt)
+    margin -- FILE           the same for a name that starts with \"-\"
     margin serve [--port N]  run the server in the foreground
     margin stop              stop the running server
-    margin status            say whether a server is running
+    margin status            server, browser profile, window class, open windows
+    margin --wm-class        print the class (Wayland app id) of Margin's windows
     margin --version
 
 FILES
-    ~/.config/margin/config.json   settings (see README, section Configuration)
-    ~/.local/share/margin/         Claude's edits, per document
+    ~/.config/margin/config.json   settings (README, section 1)
+    ~/.local/share/margin/         Claude's edits, per document; browser/ is the window's own browser profile
 
 ENVIRONMENT
     MARGIN_NO_BROWSER=1   print the address instead of opening a window
     MARGIN_PORT           port for `margin serve` (default 47821; 0 picks a free port)
 ";
 
+/// get() - GET @path from a local server with its session token.
+/// Return: the JSON body of a 200 reply.
+fn get(port: u16, token: &str, path: &str) -> Option<Value> {
+    let mut s = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(400)).ok()?;
+    s.set_read_timeout(Some(Duration::from_millis(1500))).ok()?;
+    write!(s, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nx-margin-token: {token}\r\nConnection: close\r\n\r\n").ok()?;
+    let mut out = String::new();
+    let _ = s.read_to_string(&mut out);
+    let (head, body) = out.split_once("\r\n\r\n")?;
+    if !head.starts_with("HTTP/1.1 200") { return None; }
+    serde_json::from_str(body).ok()
+}
+
 /// running() - the recorded server, if it answers. Return: (port, token).
 fn running() -> Option<(u16, String)> {
     let v = util::read_json(&server::state_file())?;
     let (port, token) = (v["port"].as_u64()? as u16, v["token"].as_str()?.to_string());
-    let mut s = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(400)).ok()?;
-    s.set_read_timeout(Some(Duration::from_millis(1500))).ok()?;
-    write!(s, "GET /api/ping HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nx-margin-token: {token}\r\nConnection: close\r\n\r\n").ok()?;
-    let mut out = String::new();
-    let _ = s.read_to_string(&mut out);
-    (out.starts_with("HTTP/1.1 200") && out.contains("\"ok\":true")).then_some((port, token))
+    (get(port, &token, "/api/ping")?["ok"] == true).then_some((port, token))
 }
 
 fn start_server() -> Result<(u16, String), String> {
@@ -74,57 +89,122 @@ fn start_server() -> Result<(u16, String), String> {
     Err("the server did not start; see ~/.local/state/margin/server.log".into())
 }
 
-fn which(name: &str) -> Option<String> {
-    if name.contains('/') { return Path::new(name).is_file().then(|| name.to_string()); }
-    std::env::var("PATH").ok()?.split(':').map(|d| format!("{d}/{name}")).find(|p| Path::new(p).is_file())
-}
-
-/// open_window() - show @url in a chromeless browser window; fall back to the default browser.
-fn open_window(url: &str) -> Result<(), String> {
-    let configured = util::config()["browser"].as_str().unwrap_or("").to_string();
-    let mut parts = configured.split_whitespace().map(String::from);
-    let app = parts.next().and_then(|b| which(&b)).map(|b| (b, parts.collect::<Vec<_>>()))
-        .or_else(|| ["brave", "brave-browser", "chromium", "google-chrome-stable", "google-chrome", "microsoft-edge-stable", "vivaldi-stable"].iter().find_map(|b| which(b)).map(|b| (b, vec![])));
-    let mut cmd = match app {
-        Some((bin, extra)) => { let mut c = Command::new(bin); c.args(extra).arg(format!("--app={url}")).arg("--class=margin"); c }
-        None => { let mut c = Command::new(which("xdg-open").ok_or("no browser found; open the address yourself")?); c.arg(url); c }
-    };
-    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    unsafe { cmd.pre_exec(|| { libc::setsid(); Ok(()) }); }
-    cmd.spawn().map(|_| ()).map_err(|e| format!("cannot open a browser window: {e}"))
-}
-
-fn launch(file: Option<&str>) -> Result<(), String> {
-    let doc = match file {
-        Some(f) => Some(std::fs::canonicalize(f).map_err(|e| format!("{f}: {e}"))?),
-        None => None,
-    };
+/// launch() - open one window per document, or the start page when @files is empty.
+/// @files: names as typed; made absolute here.
+///
+/// A document that already has a connected page gets no second window: the launcher says so,
+/// with the workspace under Hyprland, and never moves the focus. A name that cannot be opened
+/// is reported and the others still open. A server left running by an earlier version of the
+/// program knows neither the page list nor the launch path: its window opens at "/" as it
+/// did then, and the reader is told how to get the current server.
+/// Return: false when a name could not be opened.
+fn launch(files: &[String]) -> Result<bool, String> {
+    let mut docs: Vec<PathBuf> = Vec::new();
+    let mut all = true;
+    for f in files {
+        if f.starts_with("http://") || f.starts_with("https://") {
+            eprintln!("margin: {f}: Margin opens local files. Save the page first, then: margin FILE");
+            all = false;
+            continue;
+        }
+        match std::fs::canonicalize(f) {
+            Ok(p) => { if !docs.contains(&p) { docs.push(p); } }
+            Err(e) => { eprintln!("margin: {f}: {e}"); all = false; }
+        }
+    }
+    if !files.is_empty() && docs.is_empty() { return Ok(false); }           // nothing to show: no server, no window
     let (port, token) = match running() { Some(r) => r, None => start_server()? };
-    let mut url = format!("http://127.0.0.1:{port}/?t={token}");
-    if let Some(d) = doc { url.push_str("&doc="); url.push_str(&server::percent_encode(&d.to_string_lossy())); }
-    if std::env::var_os("MARGIN_NO_BROWSER").is_some() { println!("{url}"); return Ok(()); }
-    open_window(&url)
+    let print_only = std::env::var_os("MARGIN_NO_BROWSER").is_some();
+    let known = get(port, &token, "/api/pages").and_then(|v| v["pages"].as_array().cloned());
+    if known.is_none() { eprintln!("margin: the running server is an earlier version; its window opens as before. `margin stop` ends it, and the next `margin FILE` starts the current one."); }
+    let base = format!("http://127.0.0.1:{port}{}?t={token}", if known.is_some() { shell::LAUNCH_PATH } else { "/" });
+    let open_now: Vec<Value> = if print_only { vec![] } else { known.unwrap_or_default() };
+    let mut pages = open_now.len();
+    let mut window = |url: &str, what: &str| -> Result<(), String> {
+        if print_only { println!("{url}"); return Ok(()); }
+        if pages >= MAX_PAGES {
+            eprintln!("margin: {what}: not opened. {MAX_PAGES} Margin windows are open, the most one browser can serve; close one first.");
+            all = false;
+            return Ok(());
+        }
+        pages += 1;
+        shell::open_window(url, port)
+    };
+    if docs.is_empty() { window(&base, "start page")?; }
+    for d in &docs {
+        let path = d.to_string_lossy();
+        if let Some(page) = open_now.iter().find(|p| p["path"].as_str() == Some(&*path)) {
+            let title = format!("{} · Margin", page["title"].as_str().unwrap_or(""));
+            let place = shell::hypr_windows().and_then(|ws| ws.into_iter().find(|w| w.own() && w.title == title)).map(|w| format!(" on workspace {}", w.workspace)).unwrap_or_default();
+            println!("{path}: already open{place}");
+            continue;
+        }
+        window(&format!("{base}&doc={}", server::percent_encode(&path)), &path)?;
+    }
+    Ok(all)
+}
+
+/// status() - one screen on what is running: the check to make after a start.
+fn status() {
+    let run = running();
+    match &run { Some((p, _)) => println!("running on 127.0.0.1:{p}"), None => println!("not running") }
+    if let Some((p, t)) = &run {
+        match get(*p, t, "/api/pages").and_then(|v| v["pages"].as_array().map(Vec::len)) {
+            Some(n) => println!("pages:    {n} connected"),
+            None => println!("pages:    not known: the server is an earlier version; `margin stop`, then open again"),
+        }
+    }
+    let expected = shell::expected_class();
+    match &expected {
+        Some(class) => {
+            if shell::own_profile() {
+                let dir = shell::profile_dir();
+                println!("profile:  own, {}, {}", dir.display(), match shell::holder(&dir) { Some(pid) => format!("in use by browser pid {pid}"), None => "not in use".into() });
+            } else {
+                println!("profile:  shared with your browser");
+            }
+            println!("class:    {class} (expected on Wayland)");
+        }
+        None => println!("browser:  no Chromium-based browser found; set \"browser\" in config.json"),
+    }
+    let Some(windows) = shell::hypr_windows() else { return };                // not Hyprland: nothing more to say
+    let mine: Vec<_> = windows.iter().filter(|w| w.own()).collect();
+    if mine.is_empty() { println!("windows:  none (Hyprland)"); }
+    for w in mine {
+        let differs = expected.as_ref().is_some_and(|e| *e != w.class);
+        println!("window:   {}  {}x{}  workspace {}  \"{}\"{}", w.class, w.size.0, w.size.1, w.workspace, w.title, if differs { "  (class differs from the expected one)" } else { "" });
+    }
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let r: Result<(), String> = match args.first().map(String::as_str) {
-        Some("--version" | "-V") => { println!("margin {}", env!("CARGO_PKG_VERSION")); Ok(()) }
-        Some("--help" | "-h" | "help") => { print!("{HELP}"); Ok(()) }
+    let r: Result<bool, String> = match args.first().map(String::as_str) {
+        Some("--version" | "-V") => { println!("margin {}", env!("CARGO_PKG_VERSION")); Ok(true) }
+        Some("--help" | "-h" | "help") => { print!("{HELP}"); Ok(true) }
+        Some("--wm-class") => match shell::expected_class() { Some(c) => { println!("{c}"); Ok(true) } None => Err("no Chromium-based browser found".into()) },
         Some("serve") => {
             let port = args.iter().position(|a| a == "--port").and_then(|i| args.get(i + 1)).and_then(|p| p.parse().ok())
                 .or_else(|| std::env::var("MARGIN_PORT").ok().and_then(|p| p.parse().ok()))
                 .or_else(|| util::config()["port"].as_u64().map(|p| p as u16)).unwrap_or(DEFAULT_PORT);
-            if let Some((p, _)) = running() { Err(format!("a server is already running on port {p}")) } else { server::run(port) }
+            if let Some((p, _)) = running() { Err(format!("a server is already running on port {p}")) } else { server::run(port).map(|_| true) }
         }
         Some("stop") => match util::read_json(&server::state_file()).and_then(|v: Value| v["pid"].as_i64()) {
-            Some(pid) if running().is_some() => { unsafe { libc::kill(pid as i32, libc::SIGTERM); } println!("stopped"); Ok(()) }
-            _ => { println!("not running"); Ok(()) }
+            Some(pid) if running().is_some() => { unsafe { libc::kill(pid as i32, libc::SIGTERM); } println!("stopped"); Ok(true) }
+            _ => { println!("not running"); Ok(true) }
         },
-        Some("status") => { match running() { Some((p, _)) => println!("running on 127.0.0.1:{p}"), None => println!("not running") } Ok(()) }
-        Some(f) if f.starts_with('-') => Err(format!("unknown option {f}\n\n{HELP}")),
-        Some(f) => launch(Some(f)),
-        None => launch(None),
+        Some("status") => { status(); Ok(true) }
+        _ => {
+            // Everything after "--" is a file name, whatever it starts with.
+            let split = args.iter().position(|a| a == "--").unwrap_or(args.len());
+            match args[..split].iter().find(|a| a.starts_with('-')) {
+                Some(f) => Err(format!("unknown option {f}\n\n{HELP}")),
+                None => launch(&args[..split].iter().chain(args.iter().skip(split + 1)).cloned().collect::<Vec<_>>()),
+            }
+        }
     };
-    if let Err(e) = r { eprintln!("margin: {e}"); std::process::exit(1); }
+    match r {
+        Ok(true) => {}
+        Ok(false) => std::process::exit(1),
+        Err(e) => { eprintln!("margin: {e}"); std::process::exit(1); }
+    }
 }

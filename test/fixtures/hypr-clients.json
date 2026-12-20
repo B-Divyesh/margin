@@ -1,0 +1,50 @@
+[{
+    "address": "0x55aa00000010", "mapped": true, "hidden": false, "visible": true, "acceptsInput": true,
+    "at": [958, 50], "size": [944, 1020],
+    "workspace": { "address": "2", "id": 2, "type": "normal", "name": "2" },
+    "floating": false, "monitor": 0, "class": "firefox", "title": "Scheduling notes - Mozilla Firefox", "initialClass": "firefox", "initialTitle": "Mozilla Firefox",
+    "pid": 4101, "xwayland": false, "pinned": false, "pinFullscreened": false, "fullscreen": 0, "fullscreenClient": 0, "fullscreenHandler": "default", "allowedOverFullscreen": true,
+    "grouped": [], "tags": [], "swallowing": "0x0", "focusHistoryID": 0, "inhibitingIdle": false, "xdgTag": "", "xdgDescription": "", "contentType": "none", "tearingHint": false, "stableId": "18000011"
+},{
+    "address": "0x55aa00000020", "mapped": true, "hidden": false, "visible": true, "acceptsInput": true,
+    "at": [10, 50], "size": [944, 1020],
+    "workspace": { "address": "2", "id": 2, "type": "normal", "name": "2" },
+    "floating": false, "monitor": 0, "class": "Alacritty", "title": "sh", "initialClass": "Alacritty", "initialTitle": "Alacritty",
+    "pid": 4102, "xwayland": false, "pinned": false, "pinFullscreened": false, "fullscreen": 0, "fullscreenClient": 0, "fullscreenHandler": "default", "allowedOverFullscreen": true,
+    "grouped": [], "tags": [], "swallowing": "0x0", "focusHistoryID": 1, "inhibitingIdle": false, "xdgTag": "", "xdgDescription": "", "contentType": "none", "tearingHint": false, "stableId": "18000005"
+},{
+    "address": "0x55aa00000030", "mapped": true, "hidden": false, "visible": true, "acceptsInput": true,
+    "at": [10, 50], "size": [1900, 1020],
+    "workspace": { "address": "3", "id": 3, "type": "normal", "name": "3" },
+    "floating": false, "monitor": 0, "class": "brave-127.0.0.1__margin-Default", "title": "Sample: a small network · Margin", "initialClass": "brave-127.0.0.1__margin-Default", "initialTitle": "127.0.0.1_/margin",
+    "pid": 4103, "xwayland": false, "pinned": false, "pinFullscreened": false, "fullscreen": 0, "fullscreenClient": 0, "fullscreenHandler": "default", "allowedOverFullscreen": true,
+    "grouped": [], "tags": [], "swallowing": "0x0", "focusHistoryID": 2, "inhibitingIdle": false, "xdgTag": "", "xdgDescription": "", "contentType": "none", "tearingHint": false, "stableId": "1800000c"
+},{
+    "address": "0x55aa00000040", "mapped": true, "hidden": false, "visible": true, "acceptsInput": true,
+    "at": [10, 50], "size": [1900, 1020],
+    "workspace": { "address": "5", "id": 5, "type": "normal", "name": "5" },
+    "floating": false, "monitor": 0, "class": "blender", "title": "Blender [untitled.blend]", "initialClass": "blender", "initialTitle": "Blender",
+    "pid": 4104, "xwayland": false, "pinned": false, "pinFullscreened": false, "fullscreen": 0, "fullscreenClient": 0, "fullscreenHandler": "default", "allowedOverFullscreen": true,
+    "grouped": [], "tags": [], "swallowing": "0x0", "focusHistoryID": 3, "inhibitingIdle": false, "xdgTag": "", "xdgDescription": "", "contentType": "none", "tearingHint": false, "stableId": "1800000f"
+},{
+    "address": "0x55aa00000050", "mapped": true, "hidden": false, "visible": true, "acceptsInput": true,
+    "at": [10, 50], "size": [1900, 1020],
+    "workspace": { "address": "4", "id": 4, "type": "normal", "name": "4" },
+    "floating": false, "monitor": 0, "class": "brave-127.0.0.1__-Default", "title": "Margin", "initialClass": "brave-127.0.0.1__-Default", "initialTitle": "127.0.0.1_/",
+    "pid": 4105, "xwayland": false, "pinned": false, "pinFullscreened": false, "fullscreen": 0, "fullscreenClient": 0, "fullscreenHandler": "default", "allowedOverFullscreen": true,
+    "grouped": [], "tags": [], "swallowing": "0x0", "focusHistoryID": 4, "inhibitingIdle": false, "xdgTag": "", "xdgDescription": "", "contentType": "none", "tearingHint": false, "stableId": "18000013"
+},{
+    "address": "0x55aa00000060", "mapped": true, "hidden": false, "visible": true, "acceptsInput": true,
+    "at": [10, 50], "size": [1900, 1020],
+    "workspace": { "address": "6", "id": 6, "type": "normal", "name": "6" },
+    "floating": false, "monitor": 0, "class": "brave-127.0.0.1__-Default", "title": "Dashboard", "initialClass": "brave-127.0.0.1__-Default", "initialTitle": "127.0.0.1_/",
+    "pid": 4105, "xwayland": false, "pinned": false, "pinFullscreened": false, "fullscreen": 0, "fullscreenClient": 0, "fullscreenHandler": "default", "allowedOverFullscreen": true,
+    "grouped": [], "tags": [], "swallowing": "0x0", "focusHistoryID": 5, "inhibitingIdle": false, "xdgTag": "", "xdgDescription": "", "contentType": "none", "tearingHint": false, "stableId": "18000015"
+},{
+    "address": "0x55aa00000070", "mapped": false, "hidden": false, "visible": false, "acceptsInput": false,
+    "at": [0, 0], "size": [0, 0],
+    "workspace": { "address": "2", "id": 2, "type": "normal", "name": "2" },
+    "floating": false, "monitor": 0, "class": "", "title": "", "initialClass": "", "initialTitle": "",
+    "pid": 4106, "xwayland": false, "pinned": false, "pinFullscreened": false, "fullscreen": 0, "fullscreenClient": 0, "fullscreenHandler": "default", "allowedOverFullscreen": true,
+    "grouped": [], "tags": [], "swallowing": "0x0", "focusHistoryID": -1, "inhibitingIdle": false, "xdgTag": "", "xdgDescription": "", "contentType": "none", "tearingHint": false, "stableId": "18000017"
+}]

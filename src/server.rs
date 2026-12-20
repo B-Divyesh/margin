@@ -2,28 +2,30 @@
 //!
 //! A single-user HTTP server bound to 127.0.0.1. It serves the reader, the documents, and a
 //! small JSON API. Live output (Claude's edits, terminal output) goes to the browser over one
-//! Server-Sent Events stream per open document.
+//! Server-Sent Events stream per page. The same stream tells the server that the page exists:
+//! when no page has been connected for a while, the server stops (see Pages and run()).
 //!
 //! Access control. The server can read files and run a shell for its owner, so every request
 //! must carry the session token:
-//!   - the launcher opens  http://127.0.0.1:PORT/?t=TOKEN...  which sets an HttpOnly cookie;
+//!   - the launcher opens  http://127.0.0.1:PORT/margin?t=TOKEN...  which sets an HttpOnly cookie;
 //!   - every later request must send that cookie (or the x-margin-token header);
 //!   - the Host header must name this server (stops DNS rebinding);
 //!   - writes with an Origin header must come from this origin (stops cross-site requests).
 use crate::claude::{self, Session, SessionCfg};
 use crate::http::{Body, Request, Response};
 use crate::util::{config, ct_eq, dirs, inside, now_ms, random_hex, read_json, write_atomic};
-use crate::{assets, prompt, store, voice, work};
+use crate::{assets, prompt, shell, store, voice, work};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
-use std::net::TcpListener;
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// A document shares this origin with the API, so its own scripts must never run. This policy
 /// forbids every script, plugin, frame and form in anything served from /docfile/. The
@@ -34,7 +36,8 @@ const APP_CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval';
 
 // ------------------------------------------------------------------------------------ events
 
-/// Hub - fans events out to the pages that have a document open.
+/// Hub - fans events out to the pages that have a document open. A page on the start page is
+/// subscribed under the empty name, which no document has.
 #[derive(Default)]
 pub struct Hub {
     subs: Mutex<HashMap<String, Vec<(u64, Sender<Arc<str>>)>>>,
@@ -49,14 +52,62 @@ impl Hub {
         let frame: Arc<str> = format!("data: {event}\n\n").into();
         list.retain(|(_, tx)| tx.send(frame.clone()).is_ok());
     }
-    fn subscribe(&self, doc: &str) -> (u64, Receiver<Arc<str>>) {
+    /// subscribe() - Return: (id, a sender into the same queue, the queue). An empty frame sent
+    /// through the sender ends the stream; push() never sends one.
+    fn subscribe(&self, doc: &str) -> (u64, Sender<Arc<str>>, Receiver<Arc<str>>) {
         let (tx, rx) = mpsc::channel();
         let id = self.next.fetch_add(1, Ordering::Relaxed);
-        self.subs.lock().unwrap().entry(doc.to_string()).or_default().push((id, tx));
-        (id, rx)
+        self.subs.lock().unwrap().entry(doc.to_string()).or_default().push((id, tx.clone()));
+        (id, tx, rx)
     }
     fn unsubscribe(&self, doc: &str, id: u64) {
         if let Some(list) = self.subs.lock().unwrap().get_mut(doc) { list.retain(|(i, _)| *i != id); }
+    }
+}
+
+// ------------------------------------------------------------------------------------ pages
+
+/// Pages - the pages connected now. Every page holds exactly one event stream, the start page
+/// included; the stream's end is how the server learns that a window closed.
+pub struct Pages {
+    /// Stream number -> id of the document the page shows ("" on the start page).
+    open: HashMap<u64, String>,
+    next: u64,
+    /// When the last page left, or the server started, or the launcher last asked for it.
+    idle_from: Instant,
+}
+
+impl Default for Pages {
+    fn default() -> Self { Pages { open: HashMap::new(), next: 0, idle_from: Instant::now() } }
+}
+
+impl Pages {
+    fn enter(&mut self, doc: &str) -> u64 {
+        self.next += 1;
+        self.open.insert(self.next, doc.to_string());
+        self.next
+    }
+    fn leave(&mut self, id: u64) {
+        self.open.remove(&id);
+        if self.open.is_empty() { self.idle_from = Instant::now(); }
+    }
+}
+
+/// wait_closed() - block until the other side of @sock closes it.
+///
+/// A page never writes on its event stream after the request, so the first thing to arrive is
+/// the end: POLLRDHUP, or a read of 0 bytes. Stray bytes are dropped.
+fn wait_closed(sock: &TcpStream) {
+    let fd = sock.as_raw_fd();
+    let mut p = libc::pollfd { fd, events: libc::POLLIN | libc::POLLRDHUP, revents: 0 };
+    let mut buf = [0u8; 256];
+    loop {
+        let n = unsafe { libc::poll(&mut p, 1, -1) };
+        if n < 0 { if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) { continue; } return; }
+        if p.revents & (libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 { return; }
+        let r = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT) };
+        if r == 0 { return; }
+        if r < 0 && !matches!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EAGAIN) | Some(libc::EINTR)) { return; }
     }
 }
 
@@ -72,6 +123,7 @@ pub struct Ctx {
     pub token: String,
     pub port: u16,
     pub hub: Hub,
+    pub pages: Mutex<Pages>,
     pub sessions: Mutex<HashMap<String, Arc<Session>>>,
     pub state: Mutex<HashMap<String, DocState>>,
     /// Serve the reader's files from this directory instead of the embedded copies.
@@ -125,7 +177,9 @@ fn authorise(ctx: &Ctx, req: &Request) -> Option<Response> {
     if host != format!("127.0.0.1:{port}") && host != format!("localhost:{port}") { return Some(Response::text(403, "bad host")); }
     if req.method == "GET" && req.query("t").is_some_and(|t| ct_eq(t, &ctx.token)) {             // first visit from the launcher
         let rest: Vec<String> = req.query.iter().filter(|(k, _)| k != "t").map(|(k, v)| format!("{}={}", percent_encode(k), percent_encode(v))).collect();
-        let location = format!("{}{}{}", percent_encode_path(&req.path), if rest.is_empty() { "" } else { "?" }, rest.join("&"));
+        // The launcher's address is /margin, which only names the window (shell::LAUNCH_PATH); the page lives at /.
+        let path = if req.path == shell::LAUNCH_PATH { "/" } else { req.path.as_str() };
+        let location = format!("{}{}{}", percent_encode_path(path), if rest.is_empty() { "" } else { "?" }, rest.join("&"));
         return Some(Response::empty(302).header("Set-Cookie", &format!("mg{port}={}; HttpOnly; SameSite=Strict; Path=/", ctx.token)).header("Location", &location).header("Cache-Control", "no-store"));
     }
     let ok = cookie(req, &format!("mg{port}")).is_some_and(|c| ct_eq(c, &ctx.token)) || req.header("x-margin-token").is_some_and(|t| ct_eq(t, &ctx.token));
@@ -211,20 +265,32 @@ fn doc_or_404(id: &str) -> Result<store::Doc, Response> {
     store::get_doc(id).ok_or_else(|| fail(404, "unknown document"))
 }
 
+/// events() - the event stream of one page.
+/// @id: the document the page shows, "" on the start page.
+///
+/// The page counts as connected from the first byte until its side closes. A second thread
+/// watches the socket for that, so the server knows at once and not at the next heartbeat.
 fn events(ctx: &Arc<Ctx>, id: String) -> Response {
     let ctx = ctx.clone();
     Response::new(200, "text/event-stream", Body::Stream(Box::new(move |mut sock| {
-        let (sub, rx) = ctx.hub.subscribe(&id);
+        let (sub, tx, rx) = ctx.hub.subscribe(&id);
+        let page = ctx.pages.lock().unwrap().enter(&id);
+        if let Ok(peer) = sock.try_clone() {
+            let _ = std::thread::Builder::new().stack_size(64 * 1024).spawn(move || { wait_closed(&peer); let _ = tx.send("".into()); });
+        }
         let _ = sock.write_all(b": connected\n\n");
         loop {
             let frame: Arc<str> = match rx.recv_timeout(Duration::from_secs(20)) {
+                Ok(f) if f.is_empty() => break,                               // the page closed
                 Ok(f) => f,
                 Err(RecvTimeoutError::Timeout) => ": beat\n\n".into(),
                 Err(RecvTimeoutError::Disconnected) => break,
             };
             if sock.write_all(frame.as_bytes()).is_err() { break; }
         }
+        let _ = sock.shutdown(Shutdown::Both);                                // also ends the watching thread
         ctx.hub.unsubscribe(&id, sub);
+        ctx.pages.lock().unwrap().leave(page);
     }))).header("Cache-Control", "no-store").header("X-Accel-Buffering", "no")
 }
 
@@ -244,7 +310,10 @@ fn ask(ctx: &Arc<Ctx>, doc: store::Doc, q: Value) -> Response {
     let text = prompt::build_turn(&doc.title, &doc.path.to_string_lossy(), &kind, &q, blocks.as_deref(), &workspace, now_ms());
     let text = prompt::with_state(text, &crate::coach::state_line(&ctx.work, &doc, &q));      // one line about the workspace goes with every question
     let mut images: Vec<(String, String)> = q["images"].as_array().map(|a| a.iter().filter_map(|i| Some((i["mediaType"].as_str()?.to_string(), i["base64"].as_str()?.to_string()))).take(4).collect()).unwrap_or_default();
-    if q["screen"] == true { if let Some(img) = work::screenshot() { images.push(img); } }      // only when the reader switched screen sharing on
+    match shell::capture(&q["screen"]) {                                          // only when the reader switched it on: true is the screen, a stableId one window
+        Ok(img) => images.extend(img),
+        Err(e) => ctx.hub.push(&doc.id, &json!({ "kind": "work", "type": "screen_error", "error": e })),
+    }
     let session = ctx.session_for(&doc, model, effort);
     let timeout = Duration::from_secs(if effort.is_some_and(|e| e != "low" && !e.is_empty()) { 420 } else { 180 });
     let (ctx2, id, turn2) = (ctx.clone(), doc.id.clone(), turn.clone());
@@ -264,7 +333,25 @@ fn route(ctx: &Arc<Ctx>, req: Request) -> Result<Response, Response> {
     let segs: Vec<&str> = req.path.trim_matches('/').split('/').collect();
     let m = req.method.as_str();
     Ok(match (m, segs.as_slice()) {
-        ("GET", ["api", "ping"]) => Response::json(200, &json!({ "ok": true, "pid": std::process::id(), "version": env!("CARGO_PKG_VERSION") })),
+        ("GET", ["api", "ping"]) => {
+            ctx.pages.lock().unwrap().idle_from = Instant::now();                 // the launcher asks just before it opens a window: do not stop under it
+            Response::json(200, &json!({ "ok": true, "pid": std::process::id(), "version": env!("CARGO_PKG_VERSION") }))
+        }
+        // The pages connected now, for `margin FILE` (no second window for an open document) and `margin status`.
+        ("GET", ["api", "pages"]) => {
+            let ids: Vec<String> = ctx.pages.lock().unwrap().open.values().cloned().collect();
+            let pages: Vec<Value> = ids.iter().map(|id| match store::get_doc(id) { Some(d) => json!({ "doc": d.id, "path": d.path, "title": d.title }), None => json!({ "doc": null }) }).collect();
+            Response::json(200, &json!({ "pages": pages }))
+        }
+        ("GET", ["api", "events"]) => events(ctx, String::new()),
+        ("GET", ["margin"]) => Response::empty(302).header("Location", "/").header("Cache-Control", "no-store"),
+        // A link that leaves Margin opens in the reader's default browser, not in Margin's own browser instance.
+        ("POST", ["api", "external"]) => {
+            let b = req.json()?;
+            shell::open_external(b["url"].as_str().unwrap_or("")).map_err(|(status, msg)| fail(status, msg))?;
+            Response::json(200, &json!({ "ok": true }))
+        }
+        ("GET", ["api", "sys", "windows"]) => Response::json(200, &shell::other_windows()),
         ("GET", ["api", "status"]) => {
             let c = config();
             Response::json(200, &json!({ "claude": claude::auth_status(), "voice": voice::available(), "eyes": eyes_dir().is_some(), "version": env!("CARGO_PKG_VERSION"),
@@ -375,14 +462,26 @@ extern "C" fn on_signal(_: i32) {
     unsafe { let fd = SIGNAL_PIPE; if fd >= 0 { libc::write(fd, b"x".as_ptr().cast(), 1); } }
 }
 
-/// run() - bind, record {port, token, pid} for the launcher, and serve until a signal arrives.
+/// shutdown() - close the Claude sessions and the terminals, remove the launcher's record, exit.
+/// Edits are already on disk: nothing else is kept in memory that a restart cannot rebuild.
+fn shutdown(ctx: &Ctx, record: &Path) -> ! {
+    static ONCE: AtomicBool = AtomicBool::new(false);
+    if ONCE.swap(true, Ordering::SeqCst) { loop { std::thread::park(); } }       // a signal and the idle check at the same moment
+    for s in ctx.sessions.lock().unwrap().values() { s.close(); }
+    ctx.work.shutdown();
+    if read_json(record).is_some_and(|v| v["pid"] == std::process::id()) { let _ = fs::remove_file(record); }
+    std::process::exit(0);
+}
+
+/// run() - bind, record {port, token, pid} for the launcher, and serve until a signal arrives
+/// or no page has been connected for a while.
 pub fn run(port: u16) -> Result<(), String> {
     let listener = TcpListener::bind(("127.0.0.1", port)).or_else(|e| if port != 0 && std::env::var_os("MARGIN_PORT").is_none() { TcpListener::bind(("127.0.0.1", 0)) } else { Err(e) })
         .map_err(|e| format!("cannot listen on 127.0.0.1:{port}: {e}"))?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     let token = std::env::var("MARGIN_TOKEN").ok().filter(|t| t.len() >= 8).unwrap_or_else(|| random_hex(24));
     let ctx = Arc::new(Ctx {
-        token: token.clone(), port, hub: Hub::default(), sessions: Default::default(), state: Default::default(),
+        token: token.clone(), port, hub: Hub::default(), pages: Default::default(), sessions: Default::default(), state: Default::default(),
         web_dir: std::env::var_os("MARGIN_WEB_DIR").map(PathBuf::from).filter(|d| d.join("index.html").is_file()),
         work: work::Work::default(),
     });
@@ -398,14 +497,25 @@ pub fn run(port: u16) -> Result<(), String> {
             libc::signal(libc::SIGPIPE, libc::SIG_IGN);
         }
     }
-    let ctx2 = ctx.clone();
+    let (ctx2, record2) = (ctx.clone(), record.clone());
     std::thread::spawn(move || {
         let mut b = [0u8; 1];
         loop { if unsafe { libc::read(fds[0], b.as_mut_ptr().cast(), 1) } == 1 { break; } }
-        for s in ctx2.sessions.lock().unwrap().values() { s.close(); }
-        ctx2.work.shutdown();
-        if read_json(&record).is_some_and(|v| v["pid"] == std::process::id()) { let _ = fs::remove_file(&record); }
-        std::process::exit(0);
+        shutdown(&ctx2, &record2);
+    });
+    // The window is the application: when no page has been connected for "server.lingerMinutes"
+    // (default 10; 0 keeps the server for ever) and no terminal runs a command, stop. A reload
+    // or a move to another document reconnects within a second, far inside the wait.
+    let ctx4 = ctx.clone();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(1));
+        let idle = { let p = ctx4.pages.lock().unwrap(); if !p.open.is_empty() { continue; } p.idle_from.elapsed().as_secs_f64() };
+        let linger = config()["server"]["lingerMinutes"].as_f64().unwrap_or(10.0) * 60.0;
+        if linger > 0.0 && idle >= linger && !ctx4.work.busy() {
+            println!("no page connected for {idle:.0} s: stopping");
+            let _ = std::io::stdout().flush();
+            shutdown(&ctx4, &record);
+        }
     });
     // Stop Claude processes that have been idle for a while; each holds a few hundred MB.
     let ctx3 = ctx.clone();

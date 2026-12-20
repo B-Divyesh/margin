@@ -530,6 +530,7 @@ async function showWelcome() {
 	savePlace();
 	app.es?.close(); pointer.stop(); voice.stopSpeaking(); closeEdits();
 	const had = app.doc; app.doc = null; place.at = null;
+	app.es = new EventSource('/api/events');      // one stream per page, here too: its end tells the server that the window closed
 	document.body.classList.add('no-doc');
 	$('doc').hidden = true; $('askbar').hidden = true; $('welcome').hidden = false;
 	$('doc-title').textContent = ''; document.title = 'Margin';

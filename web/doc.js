@@ -268,7 +268,9 @@ export class DocView {
 			const a = t.closest?.('a[href]');
 			if (a) {
 				const href = a.getAttribute('href');
-				if (/^(https?:|mailto:)/i.test(href)) { e.preventDefault(); window.open(a.href, '_blank', 'noopener'); return; }
+				// A web link opens in the reader's default browser, through the server: Margin's own browser instance is not for browsing.
+				if (/^(https?:|\/\/)/i.test(href)) { e.preventDefault(); fetch('/api/external', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url: a.href }) }).then(r => r.ok || window.open(a.href, '_blank', 'noopener'), () => {}); return; }
+				if (/^mailto:/i.test(href)) { e.preventDefault(); window.open(a.href, '_blank', 'noopener'); return; }
 				if (!href.startsWith('#')) {
 					e.preventDefault();
 					const u = new URL(a.href);
@@ -280,6 +282,8 @@ export class DocView {
 			const b = this.#blockOf(t);
 			if (b) { this.clicked = { id: b.id, t: Date.now() }; this.setFocus(b.id, 'click', editId ? { edit: editId } : {}); }
 		});
+		// A middle click would open the link in a new tab of Margin's own browser instance: it does what a click does.
+		d.addEventListener('auxclick', e => { const a = e.button === 1 && e.target.closest?.('a[href]'); if (a) { e.preventDefault(); a.click(); } });
 		d.addEventListener('selectionchange', () => {
 			const s = w.getSelection(); const text = s && !s.isCollapsed ? norm(s.toString()) : '';
 			if (text) { const b = this.#blockOf(s.anchorNode?.nodeType === 1 ? s.anchorNode : s.anchorNode?.parentElement); if (b) this.setFocus(b.id, 'selection'); }

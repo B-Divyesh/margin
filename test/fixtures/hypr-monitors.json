@@ -1,0 +1,6 @@
+[{
+    "id": 0, "name": "eDP-1", "width": 3840, "height": 2160, "refreshRate": 60.00200, "x": 0, "y": 0,
+    "activeWorkspace": { "address": "2", "id": 2, "type": "normal", "name": "2" },
+    "specialWorkspace": { "address": "", "type": "", "name": "" },
+    "reserved": [0, 40, 0, 0], "scale": 2, "transform": 0, "focused": true, "dpmsStatus": true, "vrr": false, "disabled": false, "mirrorOf": "none"
+}]

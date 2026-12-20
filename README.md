@@ -47,38 +47,203 @@ it does, how it is built, how to run it, and what was measured.
 | 9 | Measurements |
 | 10 | Tests |
 | 11 | Limits |
+| 12 | Why a browser engine |
 
 ## 1. Install and run
+
+**Key points**
+
+- `margin FILE` opens a window of Margin's own: the installed Chromium-based browser, started
+  as a separate instance with its own profile and no extensions. Camera and microphone are
+  allowed in advance, for Margin's address and for no other.
+- The window has a class of its own, `brave-127.0.0.1__margin-Default` with Brave.
+  `margin status` prints it, and a window rule can match it (section 1.2).
+- The server stops by itself 10 minutes after the last window closed. Edits are on disk. The
+  next `margin FILE` starts it again in 18 ms (section 9.1).
 
 Requirements: Rust 1.80 or later, a Chromium-based browser (Brave, Chromium, Chrome), and
 `claude` (Claude Code) signed in. Node.js is needed only to run the tests and to fetch the
 eye-tracking model.
 
     cargo build --release                 # produces target/release/margin
-    scripts/install.sh                    # ~/.local/bin/margin and an "Open with" entry
+    scripts/install.sh                    # ~/.local/bin/margin and an "Open with" entry (section 1.4)
     margin path/to/document.html          # starts the server if needed, opens a window
-    margin status | stop                  # server state; stop it
-
-`scripts/install.sh` writes only inside the home directory. It adds Margin to the "Open with"
-list of file managers and does not change what opens a file on double click.
-
-| Option | Effect |
-|--------|--------|
-| (none) | Copy the binary and the eye-tracking files. |
-| `--link` | Link to the checkout instead, so a rebuild is live at once. |
-| `--markdown` | Offer Margin for Markdown files even when that makes it their default. |
-| `--remove` | Take everything out again. Notes are kept. |
-
-Note: a desktop entry in the home directory becomes the default for every file type it lists
-that has no default set. The script checks each type after installing and takes back those
-where Margin became the default. On a machine with a default browser and no default for
-Markdown, Margin is therefore offered for HTML files only, unless `--markdown` is given.
-`margin FILE` opens any HTML, Markdown or text file regardless.
+    margin status                         # the check after a start: server, profile, class, windows
 
 Optional parts:
 
     npm install && npm run vendor         # eye tracking: downloads the face model (17 MB, not in git)
     echo 'MISTRAL_API_KEY=...' > ~/.config/margin/env && chmod 600 ~/.config/margin/env    # speech
+
+### 1.1 The margin command
+
+| Command | Effect |
+|---------|--------|
+| `margin` | Open the start page. |
+| `margin FILE ...` | Open each file (HTML, Markdown, text) in a window of its own. The server is started if none runs. |
+| `margin -- FILE` | The same for a name that begins with `-`. |
+| `margin status` | Print the server state, the browser profile, the window class and, under Hyprland, Margin's windows. |
+| `margin stop` | Stop the server. |
+| `margin serve [--port N]` | Run the server in the foreground. |
+| `margin --wm-class` | Print the window class alone. The install script reads it. |
+
+A file that already has a window is not opened a second time. The command says so, names the
+workspace when Hyprland runs, and does not move the focus. An argument that cannot be opened
+gets one line and exit status 1; the other arguments are still opened.
+
+    $ margin notes.md                                              program output
+    /path/to/notes.md: already open on workspace 3
+    $ margin https://example.org/
+    margin: https://example.org/: Margin opens local files. Save the page first, then: margin FILE
+    $ margin nothing-here.md
+    margin: nothing-here.md: No such file or directory (os error 2)
+
+Five windows can be open at a time; the reason is in section 11.
+
+A server started by an earlier version of the program keeps running until `margin stop`. The
+launcher notices it (that server has no page list), opens the window at the address that
+server answers, and prints how to replace it. `margin status` then prints `pages: not known`.
+
+### 1.2 The window
+
+The window is the installed browser, started as an instance that belongs to Margin. With the
+default `window.profile = "own"` the launcher runs:
+
+    <browser> <further words of the "browser" setting>
+        --user-data-dir=~/.local/share/margin/browser
+        --app=http://127.0.0.1:47821/margin?t=<token>
+        --class=margin
+        --no-first-run --no-default-browser-check --disable-extensions --disable-sync
+        --disable-default-apps --disable-background-networking --disable-component-update
+        --password-store=basic
+        --disable-features=Translate,MediaRouter,OptimizationHints,SpareRendererForSitePerProcess
+
+| Term | Meaning |
+|------|---------|
+| Own profile | The directory `~/.local/share/margin/browser`. The instance shares nothing with the reader's everyday browser: no extensions, no sync, none of its permission answers or shield settings. It is 4 MB on disk (section 12.2). Before each start, when no browser holds the profile, the launcher removes `Default/Sessions`, so a window closed earlier is not opened again. |
+| Permissions | Before the first start, and again when the port changed, the launcher writes two rules into `Default/Preferences` of the own profile: camera and microphone are allowed for `http://127.0.0.1:47821`. Other keys of the file are kept. **Eyes** and hold-Space then work without a prompt. Another address, a second local program on another port included, must still ask: no switch that answers every prompt is passed. `window.grantMedia = false` takes the rules out again. Nothing is ever written into the everyday profile. |
+| Sound and Copy | Need no rule. Measured in `test/e2e/shell.test.js`: a page nobody has touched may not play sound (`NotAllowedError`); after one key or click the same page plays sound and writes the clipboard. Every question starts with a key or a click. |
+| Class | On Wayland a Chromium `--app` window takes its class (the xdg app id) from the address, not from `--class`: `<executable>-<host>_<path>-<profile directory>`, with `/` written as `_`. Margin's window is opened at `/margin`, so the class is `brave-127.0.0.1__margin-Default` with Brave and `chrome-127.0.0.1__margin-Default` with Chromium or Chrome. No other local program opens its window at that path, so no other window has this class. `--class=margin` is kept for X11. |
+| Links | A link in a document to a web address (`http:`, `https:`, or `//host/...`) opens in the reader's default browser, through `xdg-open` or the `opener` setting; a middle click does what a click does. A link to a file beside the document opens in Margin. |
+
+`margin status` is the check after a start. Under Hyprland it asks the compositor's request
+socket for its window list (a query; Margin sends the compositor no command) and prints one
+`window:` line per Margin window:
+
+    $ margin status                                                program output
+    running on 127.0.0.1:40359
+    pages:    0 connected
+    profile:  own, <tmp>/data/browser, not in use
+    class:    brave-127.0.0.1__margin-Default (expected on Wayland)
+    window:   brave-127.0.0.1__margin-Default  1900x1020  workspace 3  "Sample: a small network · Margin"
+    window:   brave-127.0.0.1__-Default  1900x1020  workspace 4  "Margin"  (class differs from the expected one)
+
+Note: this output is from a sandbox set up as in `test/e2e/launch.test.js`, which asserts
+these lines: `<tmp>` is its directory, the port is a free one, the browser is a stand-in that
+opens nothing (hence 0 pages), and the two windows are the recorded reply of
+`test/fixtures/hypr-clients.json`. The second window is one opened by an older Margin at
+`/`; the remark at its end is what a class other than the expected one looks like.
+
+A window rule for Hyprland 0.55 or later (the only configuration form in 0.57):
+
+    -- ~/.config/hypr/hyprland.lua                                 Lua
+    hl.window_rule({
+        name  = "margin",
+        match = { class = "^.+-127\\.0\\.0\\.1__margin-.+$" },
+        workspace = "3 silent",          -- open on workspace 3 without switching to it
+    })
+
+Match on the class, not on the title: effects such as `workspace` are decided when the window
+opens, and the title is set after that.
+
+Warning: the class is computed from the browser's source (Chromium 154) and from the class
+seen for the older address. No window was opened on a live desktop to confirm it (section 11).
+If `margin status` prints a `window:` line with another class, use that class in the rule.
+
+With `window.profile = "shared"` the launcher runs `<browser> <further words> --app=<address>`
+and nothing else. Section 12.3 states what that gives and what it gives up.
+
+### 1.3 Lifetime
+
+Every page holds one event stream to the server, the start page included. The server reads
+the end of that stream when the window closes (1 to 12 ms later in five test runs; it does not
+wait for the 20 s heartbeat) and counts the pages. When no page has been connected
+for `server.lingerMinutes` and no terminal runs a command, the server closes its terminals and
+Claude Code processes, removes its record and exits.
+
+| Across a stop | State |
+|---------------|-------|
+| Everything Claude wrote, per document | Kept: written to `~/.local/share/margin/` when made. |
+| Settings, gaze calibration | Kept: stored by the page in the browser profile. |
+| The conversation Claude Code held for a document | Not kept: the next question starts a new one. Claude is still told the edits made so far. |
+| Terminals of the Workspace | Closed. A terminal that runs a command keeps the server until the command ends. |
+
+`margin FILE` starts the server again; the command returns in 18 ms (section 9.1).
+
+### 1.4 Open with
+
+`scripts/install.sh` writes only inside the home directory: the command, an icon, and a
+desktop entry with `StartupWMClass` set to the class of section 1.2. It offers Margin under
+"Open with" for HTML, Markdown and plain text, and does not change what opens a file on
+double click.
+
+| Option | Effect |
+|--------|--------|
+| (none) | Copy the binary and the eye-tracking files. |
+| `--link` | Link to the checkout instead, so a rebuild is live at once. |
+| `--markdown` | Where nothing opens Markdown yet, let Margin open it on double click. |
+| `--remove` | Take everything out again, the lines written to `mimeapps.list` included. Notes are kept. |
+
+A desktop entry that lists a file type can become what opens that type: when the type has no
+default, and also when only a parent type has one. Markdown is a kind of plain text; GIO
+follows that relation and `xdg-mime` does not. The script therefore reads what opens each
+type, registers Margin, and reads again. Where the answer became Margin:
+
+- a program opened the type before: that program is written into `~/.config/mimeapps.list`
+  as the default of the type, the line is printed, and `--remove` deletes it again;
+- nothing opened the type before: the type is left out of Margin's entry. `margin FILE` opens
+  such files regardless.
+
+    $ scripts/install.sh --link                                    program output
+    installed: <home>/bin/margin
+               <home>/share/applications/margin.desktop
+    Open with: Margin is offered for: text/html text/markdown text/x-markdown text/plain
+               text/markdown still opens with zeditor.desktop: written as "text/markdown=zeditor.desktop" to <home>/config/mimeapps.list
+               text/x-markdown still opens with zeditor.desktop: written as "text/x-markdown=zeditor.desktop" to <home>/config/mimeapps.list
+               text/plain still opens with zeditor.desktop: written as "text/plain=zeditor.desktop" to <home>/config/mimeapps.list
+               not for application/xhtml+xml: no default is set for it, so Margin would open such files on double click. Open them with: margin FILE
+    window:    class brave-127.0.0.1__margin-Default (see README, section 1.2)
+
+Note: this output is from the launcher test's home directory (`<home>`), set up like a usual
+desktop: a browser is the default for HTML, an editor (`zeditor.desktop`) is registered for
+plain text, and no default is written down for Markdown.
+
+### 1.5 One window of another program for Claude
+
+Optional; needs Hyprland and `grim`. Copy `share/plugins/window.js` to
+`~/.config/margin/plugins/`. The Workspace gets a **Window** tab that lists the windows of
+other programs (class, title, workspace; Margin's own windows are never listed). The window
+chosen there is photographed once per question and sent with it. Nothing is captured while
+**None** is chosen, and nothing between questions.
+
+| Step | Command run by the server |
+|------|---------------------------|
+| The chosen window, by its identifier | `grim -T <stableId> -` |
+| If that fails and the window is on a workspace that is shown | `grim -s 1 -g "X,Y WxH" -`: the rectangle of the window, with whatever covers it there |
+| If the window is on a workspace that is not shown | Nothing. The page says that no picture was sent and names the window (the first 60 characters of its title). The whole screen is never sent in its place. |
+
+The program is the first word of `screen.command`. Each argument is passed as such; no shell
+reads the line. The whole-screen option of the Machine tab (section 7.5) is unchanged.
+
+In the **Window** tab the arrow keys move the choice and Space sets it, as in any list of
+options; elsewhere on the page those keys scroll and talk.
+
+Note: each capture raises the compositor's screen-sharing event. A window rule with
+`no_screen_share = true` blacks a private window out of every capture. With
+`ecosystem.enforce_permissions` on, `grim` needs an allow rule for screen copy; a capture
+that is refused comes out black.
+
+### 1.6 Configuration
 
 Configuration is `~/.config/margin/config.json`; every key is optional.
 
@@ -91,8 +256,12 @@ Configuration is `~/.config/margin/config.json`; every key is optional.
 | `claude.settingSources` | `""` | Passed to Claude Code as `--setting-sources`. `""` loads no settings file, hook or `CLAUDE.md`; `"user"` or `"user,project"` loads those; `null` leaves the flag out (section 8). |
 | `voice.envFiles` | `["~/.config/margin/env"]` | Files searched for `MISTRAL_API_KEY`. |
 | `voice.voice` | `"Paul - Neutral"` | Voxtral voice name. |
-| `port` | `47821` | Fixed, so the browser remembers camera and microphone permission. |
-| `browser` | `""` | Browser command; empty means the first of brave, chromium, google-chrome found. |
+| `port` | `47821` | Fixed, so the camera and microphone rule of the own profile stays valid. |
+| `browser` | `""` | Browser command, further words allowed; empty means the first of brave, chromium, google-chrome found. |
+| `window.profile` | `"own"` | `"own"`: a browser instance and profile of Margin's own. `"shared"`: a window of the everyday browser (section 12.3). |
+| `window.grantMedia` | `true` | Allow camera and microphone in advance for Margin's address. Own profile only. |
+| `server.lingerMinutes` | `10` | Stop the server this long after the last window closed. `0`: never. |
+| `opener` | `"xdg-open"` | Command that opens a web link of a document; the address is added as its last argument. |
 | `projectRoots` | `[]` | Directories that hold your repositories, searched for the project a document refers to (section 7.1). |
 | `editor` | `"builtin"` | Command for **Open in editor**, with `{file}` and `{line}`. |
 | `follow.enabled`, `follow.maxPerHour` | `true`, `40` | Background Claude calls that link a specification to code (section 7.3). |
@@ -141,6 +310,7 @@ their line breaks and indentation kept.
 
 Note: the listing shows directories and the files Margin opens. Names that start with a dot
 are listed only when the typed name starts with a dot.
+| `screen.command` | `"grim -s 1 -"` | Screenshot command for the opt-in screen sharing; must write a PNG to standard output. `-s 1` writes one image pixel per logical pixel: a quarter of the pixels on a display scaled by 2. |
 
 ## 2. Reading and asking
 
@@ -889,6 +1059,9 @@ The answer appears under the terminal, in at most two fifths of the pane, with t
 suggests as a chip. The document is not written to. **Add to document** keeps the answer as a
 note after the passage in focus. A command that came from a note in the document is answered
 in the document, beside that note.
+Screen sharing is off by default. When switched on in the Machine tab, one screenshot is taken
+per question with `screen.command` (default `grim -s 1 -`) and sent with it. Section 1.5
+describes how to send one window instead of the whole screen.
 
 ### 7.6 What Claude is told
 
@@ -1321,6 +1494,23 @@ whether two lines are equal.
 - The workspace reads and writes files only inside the project or scratch directory (checked
   after resolving symbolic links). The terminal is the reader's own shell with the reader's
   rights; Margin types into it only what the reader clicked, and never presses Enter.
+- The window is a browser instance of Margin's own (section 1.2): its profile is in Margin's
+  data directory and it loads no extensions. An extension of the everyday browser is
+  therefore not injected into a page that can type into a terminal.
+- Camera and microphone are allowed for `http://127.0.0.1:<port>` alone, by two rules in the
+  own profile. A page from any other address, another port of 127.0.0.1 included, must ask
+  (tested with a second local server). No launch switch answers prompts for every address.
+- The token is passed once in the address the window opens (`/margin?t=...`); the server
+  answers with the cookie and a redirect to an address without it. While the browser runs,
+  the token is in its command line, readable by processes of the same user. Those can read
+  the server's record file (mode 0600) as well.
+- A web link of a document is handed to the default browser by `POST /api/external`. The
+  route takes `http:` and `https:` addresses of at most 4,096 bytes without spaces or control
+  characters, and starts the opener with the address as one argument. No shell reads it.
+- `GET /api/sys/windows` gives the page the class, title and workspace of other programs'
+  windows. One window is photographed only after the reader chose it (section 1.5), once per
+  question. Margin asks the compositor two questions (`j/clients`, `j/monitors`) and sends it
+  no command.
 
 ## 9. Measurements
 
@@ -1336,8 +1526,10 @@ All numbers are from one laptop (Intel i7-8550U, 8 GB, Linux). `scripts/measure.
 
 The time to listening varied between 2.4 and 8.8 ms over four runs of the script on this day.
 
-The `margin FILE` command returns in 12 ms when it has to start the server first (one run,
-`test/e2e/launch.test.js`).
+The `margin FILE` command returns in 18 ms when it has to start the server first (median of
+10 runs, 13 to 36 ms) and in 6 ms when a server runs (4 to 19 ms): program output of
+`scripts/shell-measure.mjs`, debug build, with a stand-in for the browser. The browser
+instance then needs 531 to 595 ms until the document is ready (section 12.2).
 
 The first version of the server was written for Node.js: 70.5 MB resident, 93 ms to start. A Go
 build of the same probe was 7.1 MB on disk and 10.3 MB resident. Rust was chosen on these numbers.
@@ -1483,6 +1675,11 @@ model for a prompt of the same kind (the script's header gives the two measureme
                                           #   editor excerpt, plugin commands, the reader's corrections
     node --test test/unit/                # 42 tests: time filter, placement, scenes, gaze simulation, focus vote, highlighter
     node --test --test-concurrency=1 test/e2e/     # 67 browser and launcher tests
+    cargo test                            # 42 tests: HTTP parser, reply parser, store, speech text,
+                                          #   terminal, document triage, index, links, credential hiding,
+                                          #   window class, browser arguments, profile, links that leave
+    node --test test/unit/                # 42 tests: time filter, placement, scenes, gaze simulation, focus vote, highlighter
+    node --test --test-concurrency=1 test/e2e/     # 69 browser and launcher tests
     MARGIN_E2E_LIVE=1 node --test test/e2e/live.test.js    # 4 tests against the real services
 
 | File | Tests | Subject |
@@ -1496,6 +1693,9 @@ model for a prompt of the same kind (the script's header gives the two measureme
 | `test/e2e/launch.test.js` | 5 | the `margin` command: start, reuse, errors, stop; the install script in a home of its own |
 | `test/e2e/coachapi.test.js` | 21 | no browser: workspace tags, the path check, coach turns, ceilings, stopping, settings files, the log, the passage lookup, `--setting-sources`. Two more tests in the file call the real service and are skipped unless `MARGIN_E2E_LIVE=1`; they have not been run. |
 | `test/e2e/ux.test.js` | 29 | the bar at tile sizes, ask line, keys and the `?` sheet, line editing, palettes, start screen, typed paths and refusals, Workspace placement, reading position, colour scheme |
+| `test/e2e/work.test.js` | 16 | triage, code links, moved code, editor, terminal, failed command, machine, plugins, flow card, lesson |
+| `test/e2e/launch.test.js` | 13 | the `margin` command: own profile and arguments, already open, several files, the page limit, shared profile, a server of an earlier version, status, stop; the install script in a home of its own |
+| `test/e2e/shell.test.js` | 5 | camera and microphone allowed in advance for one address, lifetime of the server, web links, one window of another program |
 
 The browser tests drive the built binary with real mouse and key events. Claude is replaced by
 `test/mock-claude.js`, the speech service by a local server, the microphone by a WAV file, the
@@ -1513,6 +1713,9 @@ the stand-in was started with and was sent; the examples of 7.8 and 7.9 are its 
 
 Note: the test browser is started with a switch that makes it report reduced motion.
 `draw.test.js` and `edits.test.js` ask for normal motion where they watch something move.
+by a script that records its arguments, Hyprland by a socket that replays a recorded reply
+(`test/lib/hypr.js`), `xdg-open` and `grim` by scripts that record theirs. Unit tests never write to the reader's own
+directories.
 
 ## 11. Limits
 
@@ -1520,7 +1723,8 @@ Note: the test browser is started with a switch that makes it report reduced mot
   a paragraph, not to a line.
 - The scroll controller keeps gliding for a few seconds after a reader stops (section 6.4).
 - Face-model inference runs on the page's main thread and blocks it for 20 to 40 ms per frame.
-- Linux only. The window is the user's Chromium-based browser in app mode, not a native window.
+- Linux only. The window is the installed Chromium-based browser in app mode, not a native
+  window (section 12).
 - The kind of a document is a keyword guess until Claude has read it. Definitions are found by
   the first word of a line, not by parsing: a definition written in another form is not indexed.
 - Workspace tags and coach turns (7.8, 7.9) exist on the server only: the page does not act on
@@ -1536,6 +1740,120 @@ Note: the test browser is started with a switch that makes it report reduced mot
 - Not verified: a real screenshot command on a desktop, a GPU that reports load, an ssh
   connection to a remote machine, any plugin for a third-party program such as Blender. The
   tests use a stand-in screenshot command and a stand-in editor.
+- Not verified, because no window was opened on a live desktop and every browser in the
+  tests is headless: the class the compositor reports for a window opened at `/margin`; that
+  the window has no browser frame; that a first start of the own profile shows no welcome
+  page; the real camera and microphone with the rules written in advance; a real
+  `grim -T` capture; the real `xdg-open`. The check after the next start is `margin status`:
+  one `window:` line whose class equals the `class:` line.
+- The class formula was read in the source of Chromium 154 and matches the class seen for
+  the older address with Brave. The executable names used for Edge, Vivaldi and Opera are
+  assumptions.
+- Five windows per server. A Chromium browser keeps at most six connections to one host, and
+  every page holds one for its event stream. With six pages open no page gets an answer
+  (measured, section 12.2), so the launcher refuses the sixth.
+- The own profile starts empty. Settings kept by the page (audio, eyes, the edits filter,
+  pane widths) and the gaze calibration made in the everyday browser are not carried over:
+  calibrate once more.
+- Brave's shields in the own profile are at their defaults. Whether its fingerprinting
+  protection changes what the face model reads from the camera picture was not measured.
+- A `mailto:` link still opens through Margin's browser instance. So does a web link followed
+  through the browser's own menu on a link (right click), which the page does not see.
+- `margin serve` in the foreground also stops after `server.lingerMinutes` without a page.
+
+## 12. Why a browser engine
+
+**Key points**
+
+- Margin needs a web engine. The document is HTML written by someone else; the face model
+  runs in WebAssembly and WebGL; camera and microphone are reached through the engine.
+- The engine that is already installed is used, so the window adds 0 bytes. Each alternative
+  adds 135 to 369 MiB.
+- What changed is whose instance of the engine it is: Margin's own (8 processes, a 4 MB
+  profile, no extensions), not the reader's everyday browser.
+
+### 12.1 Alternatives
+
+Sizes are program output of `scripts/shell-measure.mjs` (the Arch package database). None of
+the alternatives is installed here and no window may be opened by the tests, so their memory
+was not measured.
+
+| Way to draw the window | Added on disk | What it would give | What breaks, or is not known |
+|------------------------|---------------|--------------------|------------------------------|
+| Installed Chromium-based browser, `--app`, own profile (chosen) | 0 | The engine every browser test runs on. | The class is formed by the browser, not chosen (section 1.2). |
+| WebKitGTK 6.0 window linked into the binary | 138.64 MiB | Class `margin`, exit on close, a runtime smaller than Chromium. | Not proven on this machine: camera through PipeWire, `MediaRecorder` with WebM/Opus, the face model on WebGL. The program must answer permission requests itself. The browser tests run on Chromium only. |
+| Qt WebEngine | 283.36 MiB | Full control of class and title. | A second copy of Chromium beside the installed one. |
+| Electron 44 | 304.42 MiB | The same. | The same. |
+| CEF | 368.82 MiB | The same. | The same. |
+| Servo 0.7 | 135.38 MiB | A small engine in Rust. | Experimental; `getUserMedia` and `MediaRecorder` support not confirmed. |
+| GTK or Qt widgets, no engine | - | A native window. | Cannot draw the document, which is HTML. It would embed one of the engines above. |
+
+WebKitGTK is the one candidate for a later experiment. It has to pass the camera, the
+recorder and the face model first.
+
+### 12.2 The own instance, measured
+
+`scripts/shell-measure.mjs` starts the launcher with a stand-in browser to prepare the profile
+and record the arguments, then starts the real browser headless with exactly those arguments.
+
+    $ MARGIN_BIN=target/debug/margin node scripts/shell-measure.mjs 5        program output
+    browser:                       Brave Browser 154.1.96.59, headless, 8 processors, load 4.5
+    arguments:                     --class=margin --no-first-run --no-default-browser-check --disable-extensions --disable-sync --disable-default-apps --disable-background-networking --disable-component-update --password-store=basic --disable-features=Translate,MediaRouter,OptimizationHints,SpareRendererForSitePerProcess
+    start to page ready, 1st run:  690 ms (the profile is created)
+    start to page ready, later:    median 553 ms, 531 to 595 (n=4)
+    processes:                     8: browser, 3 zygote, gpu-process, NetworkService, StorageService, renderer
+    other programs it started:     none
+    memory, sum of PSS:            181.9 to 216.9 MB, 8 s after ready (n=5)
+    memory, private:               93.7 to 106.4 MB
+    profile on disk:               4.0 to 4.1 MB after exit
+    margin FILE, no server:        median 18 ms, 13 to 36 (n=10)
+    margin FILE, server running:   median 6 ms, 4 to 19 (n=10)
+    1 page  open, a request:       answered in 6 ms
+    2 pages open, a request:       answered in 13 ms
+    3 pages open, a request:       answered in 6 ms
+    4 pages open, a request:       answered in 6 ms
+    5 pages open, a request:       answered in 12 ms
+    6 pages open, a request:       no answer in 2.5 s
+    package webkitgtk-6.0 2.54.2-1     138.64 MiB installed, 38.50 MiB to download
+    package qt6-webengine 6.11.3-2     283.36 MiB installed, 94.72 MiB to download
+    package electron44 44.10.2-1       304.42 MiB installed, 94.93 MiB to download
+    package cef 154.0.34-2             368.82 MiB installed, 118.20 MiB to download
+    package servo 0.7.0-3              135.38 MiB installed, 40.48 MiB to download
+
+where
+
+- start to page ready: from starting the browser to the document being drawn and usable;
+- PSS (proportional set size): memory of a process, with each page shared between n
+  processes counted as 1/n. The sum over the 8 processes is what the instance costs;
+- private: memory no other process shares. The difference to PSS is mostly the browser's
+  program file, shared with any other running instance of the same browser;
+- margin FILE: time until the command returns, the server started and the browser handed
+  its arguments. Debug build; a release build was not made for this measurement.
+
+At real scale: the own instance costs about 180 to 220 MB of memory and half a second per
+start, beside whatever the everyday browser uses. The same script, run while other jobs kept
+all processors busy (load 14.6), printed between 2.1 and 3.0 s to ready. In some runs the browser
+started `xdg-settings check` and `xdg-mime query` for a moment; both only read.
+
+The page limit is the last six lines: with a sixth page open, a request from the first page
+got no answer.
+
+Note: headless runs use a software renderer and no camera. Memory with a visible window, the
+graphics hardware and **Eyes** on was not measured (section 11).
+
+### 12.3 One browser process instead: window.profile = "shared"
+
+`"window": { "profile": "shared" }` opens Margin as one more window of the everyday browser:
+`<browser> --app=<address>`, no other switch: the quiet switches of section 1.2 would alter
+the whole browser. When that browser already runs, the window is one more renderer process
+of it, not a second instance (not measured here). It gives up what section 1.2 lists. The
+window lives in the everyday profile, so that profile's extensions are injected into the page
+and its shields and permission answers apply. The browser asks for camera and microphone on
+first use, because Margin writes nothing into a profile it does not own. The class is still
+`<executable>-127.0.0.1__margin-<profile directory>`.
+
+Settings kept by the page and the gaze calibration belong to the profile. They start empty
+in the own profile, and they are separate again after a change of this setting.
 
 ## References
 
