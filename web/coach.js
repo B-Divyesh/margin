@@ -147,7 +147,7 @@ export function initCoach(app, E) {
 		h.outcome = what; h.at = now();
 		if (!h.coach) return;
 		app.postJson(`/api/doc/${C.docId}/coach/outcome`, { hint: h.id, outcome: what }).then(() => loadLog()).catch(() => {});
-		if (h.event !== 'asked') C.P?.outcome(now(), what);          // a hint the reader asked for costs no back-off
+		if (h.event !== 'asked') { C.P?.outcome(now(), what); drawState(); }          // a hint the reader asked for costs no back-off
 	}
 	function dropHint(what) {
 		const h = C.hint; if (!h) return;
@@ -295,9 +295,14 @@ export function initCoach(app, E) {
 	}
 
 	// ------------------------------------------------------------------------------ tier 1: coach turns
+	/** unsaid() - a turn ended before it said anything: what had changed before it still counts as changed for the next one. */
+	function unsaid(turn) {
+		C.turn = null; C.P?.cancel(); busy(false);
+		if (turn.snap && turn.file === W.file) { C.snap = turn.snap; C.snaps.set(turn.file, turn.snap); C.P?.lines(changeSince(C.snap.text, W.text).lines); }
+	}
 	function stopTurn() {
 		if (!C.turn) return;
-		C.turn = null; C.P?.cancel(); busy(false);
+		unsaid(C.turn);
 		if (C.docId) app.postJson(`/api/doc/${C.docId}/coach/stop`, {}).catch(() => {});
 	}
 	/** request() - one coach turn: what the reader is doing, a window of the text on screen around the caret, what changed since the last turn. */
@@ -316,8 +321,8 @@ export function initCoach(app, E) {
 		if (C.passage && C.passKey === file + '\n' + c.line && C.passText === W.text) msg.passage = { block: C.passage.block, how: C.passage.how || '' };
 		if (event === 'asked') { C.held = null; P.asked(t); } else P.request(t, event);          // asked: the server ends a turn in flight itself
 		if (event === 'fail') C.failAsked = true;
-		C.turn = { id: turn, event, t, file, ops: [] }; busy(true);
 		const snap = C.snap; C.snap = { text: W.text, t }; C.snaps.set(file, C.snap);
+		C.turn = { id: turn, event, t, file, ops: [], snap }; busy(true);
 		let r = null; try { r = await app.api(`/api/doc/${id}/coach`, json('POST', msg)); } catch { /* the server is gone: the turn is given up below */ }
 		if (r?.status === 200 || C.turn?.id !== turn) return;          // started: its events follow on the document's stream
 		const j = r ? await r.json().catch(() => ({})) : {};
@@ -362,7 +367,7 @@ export function initCoach(app, E) {
 		if (ev.type === 'op') { turn.ops.push(ev); return; }
 		if (ev.type !== 'turn_end') return;
 		C.turn = null; busy(false); setTimeout(loadLog, 150);
-		if (!ev.ok) { C.P.cancel(); if (turn.event === 'asked') strip.add({ id: 'coach', kind: 'notice', text: `No hint: ${ev.error || 'no answer'}`, ms: 5000 }); return; }
+		if (!ev.ok) { C.turn = turn; unsaid(turn); if (turn.event === 'asked') strip.add({ id: 'coach', kind: 'notice', text: `No hint: ${ev.error || 'no answer'}`, ms: 5000 }); return; }
 		const res = C.P.reply(now(), turn.ops.length ? 'hint' : 'none');
 		C.last = { turn: turn.id, event: turn.event, res };
 		if (res === 'show') place(turn.ops, turn);
@@ -460,8 +465,8 @@ export function initCoach(app, E) {
 		doc(d) {
 			if (C.turn && C.docId) app.postJson(`/api/doc/${C.docId}/coach/stop`, {}).catch(() => {});
 			clearTimeout(C.passTimer);
-			Object.assign(C, { docId: d.id, P: new CoachPolicy(C.cfg), A: new Attention({ typingMs: C.cfg.typingMs, awayMs: C.cfg.awayMs }), turn: null, held: null, hint: null, past: [], passage: null, passKey: null, followed: null, followAt: -1e12, docScrollAt: -1e12, go: null, heldNote: null, pending: [], notes: [], log: [], loaded: false, failAsked: false, snap: { text: '', t: now() } });
-			C.props.clear(); C.snaps.clear(); C.noSend.clear(); busy(false);
+			Object.assign(C, { docId: d.id, P: new CoachPolicy(C.cfg), A: new Attention({ typingMs: C.cfg.typingMs, awayMs: C.cfg.awayMs }), turn: null, held: null, hint: null, past: [], passage: null, passKey: null, followed: null, followAt: -1e12, docScrollAt: -1e12, go: null, heldNote: null, pending: [], notes: [], log: [], loaded: false, failAsked: false, last: null, due: null, snap: { text: '', t: now() } });
+			C.props.clear(); C.snaps.clear(); C.noSend.clear(); busy(false); app.view.markBlock('at', null);
 			drawHint(); drawProp(); drawPassage(); drawState(); drawLog(); wire(); loadLog();
 		},
 		/** file() - the editor shows another file (or the same one, loaded again). */
@@ -505,7 +510,7 @@ export function initCoach(app, E) {
 				if (o.show) app.showPane('code'); else if (!codeShown() || document.activeElement === ta) return;
 				showLink({ file: s.file, start: +s.start || 1, end: Math.max(+s.start || 1, +s.end || 0), why: `step ${o.n}${s.title ? ': ' + s.title : ''}`, source: 'claude' }, [], !o.show);
 			},
-			onAsk(off, send) { if (!send) return; const t = now(); C.P?.input('ask', t); if (C.turn) { C.turn = null; C.P?.cancel(); busy(false); } drawState(); },          // the server ends a coach turn when a question comes
+			onAsk(off, send) { if (!send) return; C.P?.input('ask', now()); if (C.turn) unsaid(C.turn); drawState(); },          // the server ends a coach turn when a question comes
 			onTurnEnd() { C.P?.input('answered', now()); },
 			onManualScroll: byHand,
 			onScroll() { if (C.docDown) byHand(); },          // the scrollbar, dragged

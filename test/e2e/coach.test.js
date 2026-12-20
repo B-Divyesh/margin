@@ -73,6 +73,8 @@ const coach = () => r.ev(() => { const k = window.__margin.coach, P = k.P; retur
 const advance = ms => r.ev(ms => window.__margin.coach.advance(ms), ms);
 const sent = () => server.mockLog().filter(l => l.coach).map(l => l.coach);
 const turns = () => server.mockLog().filter(l => l.turn);
+/** waitSent() - wait until the stand-in has been started for @n coach turns in all (it writes its log when it starts). */
+const waitSent = async (n, ms = 4000) => { for (const t0 = Date.now(); sent().length < n && Date.now() - t0 < ms;) await sleep(40); assert.equal(sent().length, n, 'coach turns that reached Claude'); };
 const rect = sel => r.ev(s => { const e = document.querySelector(s); if (!e || !e.getClientRects().length) return null; const q = e.getBoundingClientRect(); return { x: q.x, y: q.y, w: q.width, h: q.height, b: q.bottom, r: q.right }; }, sel);
 const focus = () => r.ev(() => { const a = document.activeElement; return a?.id === 'doc' ? 'doc' : a?.classList.contains('ed-text') ? 'editor' : a?.id || a?.className || a?.tagName; });
 const docY = () => r.doc(() => Math.round(window.scrollY));
@@ -432,4 +434,336 @@ test('a walk waits at each step: Right or Enter go on, Left goes back, Esc ends 
 	await r.page.click('#guide .g-next'); assert.equal((await walk()).n, 'Step 2 of 3');
 	await r.page.click('#guide .g-prev'); assert.equal((await walk()).n, 'Step 1 of 3');
 	await r.page.click('#guide .g-end'); assert.equal(await walk(), null);
+});
+
+test('no coach turn while the reader types; one after a pause, with the text on screen and what changed; its <none/> draws nothing; a second pause soon after asks nothing', async () => {
+	await clean();
+	const n0 = sent().length, edits0 = (await r.edits()).length;
+	await lineClick(13);
+	// four new lines, typed without a rest: nothing is asked meanwhile
+	for (const l of ['\n', 'total = 0', '\n', 'for g in grads:', '\n', '    total += g.sum()', '\n', 'pass'])          // Enter keeps the indentation of the line above
+	 { await type(l, 45); assert.equal(sent().length, n0, 'nothing is sent while typing'); }
+	assert.deepEqual([(await coach()).reqs, (await coach()).turn], [0, null]);
+	assert.ok((await coach()).changed >= 3, 'four lines differ from the text the coach saw last');
+	await until(() => window.__margin.coach.P.reqs.length === 1, 'the turn after the pause', 5000);
+	await until(() => window.__margin.coach.C.last, 'its reply');
+	const msg = sent().at(-1), buffer = (await ws()).text;
+	assert.equal(sent().length - n0, 1, 'one request');
+	assert.match(msg, /<coach event="pause"/);
+	assert.match(msg, /<file path="01_mlp\.py" lines="18" caret="17:13" unsaved="yes" language="python"\/>/);
+	assert.match(msg, /<code from="5" to="18">\n    5      for w in weights:\n[\s\S]*\n   16          total \+= g\.sum\(\)\n>  17          pass\n/, 'the code is the text on screen around the caret, unsaved lines included');
+	assert.ok(msg.includes('total += g.sum()') && buffer.includes('total += g.sum()') && !fs.readFileSync(path.join(c.root, '01_mlp.py'), 'utf8').includes('total'), 'which is not on disk');
+	assert.match(msg, /<change since="the last coach turn, \d+ s ago" lines="4">\n@@ line 14\n\+    total = 0\n\+    for g in grads:\n\+        total \+= g\.sum\(\)\n\+        pass\n<\/change>/, 'and what changed since the last turn');
+	assert.match(msg, /<passage block="b\w+" section="2\. The backward pass" found-by="names backward\(\)">/, 'with the passage this code belongs to');
+	// <none/>: nothing is drawn anywhere
+	const s = await strip();
+	assert.deepEqual([(await coach()).last.res, s.hint, s.dot, s.notes, s.go, s.busy, (await r.edits()).length - edits0, await ev(() => document.getElementById('guide').hidden)], ['none', null, null, [], false, false, 0, true]);
+	assert.equal(await ev(() => document.getElementById('toast').classList.contains('on')), false);
+	// more lines and another pause right away: the gap between turns is not over
+	await type('\nx = 1\ny = 2\nz = 3', 20);
+	await sleep(2200);
+	assert.deepEqual([sent().length - n0, (await coach()).due], [1, { no: 'gap' }], 'no second request');
+	// after the gap: one more
+	await advance(91000);
+	await until(() => window.__margin.coach.P.reqs.length === 2, 'the turn after the gap', 5000);
+	await waitSent(n0 + 2);
+});
+
+test('the reader types on while the coach is thinking: the turn is stopped and what it would have said is never shown', async () => {
+	await clean();
+	const n0 = sent().length;
+	await lineClick(13); await type('\na = 1\nb = 2  # MOCK_HINT\nc = 3', 20);
+	await until(() => window.__margin.coach.C.turn, 'the request after the pause', 5000);
+	assert.equal((await strip()).busy, true, 'a quiet mark says the coach is reading');
+	await type(' + 1', 20);          // the reply needs half a second; the reader is typing again
+	assert.deepEqual([(await coach()).turn, (await strip()).busy], [null, false], 'the turn is given up at the first key');
+	await sleep(1200);
+	assert.deepEqual([(await strip()).hint, (await strip()).dot, (await coach()).last], [null, null, null], 'nothing was shown');
+	const t = (await logged()).at(-1);
+	assert.deepEqual([t.ok, t.error], [false, 'stopped: stop'], 'and the server ended the Claude process');
+	assert.ok(sent().length - n0 <= 1);
+	// the next pause is too soon for another turn; after the gap the hint for the text as it is now is shown
+	await sleep(1500);
+	assert.equal((await coach()).due.no, 'gap');
+	await advance(91000);
+	await until(() => !document.querySelector('.ed-hint').hidden, 'the hint', 6000);
+	const s = await strip();
+	assert.deepEqual([s.hint.line, s.dot, s.hint.text.length, s.hint.text.slice(0, 40), s.hint.text.at(-1)], ['line 15', 15, 140, 'Compare the shapes on both sides of the ', '…'], 'cut to 140 characters by the server');
+	assert.equal((await coach()).last.res, 'show');
+	assert.equal(await focus(), 'editor');
+	// a question from the reader ends a coach turn as well
+	await advance(91000);
+	await type('\nd = 4\ne = 5\nf = 6', 20);
+	await until(() => window.__margin.coach.C.turn, 'the next request', 5000);
+	const before = (await coach()).last.turn;
+	await askBox('what does this mean');
+	await sleep(900);
+	assert.deepEqual([(await coach()).turn, (await coach()).last.turn], [null, before], 'its reply is not shown');
+	assert.equal((await logged()).at(-1).error, 'stopped: question');
+});
+
+test('back-off and budgets, by the coach\'s clock: a dismissed hint doubles the waits, three dismissals give 15 minutes of silence, the hour has its number of turns, and nobody is asked while the reader is away', async () => {
+	await clean();
+	const n0 = sent().length;
+	/** round() - the reader writes three more lines and rests; Return: the request that follows, or why none does. */
+	const round = async (text = '\nu = 1\nv = 2  # MOCK_HINT\nw = 3') => { const n = (await coach()).reqs; await ev(() => document.querySelector('.ed-text').focus()); await r.page.keyboard.press('End'); await type(text, 15); await sleep(400); await later(130000); const k = await coach(); return k.reqs > n ? 'asked' : k.due?.no; };
+	/** later() - time passes, and the reader moves the pointer over the code: still there, not typing. */
+	const later = async ms => { await advance(ms); const q = await rect('.ed-body'); await r.page.mouse.move(q.x + 200 + Math.random() * 60, q.y + 200 + Math.random() * 60, { steps: 2 }); await sleep(350); };
+	const shown = async () => { await until(() => !document.querySelector('.ed-hint').hidden, 'the hint', 6000); return (await strip()).hint; };
+	await lineClick(13);
+	assert.equal(await round(), 'asked');
+	assert.equal((await shown()).line, 'line 15');
+	await r.page.click('.ed-hint-x');
+	assert.deepEqual([(await coach()).gapMul, await ev(() => [window.__margin.coach.P.pauseAfter(), window.__margin.coach.P.gap('pause')])], [2, [2400, 180000]], 'dismissed: twice the pause, twice the gap');
+	// 130 s later is inside the doubled gap of 180 s
+	assert.equal(await round(), 'gap');
+	await later(60000);
+	assert.equal((await coach()).reqs, 2, 'and after it the turn is made');
+	assert.equal((await shown()).line, 'line 15');
+	await r.page.click('.ed-hint-x');
+	assert.equal((await coach()).gapMul, 4);
+	await later(235000);
+	assert.equal(await round(), 'asked');
+	await shown();
+	await r.page.click('.ed-hint-x');          // the third dismissal in ten minutes
+	let s = await strip();
+	assert.deepEqual([(await coach()).quiet, s.state], [true, 'quiet']);
+	assert.match(s.coach, /^quiet until \d\d:\d\d/);
+	assert.equal(await round(), 'quiet');
+	await advance(14 * 60000); await sleep(350);
+	assert.equal((await strip()).state, 'calm', 'after 15 minutes the coach is back');
+	assert.equal((await coach()).quiet, false);
+	// an accepted hint takes the back-off back
+	await later(600000);
+	await shown();
+	await r.page.click('.ed-hint .t');
+	assert.deepEqual([(await coach()).gapMul, await ev(() => document.querySelector('.ed-hint').classList.contains('open'))], [1, true], 'a click on the hint: accepted, and shown in full');
+	assert.equal((await logged()).filter(t => t.outcome).map(t => t.outcome).slice(-4).join(' '), 'dismissed dismissed dismissed accepted');
+	// the budget: this test's configuration allows 6 turns at a pause in 60 minutes
+	await clean(); await lineClick(13);
+	const base = sent().length;
+	const got = [];
+	for (let i = 0; i < 7; i++) got.push(await round('\np = 1\nq = 2\nr = 3'));
+	assert.deepEqual(got, ['asked', 'asked', 'asked', 'asked', 'asked', 'asked', 'hour cap']);
+	await waitSent(base + 6);
+	// away: nothing is asked of Claude for a reader who is not there
+	await type('\naa = 1\nbb = 2\ncc = 3', 15);
+	await advance(3600000 + 181000); await sleep(350);
+	assert.deepEqual([(await coach()).due.no, sent().length - base], ['away', 6]);
+	assert.ok(n0 >= 0);
+});
+
+test('after a command fails in the terminal the coach is asked once, with the last lines of the terminal; the hint waits under the code with a ring on the Code tab, and nothing is typed into the terminal', async () => {
+	await clean();
+	await lineClick(12);
+	const n0 = sent().length;
+	await r.page.click('#side-tabs button:nth-child(2)');
+	await until(() => window.__margin.extensions.find(e => e.workspace).workspace.term?.text().includes('❯') || window.__margin.extensions.find(e => e.workspace).workspace.term?.text().includes('$'), 'a prompt', 8000);
+	await type('ls /no/such/dir-for-margin\n', 10);
+	await until(() => document.querySelector('#side-tabs button:nth-child(1) .badge'), 'a ring on the Code tab', 8000);
+	await waitSent(n0 + 1);
+	const msg = sent().at(-1);
+	assert.match(msg, /<coach event="fail"/);
+	assert.match(msg, /<terminal[^>]*>[\s\S]*No such file or directory[\s\S]*<\/terminal>/);
+	const term = await ev(() => window.__margin.extensions.find(e => e.workspace).workspace.term.text());
+	assert.equal(term.split('ls /no/such/dir-for-margin').length, 2, 'the command is in the terminal once: the reader\'s own');
+	assert.equal(await ev(() => !!document.activeElement?.closest('.xterm')), true, 'the terminal kept the keyboard');
+	assert.equal((await ws()).pane, 'term', 'and stayed in front');
+	await r.page.click('#side-tabs button:nth-child(1)');
+	const s = await strip();
+	assert.deepEqual([s.hint, s.dot], [{ line: 'line 12', text: 'The failure is raised on this line.', l2: false }, 12]);
+	assert.equal(await ev(() => !!document.querySelector('#side-tabs button:nth-child(1) .badge')), false, 'the ring goes when the tab is shown');
+	// the same output drawn again (a prompt) asks nothing more; the next failure is a turn of its own budget
+	await sleep(900);
+	assert.equal(sent().length - n0, 1);
+});
+
+test('Quiet silences the coach for a while and Off for good; Hint works in both; the setting is the same one in Settings', async () => {
+	await clean();
+	await lineClick(13);
+	await r.page.select('.ed-quiet', 'q5');
+	let s = await strip();
+	assert.equal(s.state, 'quiet'); assert.match(s.coach, /^quiet until \d\d:\d\d/);
+	await type('\na = 1\nb = 2\nc = 3', 15); await sleep(2200);
+	assert.deepEqual([(await coach()).reqs, (await coach()).due.no], [0, 'quiet']);
+	await key('Alt', 'h');
+	await until(() => !document.querySelector('.ed-hint').hidden, 'a hint all the same: the reader asked', 6000);
+	await r.page.click('.ed-hint-x');
+	await advance(5 * 60000 + 1000); await sleep(300);
+	assert.equal((await strip()).state, 'calm', 'five minutes later the coach is on again');
+	// off: no coach turn, and the document does not move by itself
+	await r.page.select('.ed-quiet', 'off');
+	assert.deepEqual([(await strip()).state, (await strip()).coach, JSON.parse(await ev(() => localStorage.getItem('margin.settings'))).coach], ['off', 'off', 'off']);
+	await r.settle(); await wheelDoc(-9000); await r.settle();
+	await advance(25000);
+	await lineClick(16); await type('\nd = 4\ne = 5\nf = 6', 15); await sleep(2200);
+	assert.deepEqual([(await coach()).reqs, await docY()], [0, 0], 'nothing asked, nothing scrolled');
+	assert.match((await strip()).passage, /^§ 2\. The backward pass/, 'the passage is still named');
+	await key('Alt', 'h');
+	await until(() => !document.querySelector('.ed-hint').hidden, 'Hint still asks', 6000);
+	// Settings shows the same setting and changes it
+	await r.page.click('#settings');
+	await until(() => document.getElementById('settings-dlg').open, 'the dialog');
+	assert.equal(await ev(() => document.getElementById('set-coach').value), 'off');
+	await r.page.select('#set-coach', 'eager');
+	await r.page.click('#settings-dlg .primary, #settings-dlg button[type=submit]');
+	s = await strip();
+	assert.deepEqual([s.state, s.coach], ['eager', 'eager']);
+	assert.deepEqual(await ev(() => { const c = window.__margin.coach.P.c; return [c.minGapMs, c.minGapFailMs, c.maxShownPerHour, c.shownGapMs]; }), [30000, 10000, 60, 30000], 'eager: shorter gaps, budgets up to the server\'s ceiling');
+	await r.page.select('.ed-quiet', 'calm');
+	assert.equal(JSON.parse(await ev(() => localStorage.getItem('margin.settings'))).coach, 'calm');
+});
+
+test('an answer of <none/> to a question draws nothing, and the ask line says so', async () => {
+	await clean();
+	const before = (await r.edits()).length;
+	await r.click('p', 2);
+	await r.ask('nothing');
+	assert.equal(await ev(() => document.getElementById('ask-status').textContent), 'Nothing to add: the context already answers it');
+	assert.equal(await ev(() => document.getElementById('ask-status').className), '', 'not shown as a failure');
+	assert.equal((await r.edits()).length, before);
+	assert.deepEqual([(await strip()).hint, await ev(() => document.getElementById('guide').hidden), await ev(() => document.querySelector('.ed-prop').hidden)], [null, true, true]);
+});
+
+test('the document follows the code: the passage of the caret\'s code comes into view while the reader is in the editor, at most once in ten seconds, not after a scroll by hand, not while the reader reads', async () => {
+	await clean();
+	const at = () => r.doc(() => { const e = document.querySelector('.mg-at'), q = e?.getBoundingClientRect(); return e ? { text: e.textContent.slice(0, 22), seen: q.top >= 0 && q.bottom <= innerHeight } : null; });
+	await lineClick(4);
+	await until(() => document.querySelector('.ed-passage')?.textContent.startsWith('§ 1.'), 'the passage of forward()');
+	await until(() => document.getElementById('doc').contentDocument.querySelector('.mg-at'), 'its outline');
+	assert.deepEqual([await docY(), await at()], [0, { text: 'Run 01_mlp.py, then re', seen: true }], 'already in view: outlined, not scrolled');
+	// into backward(): its passage is far down
+	await lineClick(12);
+	await until(() => document.querySelector('.ed-passage')?.textContent.startsWith('§ 2.'), 'the passage of backward()');
+	await sleep(700);
+	assert.equal(await docY(), 0, 'not twice within ten seconds');
+	await advance(10000);
+	await until(() => document.getElementById('doc').contentWindow.scrollY > 200, 'the document at the passage');
+	await r.settle();
+	assert.deepEqual(await at(), { text: 'The gradient of a weig', seen: true });
+	assert.deepEqual([await focus(), (await caretLine()).n], ['editor', 12], 'the reader\'s hands are where they were');
+	// the reader scrolls the document by hand: it is left alone for twenty seconds
+	await wheelDoc(-300); await r.settle();
+	const mine = await docY(); assert.ok(mine > 200);
+	await advance(11000);
+	await lineClick(4);
+	await until(() => document.querySelector('.ed-passage')?.textContent.startsWith('§ 1.'), 'the passage of forward()');
+	await sleep(700);
+	assert.equal(await docY(), mine, 'no scroll within twenty seconds of the reader\'s own');
+	await advance(10000);
+	await until(y => document.getElementById('doc').contentWindow.scrollY < y - 100, 'then it follows again', 6000, mine);
+	await r.settle();
+	assert.deepEqual(await at(), { text: 'Run 01_mlp.py, then re', seen: true });
+	// the reader goes back to reading: the document stays where the reader puts it
+	const p = await r.rect('p', 3);
+	await lineClick(12); await r.page.mouse.click(p.x + 40, p.y + 10);          // a look at the code, and back to the text
+	await until(() => document.querySelector('.ed-passage')?.textContent.startsWith('§ 2.'), 'the passage of backward()');
+	const y = await docY();
+	await advance(40000); await sleep(900);
+	assert.deepEqual([await docY(), (await coach()).where.side], [y, 'doc'], 'never while the reader is in the document');
+});
+
+test('the Machine tab lists what the coach did: when, after what, what it said or "nothing", and what the reader did with it', async () => {
+	await clean();
+	await lineClick(12); await key('Alt', 'h');
+	await until(() => !document.querySelector('.ed-hint').hidden, 'a hint');
+	await r.page.click('.ed-hint-x');
+	await r.page.click('#side-tabs button:nth-child(3)');
+	await until(() => /dismissed/.test(document.querySelector('.sys-coach .sys-turn .o')?.textContent || ''), 'the log with the outcome', 8000);
+	const log = await ev(() => ({ head: document.querySelector('.sys-coach .sys-head').textContent, state: document.querySelector('.sys-coach-state').textContent, rows: [...document.querySelectorAll('.sys-coach .sys-turn')].map(t => [...t.children].map(c => c.textContent)) }));
+	assert.equal(log.head, 'Coach');
+	assert.match(log.state, /^calm · \d+ of 60 turns used this hour · model haiku$/);
+	assert.ok(log.rows.length >= 2 && log.rows.length <= 20, `${log.rows.length} turns listed`);
+	assert.match(log.rows[0][0], /^\d\d:\d\d asked$/);
+	assert.deepEqual(log.rows[0].slice(1), ['01_mlp.py:12  Start from what this line must produce.', 'dismissed'], 'the newest first');
+	assert.ok(log.rows.some(r => / {2}nothing$/.test(r[1])), 'a turn that said nothing is listed as such');
+	await r.page.click('#side-tabs button:nth-child(1)');
+});
+
+test('with the coach switched off in config.json the strip says so, no coach turn is made, and Hint asks the reader\'s own session', async () => {
+	const d2 = fs.mkdtempSync(path.join(os.tmpdir(), 'margin-coachoff-'));
+	fs.mkdirSync(path.join(d2, 'config'), { recursive: true });
+	fs.writeFileSync(path.join(d2, 'config/config.json'), JSON.stringify({ claude: { prewarm: false }, coach: { enabled: false, policy: POLICY } }));
+	const s2 = await startServer({ dir: d2 }), c2 = course(d2), keep = [r, server];
+	try {
+		r = await Reader.open(browser, s2, c2.lesson); server = s2;
+		await until(() => window.__margin.extensions.find(e => e.workspace).workspace.file && window.__margin.coach.C.loaded, 'the pane and the coach\'s state');
+		const s = await strip();
+		assert.deepEqual([s.state, s.coach, await ev(() => document.querySelector('.ed-quiet').disabled)], ['off', 'off (config.json)', true]);
+		await lineClick(13); await type('\na = 1\nb = 2\nc = 3', 15); await sleep(2300);
+		assert.equal(sent().length, 0, 'no coach turn');
+		const n = await r.turnsDone();
+		await key('Alt', 'h');
+		await until(n => (window.__margin.turnsDone || 0) > n, 'an answer from the reader\'s session', 8000, n);
+		await until(() => !document.querySelector('.ed-hint').hidden, 'the hint');
+		assert.deepEqual([(await strip()).hint.text, sent().length, turns().length], ['Compare this line with the passage.', 0, 1]);
+		assert.match(turns()[0].turn, /<question>Give me one hint for line 16 of 01_mlp\.py/);
+		await r.page.close();
+	} finally { [r, server] = keep; await s2.stop(); fs.rmSync(d2, { recursive: true, force: true }); }
+});
+
+test('at 944 x 504, one part at a time: the pane does not open by itself, and the strip with a hint is two lines that hide no code', async () => {
+	const b2 = await startBrowser({ width: 944, height: 504 }), keep = r;
+	const long = Array.from({ length: 60 }, (_, i) => `v${i + 1} = ${i + 1}`).join('\n') + '\n';
+	fs.writeFileSync(path.join(c.root, '03_long.py'), long);
+	try {
+		r = await Reader.open(b2, server, c.lesson);
+		await sleep(900);
+		assert.deepEqual(await ev(() => [document.getElementById('stage').dataset.dock, !!window.__margin.sideOpen, document.getElementById('stage').dataset.front || 'doc']), ['one', false, 'doc'], 'a lesson, but no room: the document stays');
+		await r.click('p', 0); await r.page.keyboard.press('w');
+		await until(() => window.__margin.sideOpen && window.__margin.extensions.find(e => e.workspace).workspace.file, 'the pane, asked for');
+		await until(() => window.__margin.coach.C.loaded, 'the coach\'s state');
+		const pane = await rect('#side');
+		assert.equal(Math.round((await rect('.ed-strip')).h), 23, 'one line without a hint');
+		await lineClick(12); await type('  # MOCK_HINT');
+		await key('Alt', 'h');
+		await until(() => !document.querySelector('.ed-hint').hidden, 'the hint', 6000);
+		const st = await rect('.ed-strip'), hint = await rect('.ed-hint'), body = await rect('.ed-body'), line = await caretLine();
+		assert.ok(Math.round(st.h) <= 46, `two lines at most (${st.h} px)`);
+		assert.ok(apart(hint, body) && apart(st, line) && line.b <= body.b + 0.5, 'the hint is under the code and the caret line is in view');
+		assert.ok(st.b <= pane.b + 0.5 && st.r <= pane.r + 0.5, 'inside the pane');
+		const fits = await ev(() => ['.ed-coach', '.ed-hint'].map(s => { const e = document.querySelector(s); return e.scrollWidth <= e.clientWidth; }));
+		assert.deepEqual(fits, [true, true], 'neither line is wider than the pane');
+		assert.ok((await rect('.ed-quiet')).r <= pane.r && (await rect('.ed-hint-x')).r <= pane.r, 'the controls at the right end are in reach');
+		const t = await ev(() => { const e = document.querySelector('.ed-hint .t'); return { text: e.textContent, title: e.title, lines: Math.round(e.getBoundingClientRect().height / 17.5) }; });
+		assert.deepEqual([t.text.length, t.title, t.lines], [140, t.text, 1], 'the whole hint is in the tooltip and one click away');
+		await shot('strip-hint-944x504');
+		// a long file, the caret on the last line in view: the hint's line appears, the caret's line stays in view
+		await r.page.click('.ed-hint-x');
+		await r.page.click('.ed-open'); await frame(); await key('Control', 'a'); await key('Control', 'k'); await type('03_long.py\n', 2);
+		await until(() => window.__margin.extensions.find(e => e.workspace).workspace.file === '03_long.py', 'the long file');
+		const last = await ev(() => { const b = document.querySelector('.ed-body'); return Math.floor((b.scrollTop + b.clientHeight - 4) / 18); });
+		await lineClick(last);
+		const top0 = (await edState()).top, c0 = (await edState()).caret;
+		await key('Alt', 'h');
+		await until(() => !document.querySelector('.ed-hint').hidden, 'the hint', 6000);
+		const l2 = await caretLine(), b2r = await rect('.ed-body');
+		assert.ok(l2.y >= b2r.y && l2.b <= b2r.b + 0.5, `line ${l2.n} is still in view (${l2.b} of ${b2r.b})`);
+		assert.equal((await edState()).caret, c0, 'the caret was not moved');
+		assert.ok((await edState()).top >= top0);
+		assert.deepEqual(r.errors, []);
+	} finally { await b2.close(); r = keep; fs.rmSync(path.join(c.root, '03_long.py'), { force: true }); }
+});
+
+test('no error was logged by the page', () => { assert.deepEqual(r.errors, []); });
+
+test('live: asked to open the editor, the real Claude opens it and does not say it cannot; a coach turn on clean code shows nothing', { skip: !process.env.MARGIN_E2E_LIVE && 'set MARGIN_E2E_LIVE=1 to run against the real Claude Code (the reader\'s account)' }, async () => {
+	const d3 = fs.mkdtempSync(path.join(os.tmpdir(), 'margin-coachlive-'));
+	fs.mkdirSync(path.join(d3, 'config'), { recursive: true });
+	fs.writeFileSync(path.join(d3, 'config/config.json'), JSON.stringify({ coach: { minGapSeconds: 0, policy: { pauseMs: 3000 } } }));
+	const s3 = await startServer({ dir: d3, live: true }), c3 = course(d3), keep = [r, server];
+	try {
+		r = await Reader.open(browser, s3, c3.lesson, { timeout: 60e3 }); server = s3;
+		await until(() => window.__margin.sideOpen, 'the pane', 20e3);
+		await r.page.click('#side-toggle');
+		await r.click('p', 0);
+		await r.ask('open the editor so we can work on this together', { timeout: 180e3 });
+		await until(() => window.__margin.sideOpen && window.__margin.pane === 'code', 'the pane opened by Claude', 10e3);
+		for (const e of await r.edits()) assert.doesNotMatch(e.text, /\b(cannot|can't|unable|not able)\b[^.]*\b(open|editor|workspace)/i, 'no note that says it cannot');
+		// clean code: three lines of it, a pause, one coach turn, nothing drawn
+		await lineClick(13); await type('\nreturn_value = grads\nprint(len(return_value))\nprint(return_value[0].shape)', 30);
+		await until(() => window.__margin.coach.C.last, 'the coach turn', 90e3);
+		const s = await strip();
+		assert.deepEqual([(await coach()).last.event, s.hint, s.notes], ['pause', null, []], 'nothing visible on code with nothing wrong in it');
+	} finally { [r, server] = keep; await s3.stop(); fs.rmSync(d3, { recursive: true, force: true }); }
 });
