@@ -1,6 +1,6 @@
 # Margin
 
-    Date:          2026-12-19
+    Date:          2026-12-20
     Source files:  src/*.rs (server), web/ (user interface), test/ (tests)
     Platform:      Linux, a Chromium-based browser, the Claude Code command line tool
 
@@ -87,6 +87,7 @@ Configuration is `~/.config/margin/config.json`; every key is optional.
 | `claude.model` | `""` | Model alias passed to Claude Code; empty means its default. |
 | `claude.prewarm` | `false` | Start Claude Code when a document opens. Measured to save nothing (section 9.2) while holding 146 MB. |
 | `claude.idleMinutes` | `10` | Close an unused Claude Code process after this long. |
+| `claude.settingSources` | `""` | Passed to Claude Code as `--setting-sources`. `""` loads no settings file, hook or `CLAUDE.md`; `"user"` or `"user,project"` loads those; `null` leaves the flag out (section 8). |
 | `voice.envFiles` | `["~/.config/margin/env"]` | Files searched for `MISTRAL_API_KEY`. |
 | `voice.voice` | `"Paul - Neutral"` | Voxtral voice name. |
 | `port` | `47821` | Fixed, so the browser remembers camera and microphone permission. |
@@ -94,6 +95,10 @@ Configuration is `~/.config/margin/config.json`; every key is optional.
 | `projectRoots` | `[]` | Directories that hold your repositories, searched for the project a document refers to (section 7.1). |
 | `editor` | `"builtin"` | Command for **Open in editor**, with `{file}` and `{line}`. |
 | `follow.enabled`, `follow.maxPerHour` | `true`, `40` | Background Claude calls that link a specification to code (section 7.3). |
+| `coach.enabled` | `true` | Short Claude calls nobody asked for, while the reader types code (section 7.9). `false` stops all of them. |
+| `coach.model` | `"haiku"` | Model alias for coach turns. |
+| `coach.maxPerHour`, `coach.minGapSeconds` | `20`, `15` | Ceilings: coach turns per hour over all documents; seconds between two turns of one document. |
+| `coach.timeoutSeconds` | `20` | A coach turn that takes longer is given up. |
 | `remote.shareHosts` | `false` | Whether ssh host aliases may be named in what Claude is told. |
 | `screen.command` | `"grim -"` | Screenshot command for the opt-in screen sharing; must write a PNG to standard output. |
 
@@ -118,6 +123,9 @@ Edit
 | draw | An inline SVG figure after a block. |
 | scene | An animated explainer after a block (section 5). |
 | point | Nothing is stored: a pointer flies to a phrase and captions it (section 5). |
+
+Six more tags of Claude's reply act on the workspace instead of the document: `open`, `propose`,
+`hint`, `goto`, `step`, `none` (section 7.8).
 
 Keys: `/` focuses the ask box, `Enter` asks, `Esc` stops, `h` hides or shows all edits, `Space`
 held talks (section 4), `Space` tapped pages down. Each edit has a `×` that removes it.
@@ -316,6 +324,36 @@ project
 Candidates are the repository the document lies in, the repositories in the document's
 directory and in its parent, and the repositories under each `projectRoots` entry.
 
+folder
+: A directory that is no repository can be the project as well: the lesson files beside a
+  course document. Candidates are the document's directory and the two above it. Source:
+  `folder_points()`, `refused()`, `inherited_root()` in `src/coach.rs`.
+
+| Rule | Value |
+|------|-------|
+| Qualifies | Two code files the text names exist at `folder/path`, or one such file that the text names 3 times or more. Text files (`.md`, `.toml`, ...) do not qualify a folder. |
+| Points | 2 per named file found (at most 10); a named code file that lies beside the document counts for every folder above it; 1 for a marker file (`pyproject.toml`, `requirements.txt`, `setup.py`, `package.json`, `Cargo.toml`, `go.mod`, `Makefile`, `.venv`); 2 when the text names the directory. |
+| Against others | The candidate with the most points wins; a tie goes to a repository, then to the directory nearest the document. |
+| Never a root | `/`, the home directory and everything above it; `/tmp`, `/var/tmp`, `/dev/shm`, `$TMPDIR` and the directories directly inside them; system directories (`/usr`, `/etc`, ...); a directory another user owns. |
+| A document that names no project | It takes the root remembered for its directory (`<data>/roots.json`), if that root still exists and holds the directory. Else it takes the folder that another document of the same directory qualifies for: at most 20 siblings (`.html`, `.htm`, `.md`, `.markdown`, `.txt`) of at most 400 kB are read; one that names no source file is not parsed. A search without a result is not repeated for ten minutes while the directory holds the same files (cost: section 9.5). |
+
+Cases (asserted by `cargo test workspace_root_cases`; the text names `01_mlp.py` and
+`02_attn.py` unless stated):
+
+| Case | Root |
+|------|------|
+| 1. Both files in the parent of the document's directory | the parent |
+| 2. The files exist nowhere | scratch directory |
+| 3. One file, `main.py`, named once, beside the document | scratch directory |
+| 4. The document lies in a repository that holds both files | the repository |
+| 5. Both files in the parent, a third named file beside the document | the parent; the third file is listed as `docs/worked.py` |
+| 6. Both files two levels up | that directory |
+| 7. Both files three levels up | scratch directory |
+| 8. Both files in the home directory | never the home directory |
+| 9. One file, `train.py`, named three times, in the parent | the parent; named twice: scratch directory |
+| 10. Two named files beside the document, two in the parent | the parent, which holds all four |
+| 11. A second document of the directory names no file | the folder of the first document |
+
 mode
 : `project` when a project was found, else `learning`. In learning mode the workspace is a
   scratch directory, `<data>/work/<document>/`, with one file: `scratch.py`, `scratch.js`,
@@ -412,7 +450,26 @@ per question with `screen.command` (default `grim -`) and sent with it.
 
 ### 7.6 What Claude is told
 
-With the pane open, each question carries a `<workspace>` section (program output of
+Every question, with the pane open or closed, carries one line about the workspace, so that
+Claude can open the pane, a tab or a file by name (program output: a run of
+`test/e2e/coachapi.test.js`, the root shortened):
+
+    <workspace-state root="~/course" kind="folder" pane="closed" files="01_mlp.py 02_attn.py settings.toml @scratch/scratch.py"/>
+
+| Attribute | Value |
+|-----------|-------|
+| `root` | The workspace root: the directory that paths in `open`, `propose` and `hint` are relative to. |
+| `kind` | `repository`, `folder` (7.1) or `scratch`. |
+| `pane` | `open` or `closed`. The page says it in the ask body as `pane: {open, tab, file}`; without that, the pane counts as open when the body has a `work` part. |
+| `tab`, `file` | The tab shown (`code`, `term`, `sys`) and the file in the editor, when known. |
+| `files` | Up to 40 names: the files the document names, then source files, then the rest, the scratch file last. Names with a space or a quote are left out. |
+| `more` | How many names were left out. |
+
+No file is read for this line and no index is built. The names come from the index when one
+exists, else from the root directory itself; the listing is kept until the index or the
+directory changes (cost: section 9.5).
+
+With the pane open, each question also carries a `<workspace>` section (program output of
 `scripts/workspace-sample.mjs`):
 
     <workspace>
@@ -469,6 +526,267 @@ requests to the local server. Install only plugins you wrote or read.
 No Blender plugin is included. The example above is the one the tests load; it shows the
 parts such a plugin needs: a pane, text added to every question, and the screenshot option.
 
+### 7.8 Workspace tags
+
+Claude can act on the workspace as well as on the document. Six tags of the reply protocol
+do that. The parser is `src/ops.rs`; the instructions are `SYSTEM_PROMPT` in `src/prompt.rs`.
+
+| Tag | Attributes | Content | Meaning |
+|-----|------------|---------|---------|
+| `open` | `tab` (`code`, `term`, `sys`), `file`, `line`, `end`; all optional | none | Open the pane, a tab, or a file at those lines. |
+| `propose` | `file`, `at` (`N`, `end`, `new`), `replace` (`N-M`), `label` | code, as typed | Code offered in the editor as an unsaved proposal; the reader keeps or discards it. |
+| `hint` | `file`, `line`, `level` (`1` where to look, `2` why), `block` | one sentence | One line under the code. |
+| `goto` | `block`, `phrase` | none | Scroll the document to a passage. |
+| `step` | `block`, `phrase`, `file`, `start`, `end`, `title` | caption | One step of a walk that waits for the reader. |
+| `none` | `why` | none | Nothing to add. |
+
+void tag
+: `open`, `goto` and `none` have no content. Such a tag ends at its `>`, written `<open .../>`
+  or `<open ...>`; a closing tag that follows is swallowed. Text after it is therefore never
+  taken for its content.
+
+The content of `propose` is not HTML: `<`, `</note>` and `<hint>` inside it stay as typed. It
+ends at the first `</propose>`.
+
+Rule 10 of the instructions: "When the reader asks to open the editor, the terminal or a file,
+or to work on something together, do it with `<open/>`. Never answer that you cannot, or that
+you only write into the document."
+
+path check
+: `file` of `open` and `propose` is a path relative to the workspace root, or `@scratch/NAME`.
+  The server drops an op whose path is absolute, holds `..`, or resolves (symbolic links
+  followed) to a place outside the root or the scratch directory. The page gets
+  `{type: "dropped"}` in place of the op's `start`; the op's other events are not sent; the
+  rest of the reply goes on. The drop is written to the server log.
+
+The events of a direct turn are unchanged: `start`, `delta`, `end` per op, then `turn_end`.
+Asked "open the editor so we can work on this together", with the pane closed (events of a run
+of `test/e2e/coachapi.test.js`, the stand-in replying):
+
+    {"attrs":{"end":"6","file":"01_mlp.py","line":"3","tab":"code"},"id":"op1","kind":"claude","tag":"open","turn":"tz4s4if0","type":"start"}
+    {"attrs":{"end":"6","file":"01_mlp.py","line":"3","tab":"code"},"content":"","id":"op1","kind":"claude","tag":"open","turn":"tz4s4if0","type":"end"}
+
+A proposal (same run):
+
+    {"attrs":{"at":"end","file":"01_mlp.py","label":"starter for total()"},"id":"op1","kind":"claude","tag":"propose","turn":"ty06giv1","type":"start"}
+    {"attrs":{"at":"end","file":"01_mlp.py","label":"starter for total()"},"content":"def total(a, b):\n    if a < b and b > 0:\n        return \"</note> and <hint> stay as typed\"\n    return a + b\n","id":"op1","kind":"claude","tag":"propose","turn":"ty06giv1","type":"end"}
+
+A reply that held `<open file="../../etc/passwd" line="1"/>` (same run):
+
+    {"id":"op1","kind":"claude","tag":"open","turn":"tn6u47lm","type":"dropped","why":"outside the workspace"}
+
+Note: this section and 7.9 describe the server and the wire format. At this commit the page
+does not act on the six tags or on coach events yet: `web/` is unchanged.
+
+### 7.9 Coach
+
+coach turn
+: One short Claude call that nobody asked for, made while the reader types code. Its reply
+  is at most one hint under a line of code, a scroll of the document, or a short note; most
+  of the time it is nothing.
+
+The page decides when a coach turn is worth asking for (a pause, a save, a failed command,
+the Hint key). The server guarantees the ceilings, builds the message, starts Claude, filters
+the reply and keeps the log. Source: `src/coach.rs`.
+
+    page: pause | save | fail | asked
+         │  POST /api/doc/:id/coach
+         ▼
+    coach switched off? ───────────────── 403
+    file holds settings? ──────────────── 204, nothing is sent
+    a turn runs, gap, number per hour? ── 429 with the seconds to wait
+         │
+         ▼  passage(): which passage is this code about      local, about 1 ms (9.5)
+         ▼  build_coach_turn(): at most 3,000 characters, credentials hidden
+    claude -p   no tools, coach.model, effort low, coach.timeoutSeconds
+         │
+         ▼  filter_reply(): none, hint, goto, note; a hint is cut at 140 characters
+    events {kind: "coach"} on the document's stream, one line in coach.log
+
+#### 7.9.1 Request
+
+`POST /api/doc/:id/coach`
+
+| Field | Meaning |
+|-------|---------|
+| `event` | `pause`, `save`, `fail` (a command failed) or `asked` (the reader pressed Hint). Required. |
+| `turn` | Optional id for the turn (letters, digits, `_`; at most 40). The server makes one otherwise. |
+| `attention` | `{surface, reading, idleMs}`. `idleMs` (ms since the last key) goes into the message; `reading` (the block last read) picks the headings of the outline when no passage is found; `surface` is accepted and not used. |
+| `file` | `{path, caret: {line, col}, unsaved, language, lines}`. `path` is required and passes the path check of 7.8. |
+| `code` | `{from, lines: [text]}`: the editor's text around the caret, `from` the number of the first line. Required. |
+| `change` | `{sinceMs, hunks: [{line, del: [text], add: [text]}]}`: what changed since the last coach turn. |
+| `terminal` | `{command, tail}`: used only with `fail`. Without `tail` the server takes the last 40 lines of the terminal. |
+| `hints` | `[{ageMs, line, level, outcome, text}]`. Without it the server lists the hints it sent itself. |
+| `passage` | `{block, how}`: the passage the page already found. Without it the server looks it up (7.9.6). |
+
+| Answer | When |
+|--------|------|
+| 200 `{turn, started: true}` | The turn runs. `replaced` names a turn that was stopped for it. |
+| 204, header `X-Margin-Reason` | The file's name says it holds settings or credentials (`.env`, `*.toml`, `*.json`, `*secret*`, ...). Such a file is never sent without being asked. |
+| 400 | No usable `event`, `file.path` or `code.lines`. |
+| 403 `{reason: "off"}` | `coach.enabled` is false. |
+| 403 `{reason: "outside"}` | The file is outside the workspace. |
+| 409 `{reason: "turn"}` | `turn` is the id of the coach turn that is running. |
+| 429 `{reason, wait}` and `Retry-After` | A ceiling: `busy` (a coach turn of this document runs), `question` (Claude is answering a question), `gap`, `hour`. `wait` is in seconds. |
+
+    {"error":"The last coach turn started too recently (coach.minGapSeconds).","reason":"gap","wait":15}
+    {"error":"The coach turns of this hour are used up (coach.maxPerHour).","reason":"hour","wait":3600}
+    {"error":"The coach is switched off (coach.enabled in config.json).","reason":"off"}
+
+(Program output: the three answers of a run of `test/e2e/coachapi.test.js`.)
+
+| Ceiling | Config key | Default | Counts |
+|---------|------------|---------|--------|
+| Switch | `coach.enabled` | `true` | everything, `asked` included |
+| One process per document | | | a second request answers 429 `busy` |
+| Gap between two turns of a document | `coach.minGapSeconds` | 15 | from the start of the last turn |
+| Turns per hour, all documents | `coach.maxPerHour` | 20 | turns that were not asked for |
+
+`asked` is outside the gap and the number per hour, and is not counted. It replaces a coach
+turn in flight instead of waiting for it.
+
+#### 7.9.2 What Claude is sent
+
+The system prompt is `COACH_PROMPT` in `src/prompt.rs`. The message of a pause on correct code
+(program output of the same run):
+
+    <coach event="pause" idle="8 s" turns="1 of 60 this hour" last-hint="none"/>
+    <file path="01_mlp.py" lines="13" caret="12:9" unsaved="yes" language="python"/>
+    <code from="1" to="13">
+        1  import numpy as np
+        2
+        3  def forward(x, weights):
+        4      acts = [x]
+        5      for w in weights:
+        6          acts.append(np.tanh(acts[-1] @ w))
+        7      return acts
+        8
+        9  def backward(acts, d):
+       10      grads = []
+       11      for i in reversed(range(len(acts) - 1)):
+    >  12          grads.append(acts[i].T @ d)
+       13      return grads
+    </code>
+    <change since="the last coach turn, 41 s ago" lines="1">
+    @@ line 12
+    +        grads.append(acts[i].T @ d)
+    </change>
+    <passage block="b4" section="2. The backward pass" found-by="names backward()">
+    The gradient of a weight matrix is the input transposed times the error; backward() walks the layers in reverse.
+    </passage>
+
+This message is 873 characters. `>` marks the caret line.
+
+| Part | Limit |
+|------|-------|
+| whole message | 3,000 characters |
+| `<code>` | 12 lines before the caret, 8 after; 120 characters a line |
+| `<change>` | 20 lines, 900 characters |
+| `<passage>` | 500 characters; with no passage, an `<outline>` of up to 12 headings |
+| `<terminal>` | only for `fail`: 10 lines, 160 characters a line, 800 characters |
+| `<hints>` | the last 4, 120 characters each |
+
+When the message is still over 3,000 characters, parts are left out in this order: hints,
+terminal, passage, change, then the code lines farthest from the caret. The log names what was
+left out. Credentials are replaced by `[hidden]` in the code and in the terminal output, by the
+rule of 7.6. The root and the home directory are cut from paths.
+
+| Flag of the call | Value | Why |
+|------------------|-------|-----|
+| `--tools` | `""` | A coach turn reads nothing by itself. |
+| `--model` | `coach.model`, default `haiku` | |
+| `--effort` | `low` | |
+| `--setting-sources` | `claude.settingSources`, default `""` | No settings file, hook or `CLAUDE.md` is loaded (section 8). |
+| `--no-session-persistence` | | Nothing of the turn is kept by Claude Code. |
+| environment `DISABLE_PROMPT_CACHING` | `1` | A one-shot message is never read from a cache; writing one costs more than it saves. |
+| working directory | `<data>/docs/<id>/` | Not the project: nothing of it is picked up. |
+| time limit | `coach.timeoutSeconds`, default 20 | Then the process is ended and the turn reports `Claude took too long`. |
+
+#### 7.9.3 What of the reply is shown
+
+The reply is parsed whole, then filtered. Nothing else reaches the page.
+
+| Reply | Kept |
+|-------|------|
+| `<none/>` | Nothing is shown. `turn_end` has `none: true`. |
+| `<hint>` | The first one. Tags are taken out, the text is cut at 140 characters (`cut: true`, the text then ends in `…`). `file` and `line` default to the editor's file and the caret line; a line the file does not have falls back to the caret; `level` is `1` unless `2`; a `block` the document does not have is removed. A hint for a file outside the workspace keeps its words and loses its place. |
+| `<goto>` | The first one, when its `block` is a block of the document. |
+| `<note>` | The first one, when `after` is a block of the document and it has at most 60 words. |
+| any other tag | Dropped: `not a coach tag`. A coach turn cannot open, propose, run or rewrite. |
+| text outside tags | Never shown. Its length is logged. |
+
+#### 7.9.4 Events
+
+All have `kind: "coach"`, `turn`, and `event` (the request's). The page's handler of
+`kind: "claude"` never sees them.
+
+| `type` | Fields | When |
+|--------|--------|------|
+| `turn_start` | | The request was accepted. |
+| `op` | `id` (`<turn>-<n>`), `tag`, `attrs`, `content`, `cut` | Once per op kept, whole: a coach reply is not streamed. |
+| `turn_end` | `ok`, `ms`, `chars` (size of the message), `ops` (tags kept), `dropped` (`[{tag, why}]`), `none`, `error` | Always, once. |
+
+A pause on correct code (program output of the same run):
+
+    {"event":"pause","kind":"coach","turn":"cbead9148ac","type":"turn_start"}
+    {"chars":873,"dropped":[],"event":"pause","kind":"coach","ms":99,"none":true,"ok":true,"ops":[],"turn":"cbead9148ac","type":"turn_end"}
+
+A hint; the stand-in wrote 181 characters:
+
+    {"attrs":{"block":"b4","file":"01_mlp.py","level":"1","line":"12"},"content":"Compare the shapes on both sides of the product on this line with the formula in the comment above it: the rows of the first must match the…","cut":true,"event":"pause","id":"c3466ff877f-1","kind":"coach","tag":"hint","turn":"c3466ff877f","type":"op"}
+    {"chars":895,"dropped":[],"event":"pause","kind":"coach","ms":98,"none":false,"ok":true,"ops":["hint"],"turn":"c3466ff877f","type":"turn_end"}
+
+A reply with tags a coach turn may not use:
+
+    {"chars":1239,"dropped":[{"tag":"open","why":"not a coach tag"},{"tag":"propose","why":"not a coach tag"},{"tag":"run","why":"not a coach tag"},{"tag":"step","why":"not a coach tag"},{"tag":"hint","why":"one a turn"}],"event":"save","kind":"coach","ms":95,"none":false,"ok":true,"ops":["hint"],"turn":"ccc29605d55","type":"turn_end"}
+
+Note: `ms` here is the stand-in's time. The real service was not called (section 11).
+
+#### 7.9.5 Stopping, outcomes, log
+
+| Request | Effect |
+|---------|--------|
+| `POST /api/doc/:id/coach/stop` | Ends the coach turn in flight: `{stopped: true}`, or `{stopped: false}` when none runs. The page sends it when the reader types on. |
+| `POST /api/doc/:id/ask` | A direct question ends the coach turn in flight first. It does not wait for it. |
+| `POST /api/doc/:id/coach/outcome` `{hint, outcome}` | What became of a hint: `accepted`, `ignored` or `dismissed`. `hint` is the `id` of the `op` event. Answer `{ok, known}`. Logged, and told to the next coach turns in `<hints>`. |
+| `GET /api/doc/:id/coach/log?n=50` | `{turns: [...], state: {...}}`: the last `n` turns (at most 500), oldest first, and the ceilings with `usedThisHour` and `running`. |
+
+A stopped turn ends with `ok: false` and the reason; a reply that arrives after the stop is
+not shown. The process gets SIGTERM, and SIGKILL when it has not ended after 2 s:
+
+    {"chars":1174,"dropped":[],"error":"stopped: question","event":"pause","kind":"coach","ms":262,"none":false,"ok":false,"ops":[],"turn":"c9f3ec242eb","type":"turn_end"}
+
+Reasons: `stopped: question`, `stopped: stop`, `stopped: replaced` (by a Hint request).
+
+The log is `<data>/docs/<id>/coach.log`, mode 0600: one JSON line per turn, and one per
+outcome. Before the file passes 1 MB it is renamed to `coach.log.1`, replacing the one before.
+It holds the reply and no other code: not the code window, not the terminal output. One turn
+as `GET /coach/log` returns it, the outcome merged in (program output of the same run):
+
+    {"chars":1212,"dropped":[],"event":"pause","file":"01_mlp.py","kept":["hint"],"leftOut":[],"line":12,"model":"haiku","ms":104,"none":false,"ok":true,"outcome":"accepted","outcomeAt":1797767968987,"passage":{"block":"b4","step":2},"reply":"<hint file=\"01_mlp.py\" line=\"12\" level=\"2\" block=\"b4\">Compare the shapes on both sides of the product on this line with the formula in the comment above it: the rows of the first must match the rows of the second, and here they do not.</hint>","t":1797767968986,"turn":"c44165ce5dc"}
+
+#### 7.9.6 Which passage the code belongs to
+
+`POST /api/doc/:id/work/passage` with `{file, caret, from, lines}` (`caret` a line number,
+`lines` the editor's text from line `from`) answers `{passage}` or `{passage: null}`. It is
+local: the block list the page sent and the files on disk, no Claude call. The same lookup
+fills `<passage>` of a coach message. The first step that finds a passage wins.
+
+| Step | Found by | `how` |
+|------|----------|-------|
+| 1 | The caret line, or one of the two lines on each side, is in the code of exactly one code block of the document. Lines under 8 characters do not count; with several blocks the lines vote, the caret line twice. | `this line is in the passage's code` |
+| 2 | The caret lies in a definition whose name a passage writes like code: `name(`, or a snake_case or camelCase word of 4 characters or more. | `names backward()` |
+| 3 | A link of the map (7.3) covers the line. | `linked to these lines: ...` |
+| 4 | A passage names the file. | `names 01_mlp.py` |
+
+    {"block":"b4","how":"names backward()","others":[],"section":"2. The backward pass","step":2}
+
+(Program output of the same run. `others` lists up to 3 more passages the same step found.)
+
+Note: the block list keeps a code block as one line of text with its white space squeezed.
+Step 1 therefore asks whether a squeezed line occurs in a block, bounded by spaces, not
+whether two lines are equal.
+
 ## 8. Design and security
 
 - The server is one Rust process: a thread-per-connection HTTP/1.1 server on the standard
@@ -479,7 +797,15 @@ parts such a plugin needs: a pane, text added to every question, and the screens
 - A document is displayed with `script-src 'none'`: its own scripts never run. Everything
   Claude writes passes through DOMPurify before it reaches the page.
 - Claude Code is started with `--tools "Read,Grep,Glob"`, `--permission-mode dontAsk` and no
-  MCP servers: it can read files, not change them or run commands.
+  MCP servers: it can read files, not change them or run commands. A coach turn (7.9) gets no
+  tools at all.
+- Claude Code is started with `--setting-sources ""`: the reader's settings files, hooks and
+  `CLAUDE.md` files are not loaded into Margin's calls. If Claude Code does not sign in that way
+  (a sign-in kept in a settings file, or a version without the flag), Margin starts it once
+  more without the flag, says so in its log, and keeps that until the server stops.
+  `claude.settingSources` sets the value.
+- What Claude writes about files is checked on the server: an `open` or `propose` whose path
+  leaves the workspace is dropped (7.8); a coach reply is reduced to four tags (7.9.3).
 - The workspace reads and writes files only inside the project or scratch directory (checked
   after resolving symbolic links). The terminal is the reader's own shell with the reader's
   rights; Margin types into it only what the reader clicked, and never presses Enter.
@@ -545,12 +871,92 @@ The first machine-state request takes 121 ms: processor load is the difference o
 
 The background map call (section 7.3) took 11.8, 9.8 and 10.8 s with the real service (three runs).
 
+### 9.5 Questions and coach turns (program output)
+
+All of 9.5 is from debug builds (`cargo build`), on the machine of section 9 while it ran
+other work; a release build was not measured.
+
+A direct question must not get slower. `scripts/asktime.mjs` asks two servers in turn, 200
+questions each, with the stand-in for Claude. The time runs from `POST /ask` to the first
+event, which covers all the server does before Claude is involved. `margin-base` is the build
+of the commit before this change (51f6e7a), `margin` the build after it.
+
+    git worktree add target/tmp/base 51f6e7a && (cd target/tmp/base && cargo build)
+    cp target/tmp/base/target/debug/margin target/tmp/margin-base
+    node scripts/asktime.mjs 200 target/tmp/margin-base target/debug/margin
+
+    200 questions to each server, asked in turn; times in ms from POST /ask
+    pane closed, target/tmp/margin-base
+        to the first event: median 1.71 ms, fastest 0.77, slowest 4.76
+        to the first op:    median 6.85 ms, fastest 4.95, slowest 11.85
+    pane closed, target/debug/margin
+        to the first event: median 1.63 ms, fastest 0.82, slowest 4.51
+        to the first op:    median 6.79 ms, fastest 4.99, slowest 10.65
+    pane open, a file shown, target/tmp/margin-base
+        to the first event: median 1.56 ms, fastest 1.18, slowest 4.83
+        to the first op:    median 6.34 ms, fastest 5.57, slowest 12.10
+    pane open, a file shown, target/debug/margin
+        to the first event: median 1.59 ms, fastest 1.16, slowest 5.78
+        to the first op:    median 6.38 ms, fastest 4.91, slowest 11.06
+
+Before and after differ by less than the spread between runs. What the change adds to a
+question, measured in the process (`cargo test what_a_question_pays -- --nocapture`, a
+repository with 340 source files):
+
+    workspace line: 907 us the first time (analysis and listing), then 7.4 us a question (516 characters, 40 files listed of 43); path guard: 19.9 us for an <open> op; coach::stop(): 0.06 us; build: debug
+
+The first time includes the analysis of the document, which the server does when the
+document opens, not when a question is asked. Three runs gave 7.4, 15.3 and 46.9 us a question
+for the line and 18.1 to 28.7 us for the guard.
+
+The passage lookup (7.9.6), over HTTP (`scripts/passagetime.mjs`):
+
+    document: 400 blocks (100 code), block list 52413 bytes; file: 600 lines; 200 requests per case
+    1 the code is in the document      -> c5_0   median 1.98 ms, slowest 5.82 ms   (this line is in the passage's code)
+    2 a passage names the definition   -> p10_0  median 2.18 ms, slowest 4.43 ms   (names layer_30())
+    3 a link of Claude's map           -> p3_5   median 1.57 ms, slowest 4.72 ms   (linked to these lines: the result is clipped here)
+    4 a passage names the file         -> p0_0   median 2.37 ms, slowest 4.51 ms   (names model.py)
+    - nothing found                    -> null   median 2.05 ms, slowest 5.24 ms
+    for scale: GET /api/ping                     median 0.53 ms, slowest 1.38 ms
+    Claude processes started: 0
+
+An earlier run on the quieter machine gave medians of 0.90 to 1.31 ms for the five cases and
+0.28 ms for the ping.
+
+A document that names no project searches the documents beside it (7.1). The search at its
+largest, 20 documents of 389 kB (`cargo test what_a_sibling_search_costs -- --nocapture`):
+
+    sibling search, 20 documents of 389 kB that name no source file: 181.1 ms; build: debug
+    sibling search, the same directory again: 0.188 ms
+    sibling search, 20 documents of 389 kB that name source files, none of which exists: 1805 ms; build: debug
+    for scale, one such document parsed as when it is opened: HTML to text 66 ms, text to file names 108 ms (3 names)
+
+Four runs gave 91 to 181 ms for the first line and 1236 to 1805 ms for the third, with the
+load on the machine. The search runs when such a document opens, and at most once in ten
+minutes per directory while the directory holds the same files. The third case costs about
+what opening ten such documents costs: every open parses its own document in the same way.
+
+Size of the instructions (`scripts/promptsize.mjs`). Characters are counted. Tokens are
+estimated, except where marked: characters divided by the ratio measured once with the real
+model for a prompt of the same kind (the script's header gives the two measurements).
+
+    prompt          version    characters   tokens
+    SYSTEM_PROMPT   51f6e7a         4,093    1,531  measured
+    SYSTEM_PROMPT   now             5,622   ~2,103  estimated at 2.673 characters a token
+    COACH_PROMPT    51f6e7a             -   (not in that version)
+    COACH_PROMPT    now             2,071   ~  688  estimated at 3.009 characters a token
+
+    <workspace-state/> line, sent with every question:
+      a folder of two lesson files        111 characters  ~42 tokens (estimated)
+      40 names of 16 characters each      806 characters  ~301 tokens (estimated)
+
 ## 10. Tests
 
-    cargo test                            # 34 tests: HTTP parser, reply parser, store, speech text,
-                                          #   terminal, document triage, index, links, credential hiding
+    cargo test                            # 58 tests: HTTP parser, reply parser, store, speech text,
+                                          #   terminal, document triage, index, links, credential hiding,
+                                          #   prompts, coach message, reply filter, ceilings, passage, roots
     node --test test/unit/                # 42 tests: time filter, placement, scenes, gaze simulation, focus vote, highlighter
-    node --test --test-concurrency=1 test/e2e/     # 56 browser and launcher tests
+    node --test --test-concurrency=1 test/e2e/     # 77 browser, launcher and protocol tests
     MARGIN_E2E_LIVE=1 node --test test/e2e/live.test.js    # 4 tests against the real services
 
 | File | Tests | Subject |
@@ -561,12 +967,15 @@ The background map call (section 7.3) took 11.8, 9.8 and 10.8 s with the real se
 | `test/e2e/gaze.test.js` | 9 | calibration, gaze focus, scrolling, triple blink, camera path |
 | `test/e2e/work.test.js` | 16 | triage, code links, moved code, editor, terminal, failed command, machine, plugins, flow card, lesson |
 | `test/e2e/launch.test.js` | 5 | the `margin` command: start, reuse, errors, stop; the install script in a home of its own |
+| `test/e2e/coachapi.test.js` | 21 | no browser: workspace tags, the path check, coach turns, ceilings, stopping, settings files, the log, the passage lookup, `--setting-sources`. Two more tests in the file call the real service and are skipped unless `MARGIN_E2E_LIVE=1`; they have not been run. |
 
 The browser tests drive the built binary with real mouse and key events. Claude is replaced by
 `test/mock-claude.js`, the speech service by a local server, the microphone by a WAV file, the
 camera by a video of a still face or by the synthetic face, the browser of the launcher test
 by a script that records its arguments. Unit tests never write to the reader's own
-directories.
+directories. `coachapi.test.js` speaks the wire format itself (`test/e2e/api.js`) and reads what
+the stand-in was started with and was sent; the examples of 7.8 and 7.9 are its output
+(`MARGIN_COACH_EXAMPLES=<file>` writes them).
 
 ## 11. Limits
 
@@ -577,6 +986,12 @@ directories.
 - Linux only. The window is the user's Chromium-based browser in app mode, not a native window.
 - The kind of a document is a keyword guess until Claude has read it. Definitions are found by
   the first word of a line, not by parsing: a definition written in another form is not indexed.
+- Workspace tags and coach turns (7.8, 7.9) exist on the server only: the page does not act on
+  them yet. They were tested with the stand-in for Claude. Not measured: what the real model
+  replies to the new instructions, and the time and cost of a coach turn; the token counts of
+  9.5 are estimates.
+- A folder is taken as the project by the file names in the text (7.1). A document that names
+  two files of a folder it has nothing to do with gets that folder as its workspace.
 - Not verified: a real screenshot command on a desktop, a GPU that reports load, an ssh
   connection to a remote machine, any plugin for a third-party program such as Blender. The
   tests use a stand-in screenshot command and a stand-in editor.

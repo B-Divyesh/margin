@@ -77,13 +77,16 @@ export async function openDoc(server, file, blocks = []) {
 	return { id, doc: r.json.doc, work: r.json.doc.work };
 }
 
-/** ask() - a direct question; Return: the events of that turn up to and including turn_end. */
-export async function ask(server, stream, id, question, extra = {}) {
+/**
+ * ask() - a direct question; Return: the events of that turn up to and including turn_end.
+ * @ms: how long to wait for the end of the turn; the real service needs more than the stand-in.
+ */
+export async function ask(server, stream, id, question, extra = {}, ms = 20e3) {
 	const turn = 't' + Math.random().toString(36).slice(2, 9);
 	const t0 = performance.now();
 	const r = await post(server, `/api/doc/${id}/ask`, { turn, question, focus: { block: { id: 'b1', tag: 'p', text: 'A passage.' }, source: 'click', confidence: 0.95 }, ...extra });
 	if (r.status !== 200) throw new Error(`ask: ${r.status} ${r.text}`);
-	const end = await stream.wait(e => e.turn === turn && e.type === 'turn_end', 20e3);
+	const end = await stream.wait(e => e.turn === turn && e.type === 'turn_end', ms);
 	const evs = stream.all.filter(e => e.turn === turn);
 	return { turn, t0, end, events: evs, ops: evs.filter(e => e.type === 'end') };
 }

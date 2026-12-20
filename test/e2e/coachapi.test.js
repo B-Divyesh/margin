@@ -5,7 +5,9 @@
  * what the stand-in for Claude (test/mock-claude.js) was started with and was sent.
  *
  * Run: MARGIN_BIN=$PWD/target/debug/margin node --test --test-concurrency=1 test/e2e/coachapi.test.js
- * MARGIN_COACH_EXAMPLES=<file> writes the worked examples of README section 7.8 from this run.
+ * MARGIN_COACH_EXAMPLES=<file> writes the worked examples of README sections 7.8 and 7.9 from this run.
+ * MARGIN_E2E_LIVE=1 also runs the two tests named "live" against the real Claude Code, on the
+ * reader's account; they are skipped otherwise.
  */
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
@@ -57,12 +59,15 @@ function course(dir) {
 	return { root, lesson: path.join(root, 'docs/lesson.md') };
 }
 
-/** boot() - a server with its own configuration, the course opened, the event stream connected. */
-async function boot(config = {}, env = {}) {
+/**
+ * boot() - a server with its own configuration, the course opened, the event stream connected.
+ * @live: start the real `claude` instead of the stand-in (only the tests named "live").
+ */
+async function boot(config = {}, env = {}, live = false) {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'margin-coach-'));
 	fs.mkdirSync(path.join(dir, 'config'), { recursive: true });
 	fs.writeFileSync(path.join(dir, 'config/config.json'), JSON.stringify({ claude: { prewarm: false }, ...config, ...(config.claude ? { claude: { prewarm: false, ...config.claude } } : {}) }));
-	const server = await startServer({ dir, env });
+	const server = await startServer({ dir, env, live });
 	const c = course(dir);
 	const doc = await openDoc(server, c.lesson, BLOCKS);
 	const stream = await events(server, doc.id);
@@ -89,7 +94,7 @@ async function coach(s, event, o = {}) {
 	const res = await post(s.server, `/api/doc/${s.id}/coach`, body(event, o));
 	if (res.status !== 200) return { res };
 	const turn = res.json.turn;
-	const end = await s.stream.wait(e => e.kind === 'coach' && e.turn === turn && e.type === 'turn_end', 15e3);
+	const end = await s.stream.wait(e => e.kind === 'coach' && e.turn === turn && e.type === 'turn_end', o.ms ?? 15e3);
 	const evs = s.stream.since(n).filter(e => e.turn === turn);
 	return { res, turn, end, start: evs.find(e => e.type === 'turn_start'), ops: evs.filter(e => e.type === 'op'), evs };
 }
@@ -294,6 +299,19 @@ test('a direct question kills the coach turn in flight', async () => {
 	examples.stopped = strip(end);
 });
 
+test('while Claude answers a question no coach turn starts by itself', async () => {
+	const turn = 'tslow1';
+	await post(s.server, `/api/doc/${s.id}/ask`, { turn, question: 'slow answer', focus: { block: { id: 'b2', tag: 'p', text: 'A passage.' }, source: 'click', confidence: 0.95 } });
+	await s.stream.wait(e => e.turn === turn && e.type === 'delta', 5e3);
+	const before = coachRuns(s).length;
+	const r = await post(s.server, `/api/doc/${s.id}/coach`, body('pause'));
+	assert.deepEqual([r.status, r.json.reason, r.json.wait], [429, 'question', 2]);
+	assert.equal(coachRuns(s).length, before);
+	await post(s.server, `/api/doc/${s.id}/stop`, {});
+	await s.stream.wait(e => e.turn === turn && e.type === 'turn_end', 5e3);
+	assert.equal((await coach(s, 'pause')).res.status, 200, 'and afterwards it does');
+});
+
 test('POST /coach/stop ends the turn; a Hint request replaces a turn in flight', async () => {
 	let res = await post(s.server, `/api/doc/${s.id}/coach`, body('pause', { edit: '        x = 1  # MOCK_SLOW' }));
 	await sleep(200);
@@ -305,6 +323,8 @@ test('POST /coach/stop ends the turn; a Hint request replaces a turn in flight',
 
 	res = await post(s.server, `/api/doc/${s.id}/coach`, body('pause', { edit: '        x = 1  # MOCK_SLOW' }));
 	await sleep(200);
+	const same = await post(s.server, `/api/doc/${s.id}/coach`, { ...body('asked'), turn: res.json.turn });
+	assert.deepEqual([same.status, same.json.reason], [409, 'turn'], 'the id of the running turn cannot be used again');
 	const asked = await post(s.server, `/api/doc/${s.id}/coach`, { ...body('asked', { edit: '        grads.append(acts[i] @ d)' }), turn: 'chint1' });
 	assert.deepEqual([asked.status, asked.json], [200, { turn: 'chint1', started: true, replaced: res.json.turn }]);
 	end = await s.stream.wait(e => e.kind === 'coach' && e.turn === res.json.turn && e.type === 'turn_end', 3e3);
@@ -495,4 +515,38 @@ test('a second document of the same directory works in the same folder', async (
 	const d = await openDoc(s.server, part2, []);
 	assert.deepEqual([d.work.mode, d.work.project.root], ['project', s.root]);
 	assert.match(JSON.stringify(d.work.reasons), /other documents of this directory work in this folder/);
+});
+
+// ------------------------------------------------------------------------------------ the real service
+// Skipped unless MARGIN_E2E_LIVE=1. A model's reply varies, so these assert what the protocol
+// promises and print what came back for a person to read.
+const LIVE = !!process.env.MARGIN_E2E_LIVE;
+
+test('live: asked to open the editor, Claude replies with <open>', { skip: !LIVE }, async () => {
+	const c = await boot({}, {}, true);
+	try {
+		const r = await ask(c.server, c.stream, c.id, 'Open the editor so we can work on backward() together.', {}, 90e3);
+		console.log('live reply:', r.end.text);
+		assert.equal(r.end.ok, true, JSON.stringify(r.end));
+		const open = r.events.find(e => e.type === 'start' && e.tag === 'open');
+		assert.ok(open, `no <open> in: ${r.end.text}`);
+		assert.ok(!open.attrs.file || ['01_mlp.py', '02_attn.py'].includes(open.attrs.file), `opened ${open.attrs.file}`);
+		assert.equal(r.events.filter(e => e.type === 'dropped').length, 0);
+	} finally { await c.stop(); }
+});
+
+test('live: a coach turn replies with coach tags only, a hint of one line', { skip: !LIVE }, async () => {
+	const c = await boot({ coach: { minGapSeconds: 0, timeoutSeconds: 40 } }, {}, true);
+	try {
+		for (const [name, edit] of [['correct line', '        grads.append(acts[i].T @ d)'], ['wrong line', '        grads.append(acts[i] @ d)']]) {
+			const r = await coach(c, 'pause', { edit, ms: 60e3 });
+			assert.equal(r.res.status, 200);
+			const log = (await (await c.server.api(`/api/doc/${c.id}/coach/log?n=1`)).json()).turns[0];
+			console.log(`live coach turn, ${name}: ${r.end.ms} ms, reply: ${log.reply}`);
+			assert.equal(r.end.ok, true, JSON.stringify(r.end));
+			for (const op of r.ops) assert.ok(['hint', 'goto', 'note'].includes(op.tag), op.tag);
+			for (const op of r.ops.filter(o => o.tag === 'hint')) assert.ok([...op.content].length <= 140);
+			assert.ok(r.ops.filter(o => o.tag === 'hint').length <= 1);
+		}
+	} finally { await c.stop(); }
 });

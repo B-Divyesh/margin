@@ -176,12 +176,52 @@ fn folder_candidates(doc_dir: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// names_code() - true if @raw holds what may be the name of a source file: a dot, the extension
+/// of one, and no letter or digit after it. One pass over the dots, before a document is parsed.
+fn names_code(raw: &str) -> bool {
+    raw.match_indices('.').any(|(i, _)| {
+        let n = raw.as_bytes()[i + 1..].iter().take(6).take_while(|b| b.is_ascii_alphanumeric()).count();
+        (1..=5).contains(&n) && work::is_code(&raw[i..i + 1 + n])
+    })
+}
+
+/// code_refs() - the source files a text names: work::path_refs() for the words that hold a dot
+/// and the extension of a source file. Same result for those files, without splitting the whole
+/// text into words; used for the documents beside the one that is opened.
+fn code_refs(text: &str) -> Vec<(String, u32)> {
+    let delim = |c: char| c.is_whitespace() || "()[]{}<>\"'`,;|".contains(c);
+    let mut out: Vec<(String, u32)> = Vec::new();
+    let mut words: HashSet<&str> = HashSet::new();                       // a lesson names the same file many times
+    let mut done = 0;                                                    // end of the last word looked at
+    for (i, _) in text.match_indices('.') {
+        if i < done { continue; }
+        let n = text.as_bytes()[i + 1..].iter().take(6).take_while(|b| b.is_ascii_alphanumeric()).count();
+        if !(1..=5).contains(&n) || !work::is_code(&text[i..i + 1 + n]) { continue; }
+        let a = text[..i].rfind(delim).map(|k| k + text[k..].chars().next().map_or(1, char::len_utf8)).unwrap_or(0);
+        let b = text[i..].find(delim).map(|k| i + k).unwrap_or(text.len());
+        done = b;
+        if !words.insert(&text[a..b]) { continue; }
+        for r in work::path_refs(&text[a..b]) { if work::is_code(&r.0) && !out.iter().any(|o| o.0 == r.0) { out.push(r); } }
+        if out.len() >= 200 { break; }
+    }
+    out
+}
+
+/// searched() - directories whose documents were searched for a root without a result:
+/// directory -> (when it last changed, when it was searched).
+fn searched() -> &'static Mutex<HashMap<PathBuf, (u64, Instant)>> {
+    static S: OnceLock<Mutex<HashMap<PathBuf, (u64, Instant)>>> = OnceLock::new();
+    S.get_or_init(Default::default)
+}
+
 /// inherited_root() - the root of a document that names no project of its own.
 ///
 /// First the root remembered for the document's directory, if it still exists, still holds the
 /// directory and is not refused. Else the folder that another document of the same directory
 /// qualifies for under folder_points(): at most 20 siblings (.html, .htm, .md, .markdown, .txt)
-/// of at most 400 kB each are read.
+/// of at most 400 kB each are read. A sibling that names no source file is not parsed. A search
+/// without a result is not repeated for ten minutes while the directory holds the same files:
+/// opening the documents of a large folder one after the other pays for it once.
 ///
 /// Return: (root, the reason to show).
 pub fn inherited_root(doc: &Doc) -> Option<(PathBuf, String)> {
@@ -191,6 +231,8 @@ pub fn inherited_root(doc: &Doc) -> Option<(PathBuf, String)> {
     }
     let cands = folder_candidates(&doc.dir);
     if cands.is_empty() { return None; }
+    let stamp = dir_stamp(&doc.dir);
+    if searched().lock().unwrap().get(&doc.dir).is_some_and(|(s, t)| *s == stamp && t.elapsed() < Duration::from_secs(600)) { return None; }
     let mut names: Vec<String> = fs::read_dir(&doc.dir).ok()?.flatten().take(2000).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
     names.sort();
     let mut read = 0;
@@ -204,8 +246,10 @@ pub fn inherited_root(doc: &Doc) -> Option<(PathBuf, String)> {
         read += 1;
         let Ok(bytes) = fs::read(&path) else { continue };
         let src = String::from_utf8_lossy(&bytes);
+        if !names_code(&src) { continue; }
         let text: String = if html { store::strip_html(&src) } else { src.into_owned() };
-        let refs = work::path_refs(&text);
+        let refs = code_refs(&text);
+        if refs.is_empty() { continue; }
         let mut best: Option<(f64, &PathBuf)> = None;
         for root in &cands {
             let mut found: Vec<Value> = refs.iter().filter(|(p, _)| root.join(p).is_file()).take(10).map(|(p, l)| json!({ "path": p, "line": l })).collect();
@@ -215,6 +259,9 @@ pub fn inherited_root(doc: &Doc) -> Option<(PathBuf, String)> {
         }
         if let Some((_, root)) = best { return Some((root.clone(), format!("{name}, in the same directory, names files in this folder"))); }
     }
+    let mut seen = searched().lock().unwrap();
+    if seen.len() > 200 { seen.clear(); }
+    seen.insert(doc.dir.clone(), (stamp, Instant::now()));
     None
 }
 
@@ -289,38 +336,70 @@ pub fn state_line(work: &Work, doc: &Doc, q: &Value) -> String {
     let mut out = format!("<workspace-state root=\"{}\" kind=\"{kind}\" pane=\"{}\"", esc(&s.root.to_string_lossy()), if open { "open" } else { "closed" });
     if let Some(tab) = q["pane"]["tab"].as_str().filter(|t| ["code", "term", "sys"].contains(t)) { out.push_str(&format!(" tab=\"{tab}\"")); }
     if let Some(f) = q["pane"]["file"].as_str().or(q["work"]["file"].as_str()).filter(|f| !f.is_empty()) { out.push_str(&format!(" file=\"{}\"", esc(f))); }
-    let (names, more) = file_names(work, &s, 40);
-    out.push_str(&format!(" files=\"{}\"", names.join(" ")));
+    let (names, more) = file_names(work, &s, &doc.id, 40);
+    out.push_str(&format!(" files=\"{names}\""));
     if more > 0 { out.push_str(&format!(" more=\"{more}\"")); }
     out.push_str("/>");
     out
 }
 
+/// Names - the file names last listed for a document, and what they were listed from.
+struct Names {
+    /// The index they came from. Held here so that "the same index" can be told by address.
+    index: Option<Arc<work::Index>>,
+    /// Without an index: when the root directory last changed, in ns; u64::MAX for "list again".
+    changed: u64,
+    text: String,
+    more: usize,
+}
+
+/// dir_stamp() - when a directory last changed, in ns since 1970; 0 if it cannot be read.
+fn dir_stamp(dir: &Path) -> u64 {
+    fs::metadata(dir).ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_nanos() as u64).unwrap_or(0)
+}
+
 /// file_names() - up to @max file names of a workspace: the files the document names first, then
 /// source files, then the rest; the scratch file last. Names with a space or a quote are left out.
 ///
-/// Return: (names, how many more the listing holds).
-fn file_names(work: &Work, s: &Space, max: usize) -> (Vec<String>, usize) {
+/// The listing is kept per document and made again only when the index was rebuilt or, without
+/// an index, when the root directory changed: a question then costs one stat() call.
+///
+/// Return: (names joined by spaces, how many more the listing holds).
+fn file_names(work: &Work, s: &Space, doc_id: &str, max: usize) -> (String, usize) {
+    static CACHE: OnceLock<Mutex<HashMap<String, Arc<Names>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    let index = if s.mode == "project" { work.listed(&s.root) } else { None };
+    let changed = if index.is_none() { dir_stamp(&s.root) } else { 0 };
+    if let Some(n) = cache.lock().unwrap().get(doc_id) {
+        let same = match (&n.index, &index) { (Some(a), Some(b)) => Arc::ptr_eq(a, b), (None, None) => n.changed == changed, _ => false };
+        if same { return (n.text.clone(), n.more); }
+    }
     let scratch = s.analysis["scratch"].as_str().unwrap_or("").to_string();
     let plain = |n: &str| !n.is_empty() && n.len() <= 120 && !n.contains([' ', '"', '\'', '<', '>']);
     let mut all: Vec<String> = Vec::new();
-    if s.mode == "project" {
-        all.extend(s.analysis["refs"].as_array().into_iter().flatten().filter_map(|r| r["path"].as_str().map(String::from)));
-        let listed: Vec<String> = match work.listed(&s.root) {
-            Some(ix) => ix.files.clone(),
-            // no index yet: the files directly in the root, which is all a folder of lesson files has
-            None => { let mut v: Vec<String> = fs::read_dir(&s.root).map(|rd| rd.flatten().take(2000).filter(|e| e.file_type().is_ok_and(|t| t.is_file())).map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| !n.starts_with('.') && work::is_listed(n)).collect()).unwrap_or_default(); v.sort(); v }
-        };
-        all.extend(listed.iter().filter(|f| work::is_code(f)).cloned());
-        all.extend(listed.iter().filter(|f| !work::is_code(f)).cloned());
-    }
+    all.extend(s.analysis["refs"].as_array().into_iter().flatten().filter_map(|r| r["path"].as_str().map(String::from)));
+    let listed: Vec<String> = match &index {
+        Some(ix) => ix.files.clone(),
+        // no index yet: the files directly in the root, which is all a folder of lesson files has
+        None => { let mut v: Vec<String> = fs::read_dir(&s.root).map(|rd| rd.flatten().take(2000).filter(|e| e.file_type().is_ok_and(|t| t.is_file())).map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| !n.starts_with('.') && work::is_listed(n)).collect()).unwrap_or_default(); v.sort(); v }
+    };
+    all.extend(listed.iter().filter(|f| work::is_code(f)).cloned());
+    all.extend(listed.iter().filter(|f| !work::is_code(f)).cloned());
     let mut seen = HashSet::new();
-    all.retain(|n| plain(n) && seen.insert(n.clone()));
+    all.retain(|n| plain(n) && *n != scratch && seen.insert(n.clone()));
     let keep = max.saturating_sub(if plain(&scratch) { 1 } else { 0 });
     let more = all.len().saturating_sub(keep);
     all.truncate(keep);
     if plain(&scratch) { all.push(scratch); }
-    (all, more)
+    let text = all.join(" ");
+    // A directory that changed a moment ago may change again within the same clock tick, unseen
+    // by its time stamp: such a listing is not kept.
+    let now = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
+    let changed = if index.is_none() && now.saturating_sub(changed) < 50_000_000 { u64::MAX } else { changed };
+    let mut c = cache.lock().unwrap();
+    if c.len() > 40 { c.clear(); }
+    c.insert(doc_id.to_string(), Arc::new(Names { index, changed, text: text.clone(), more }));
+    (text, more)
 }
 
 // ------------------------------------------------------------------------------------ passage lookup
@@ -859,7 +938,8 @@ fn refuse(status: u16, reason: &str, message: &str, wait: Option<u64>) -> Respon
 /// Return: 200 {turn, started: true, replaced?}; the ops arrive on the event stream as
 /// {kind: "coach"}. 204 with the header X-Margin-Reason when the file holds settings: such a
 /// file is never sent without being asked. 403 when the coach is switched off or the file lies
-/// outside the workspace. 429 {reason: "busy" | "question" | "gap" | "hour", wait} over a ceiling.
+/// outside the workspace. 409 when @turn names the turn that is running. 429 {reason: "busy" |
+/// "question" | "gap" | "hour", wait} over a ceiling.
 fn start(ctx: &Arc<Ctx>, doc: &Doc, q: Value) -> Response {
     let cfg = Cfg::load();
     if !cfg.enabled { return refuse(403, "off", "The coach is switched off (coach.enabled in config.json).", None); }
@@ -876,6 +956,8 @@ fn start(ctx: &Arc<Ctx>, doc: &Doc, q: Value) -> Response {
     let kill = Kill::default();
     let (replaced, used) = {
         let mut st = state().lock().unwrap();
+        // the id tells the two turns apart when one replaces the other
+        if st.docs.get(&doc.id).and_then(|d| d.run.as_ref()).is_some_and(|r| r.turn == turn) { return refuse(409, "turn", "A coach turn with this id is running.", None); }
         match admit(&mut st, &cfg, &doc.id, &turn, &kill, asked, Instant::now()) {
             Ok(r) => (r, st.starts.len()),
             Err(Refusal::Off) => return refuse(403, "off", "The coach is switched off (coach.enabled in config.json).", None),
@@ -1329,6 +1411,114 @@ mod tests {
         put(&b.join("alone/docs/note.md"), "# Note\n\nNothing named.\n");
         let line = state_line(&w, &doc_at(&b.join("alone/docs/note.md")), &json!({}));
         assert!(line.contains(" kind=\"scratch\" pane=\"closed\" files=\"scratch.sh\"/>"), "{line}");
+        fs::remove_dir_all(b.parent().unwrap()).unwrap();
+    }
+
+    /// What a direct question pays for the workspace line and the path guard. Prints the numbers
+    /// README 9 quotes: cargo test what_a_question_pays -- --nocapture
+    #[test]
+    fn what_a_question_pays() {
+        let b = tree("cost");
+        let root = b.join("shop");
+        put(&root.join(".git/HEAD"), "ref: refs/heads/main\n");
+        for d in 0..30 { for f in 0..10 { put(&root.join(format!("pkg{d}/mod{f}.py")), "def f(x):\n    return x\n"); } }
+        for f in 0..40 { put(&root.join(format!("top{f}.py")), "x = 1\n"); }
+        put(&root.join("docs/prd.md"), "# Checkout\n\nThe total is computed in pkg0/mod0.py and pkg1/mod1.py.\n");
+        let doc = doc_at(&root.join("docs/prd.md"));
+        let w = Work::default();
+        let q = json!({ "question": "why", "pane": { "open": true, "tab": "code", "file": "pkg0/mod0.py" } });
+        std::thread::sleep(Duration::from_millis(60));                      // past the moment in which a listing is not kept
+        let t = Instant::now();
+        let line = state_line(&w, &doc, &q);
+        let first_us = t.elapsed().as_secs_f64() * 1e6;
+        assert!(line.contains(" kind=\"repository\" ") && line.contains(" more=\""), "{line}");
+        let n = 2000;
+        let t = Instant::now();
+        for _ in 0..n { std::hint::black_box(state_line(&w, &doc, &q)); }
+        let state_us = t.elapsed().as_secs_f64() * 1e6 / n as f64;
+        // a new file is listed by the next question
+        put(&root.join("aaa_new.py"), "x = 1\n");
+        assert!(state_line(&w, &doc, &q).contains(" aaa_new.py "));
+        let t = Instant::now();
+        for i in 0..n {
+            let mut g = Guard::new(&w, &doc);
+            std::hint::black_box(g.check(json!({ "type": "start", "id": format!("op{i}"), "tag": "open", "attrs": { "file": "pkg0/mod0.py" } })));
+            std::hint::black_box(g.check(json!({ "type": "delta", "id": format!("op{i}"), "text": "x" })));
+        }
+        let guard_us = t.elapsed().as_secs_f64() * 1e6 / n as f64;
+        let t = Instant::now();
+        for _ in 0..n { std::hint::black_box(stop("no-such-document", "question")); }
+        let stop_us = t.elapsed().as_secs_f64() * 1e6 / n as f64;
+        println!("workspace line: {first_us:.0} us the first time (analysis and listing), then {state_us:.1} us a question ({} characters, {} files listed of {}); path guard: {guard_us:.1} us for an <open> op; coach::stop(): {stop_us:.2} us; build: {}",
+            line.chars().count(), 40, 40 + line.split(" more=\"").nth(1).and_then(|m| m.split('"').next()).and_then(|m| m.parse::<usize>().ok()).unwrap_or(0), if cfg!(debug_assertions) { "debug" } else { "release" });
+        assert!(state_us < 1000.0 && guard_us < 1000.0, "the line took {state_us:.0} us, the guard {guard_us:.0} us");
+        fs::remove_dir_all(b.parent().unwrap()).unwrap();
+    }
+
+    /// The most a document that names no project pays when it opens: 20 siblings of 390 kB, none of
+    /// which settles the root. Prints the numbers README 9.5 quotes:
+    /// cargo test what_a_sibling_search_costs -- --nocapture
+    #[test]
+    fn what_a_sibling_search_costs() {
+        let b = tree("siblings");
+        let build = if cfg!(debug_assertions) { "debug" } else { "release" };
+        let again = |dir: &Path| { searched().lock().unwrap().remove(dir); };
+        let timed = |doc: &Doc| { let t = Instant::now(); let r = inherited_root(doc); (r, t.elapsed().as_secs_f64() * 1e3) };
+        let page = |para: &str| format!("<html><body>{}</body></html>", para.repeat(390_000 / para.len()));
+
+        // prose that names no source file: read, not parsed
+        let dir = b.join("prose/docs");
+        let prose = page("<p>The forward pass multiplies by each weight matrix, see notes.txt and the figure in img/pass.svg; nothing here names code.</p>\n");
+        for n in 0..25 { put(&dir.join(format!("part{n:02}.html")), &prose); }
+        put(&dir.join("zz_big.html"), &prose.repeat(2));                        // over 400 kB: not read
+        put(&dir.join("last.md"), "# Last\n\nNothing named.\n");
+        let doc = doc_at(&dir.join("last.md"));
+        let (found, ms) = timed(&doc);
+        assert!(found.is_none());
+        println!("sibling search, 20 documents of {} kB that name no source file: {ms:.1} ms; build: {build}", prose.len() / 1000);
+        // the result is kept while the directory holds the same files
+        let (found, ms) = timed(&doc);
+        assert!(found.is_none());
+        println!("sibling search, the same directory again: {ms:.3} ms");
+        assert!(ms < 5.0, "{ms} ms");
+        // the 21st sibling is not read: a lesson there does not count …
+        put(&dir.join("part20.html"), LESSON); put(&b.join("prose/01_mlp.py"), ""); put(&b.join("prose/02_attn.py"), "");
+        again(&dir);
+        assert!(inherited_root(&doc).is_none(), "only the first 20 siblings are read");
+        // … one among the first 20 does
+        put(&dir.join("part03.html"), "<p>Run <code>01_mlp.py</code>, then read <code>02_attn.py</code>.</p>");
+        again(&dir);
+        assert_eq!(inherited_root(&doc).map(|r| r.0), Some(b.join("prose")));
+        // a new file in the directory is a reason to search again without waiting
+        let dir2 = b.join("new/docs");
+        put(&dir2.join("a.md"), "# A\n\nNothing named.\n"); put(&dir2.join("b.md"), "# B\n\nNothing named.\n");
+        let doc2 = doc_at(&dir2.join("b.md"));
+        assert!(inherited_root(&doc2).is_none());
+        std::thread::sleep(Duration::from_millis(20));
+        put(&dir2.join("c.md"), LESSON); put(&b.join("new/01_mlp.py"), ""); put(&b.join("new/02_attn.py"), "");
+        assert_eq!(inherited_root(&doc2).map(|r| r.0), Some(b.join("new")));
+
+        // the worst case: every sibling names source files, and none of them exists
+        let dir = b.join("code/docs");
+        let code = page("<p>The forward pass is in <code>model/forward.py</code> and the loop in train.py; see also <code>kernels/matmul.c</code>.</p>\n");
+        for n in 0..25 { put(&dir.join(format!("part{n:02}.html")), &code); }
+        put(&dir.join("last.md"), "# Last\n\nNothing named.\n");
+        let (found, ms) = timed(&doc_at(&dir.join("last.md")));
+        assert!(found.is_none());
+        println!("sibling search, 20 documents of {} kB that name source files, none of which exists: {ms:.0} ms; build: {build}", code.len() / 1000);
+        assert!(ms < 10_000.0, "{ms:.0} ms");
+        // for scale: what opening one such document costs by itself
+        let t = Instant::now(); let text = store::strip_html(&code); let strip = t.elapsed().as_secs_f64() * 1e3;
+        let t = Instant::now(); let refs = work::path_refs(&text); let words = t.elapsed().as_secs_f64() * 1e3;
+        println!("for scale, one such document parsed as when it is opened: HTML to text {strip:.0} ms, text to file names {words:.0} ms ({} names)", refs.len());
+
+        // code_refs() finds what path_refs() finds, for source files
+        let text = "Run `01_mlp.py`, then (kernels/matmul.c:12). See notes.md, v1.2, https://example.org/a.py and train.py. Again 01_mlp.py; ünïcode»x.rs.";
+        let want: Vec<(String, u32)> = work::path_refs(text).into_iter().filter(|r| work::is_code(&r.0)).collect();
+        assert_eq!(code_refs(text), want);
+        assert_eq!(want.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["01_mlp.py", "kernels/matmul.c", "train.py"]);
+        assert!(names_code("run train.py now") && names_code("see a.rs") && names_code("x.py"));
+        assert!(!names_code("see notes.txt. Then img/pass.svg, v1.2 and e.g. this") && !names_code("a.python b.c0mpiled") && !names_code("ends with a dot."));
         fs::remove_dir_all(b.parent().unwrap()).unwrap();
     }
 
