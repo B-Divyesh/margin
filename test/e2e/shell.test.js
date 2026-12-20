@@ -80,7 +80,8 @@ test('camera and microphone are allowed in advance, for Margin\'s own address an
 		const told = tag => new Promise(done => page.on('console', m => { const t = m.text(); if (t.startsWith(`margin-probe ${tag} `)) done(JSON.parse(t.slice(`margin-probe ${tag} `.length))); }));
 		const untouched = told('untouched'), afterKey = told('afterKey');
 		await page.evaluateOnNewDocument(() => {
-			if (window.top !== window) return;
+			// The key is pressed where the keyboard is: in the document's frame, once a document is open. The frame passes it up.
+			if (window.top !== window) { addEventListener('keydown', e => { if (e.key === 'F9') window.top.postMessage('margin-probe-key', location.origin); }, true); return; }
 			const beep = async tag => {
 				const n = 4000, buf = new ArrayBuffer(44 + n), v = new DataView(buf), w = (o, s) => [...s].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
 				w(0, 'RIFF'); v.setUint32(4, 36 + n, true); w(8, 'WAVEfmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, 8000, true); v.setUint32(28, 8000, true); v.setUint16(32, 1, true); v.setUint16(34, 8, true); w(36, 'data'); v.setUint32(40, n, true);
@@ -92,6 +93,7 @@ test('camera and microphone are allowed in advance, for Margin\'s own address an
 			};
 			addEventListener('DOMContentLoaded', () => beep('untouched'));
 			addEventListener('keydown', e => { if (e.key === 'F9') setTimeout(() => beep('afterKey'), 30); }, true);
+			addEventListener('message', e => { if (e.data === 'margin-probe-key' && e.origin === location.origin) setTimeout(() => beep('afterKey'), 30); });
 		});
 		await page.goto(url, { waitUntil: 'domcontentloaded' });
 		const probe = { untouched: await untouched };
@@ -102,8 +104,9 @@ test('camera and microphone are allowed in advance, for Margin\'s own address an
 		assert.deepEqual(tracks, ['audio live', 'video live'], 'camera and microphone open without a question');
 		// what else would need a grant? measured here: sound and Copy work after the first key or click, and every question starts with one
 		await page.bringToFront();
+		assert.equal(await page.evaluate(() => document.activeElement.id), 'doc', 'the keyboard is in the document, where the reader\'s first key goes');
 		await page.keyboard.press('F9');
-		probe.afterKey = await afterKey;
+		probe.afterKey = await Promise.race([afterKey, sleep(5000).then(() => 'the key was not heard')]);
 		console.log(`sound before any key or click: ${probe.untouched.sound}; after one key: sound ${probe.afterKey.sound}, copy ${probe.afterKey.copy}`);
 		assert.deepEqual(probe.untouched, { activated: false, sound: 'NotAllowedError' }, 'the browser plays no sound for a page nobody has touched');
 		assert.deepEqual(probe.afterKey, { activated: true, sound: 'played', copy: 'written' }, 'neither speech nor Copy needs a grant once a key was pressed');
@@ -146,7 +149,13 @@ test('the server knows at once that a window closed, and stops when none has bee
 	assert.equal((await server.pages()).length, 1, 'still one stream for this page');
 	await r.ask('explain the sum');
 	assert.equal((await r.edits()).length, 1);
-	await r.page.click('#home');
+	// the reader closes the document: with one open the Margin button offers another document, so the command is used
+	await r.page.keyboard.press(':');
+	await r.page.waitForFunction(() => document.getElementById('palette').open, { timeout: 4000 });
+	await r.page.keyboard.type('close doc');
+	await r.page.waitForFunction(() => document.querySelector('#pal-list li[aria-selected="true"] .l')?.textContent === 'Close the document', { timeout: 4000 });
+	await r.page.keyboard.press('Enter');
+	await r.page.waitForFunction(() => !document.getElementById('welcome').hidden, { timeout: 4000 });
 	assert.ok(await until(async () => { const p = await server.pages(); return p.length === 1 && p[0].doc === null; }) >= 0, 'back on the start page: one stream, no document');
 	// the opener named in the environment is used as given
 	assert.equal((await post(server, '/api/external', { url: 'https://example.org/from-env' })).status, 200);
@@ -261,6 +270,11 @@ test('windows of other programs are listed, and the one the reader chooses is ph
 		const pictures = () => server.mockLog().filter(l => l.turn).pop().images;
 		const rows = () => r.ev(() => [...document.querySelectorAll('#pane-window label')].map(l => l.textContent.trim()));
 		const choose = async text => { const n = (await rows()).indexOf(text); assert.ok(n >= 0, text); await r.page.click(`#pane-window label:nth-of-type(${n + 1}) input`); };
+		/** chip() - what the ask line says about the window: the chip's text, "(off)" when switched off, null when there is none. */
+		const chip = () => r.ev(() => { const c = document.querySelector('#ask-extras .ask-x[data-key="window"]'); return c ? c.querySelector('.lab').textContent + (c.classList.contains('off') ? ' (off)' : '') : null; });
+		/** chipIs() - the chip says @want; after a choice in the tab the ask line is drawn again a moment later, so it is waited for. */
+		const chipIs = async (want, why) => { await until(async () => (await chip()) === want, 2000); assert.equal(await chip(), want, why); };
+		const checked = () => r.ev(() => document.querySelector('#pane-window input:checked')?.value);
 		// the reader opens the Workspace, goes to the Window tab and picks a window
 		await r.page.click('#side-toggle');
 		await r.page.click('#side-tabs button[data-id="window"]');
@@ -270,7 +284,9 @@ test('windows of other programs are listed, and the one the reader chooses is ph
 		await r.ask('what do you see');
 		assert.equal(await pictures(), 0, 'nothing is photographed until a window is chosen');
 		assert.deepEqual(grim.calls(), []);
+		assert.equal(await chip(), null, 'and the ask line has no chip for a window');
 		await choose('Scheduling notes - Mozilla Firefox (firefox, workspace 2)');
+		await chipIs('+ window: Scheduling notes …', 'the ask line says that a picture of that window goes with the next question');
 		await r.ask('what does that window show');
 		assert.equal(await pictures(), 1, 'one picture went with the question');
 		assert.deepEqual(grim.calls(), [['-T', '18000011', '-']], 'the program of screen.command, with the window identifier as its own argument');
@@ -295,8 +311,31 @@ test('windows of other programs are listed, and the one the reader chooses is ph
 		await r.ask('and the terminal');
 		assert.equal(await pictures(), 1);
 		assert.deepEqual(grim.calls().pop(), ['-T', '18000005', '-']);
-		// back to None: no picture, no capture
+		// the Workspace is closed: the chip stays in the ask line, the picture still goes, and the x of the chip switches it off
+		await r.page.click('#side-toggle');
+		assert.equal(await r.ev(() => window.__margin.sideOpen), false);
+		await chipIs('+ window: sh');
+		await r.ask('with the pane closed');
+		assert.equal(await pictures(), 1);
+		let taken = grim.calls().length;
+		await r.page.click('#ask-extras .ask-x[data-key="window"] .x');
+		assert.equal(await chip(), 'window: sh (off)');
+		await r.ask('and without it');
+		assert.deepEqual([await pictures(), grim.calls().length], [0, taken], 'switched off in the ask line: no picture, no capture');
+		// a click on the chip switches it on again; the tab shows the same choice either way
+		await r.page.click('#ask-extras .ask-x[data-key="window"] .lab');
+		assert.equal(await chip(), '+ window: sh');
+		await r.ask('and with it again');
+		assert.deepEqual([await pictures(), grim.calls().pop()], [1, ['-T', '18000005', '-']]);
+		await r.page.click('#side-toggle');
+		assert.equal(await checked(), '18000005');
+		await r.page.click('#ask-extras .ask-x[data-key="window"] .x');
+		assert.equal(await checked(), '', 'switched off by the chip: the tab shows None');
+		await r.page.click('#ask-extras .ask-x[data-key="window"] .lab');
+		assert.equal(await checked(), '18000005');
+		// back to None: no picture, no capture, no chip
 		await choose('None');
+		await chipIs(null);
 		const calls = grim.calls().length;
 		await r.ask('just the text');
 		assert.equal(await pictures(), 0);
@@ -333,9 +372,95 @@ test('windows of other programs are listed, and the one the reader chooses is ph
 		assert.deepEqual(await r.ev(() => { const t = document.getElementById('toast'); return [t.textContent, t.scrollWidth <= t.clientWidth]; }),
 			[`No picture was sent: the window "${long.slice(0, 59)}…" is on a workspace that is not shown; nothing was sent`, true]);
 		hypr.setClients(recorded);
+		// another document: the choice is not carried over. Nothing is photographed until the reader chooses again.
+		fs.writeFileSync(mode, '');
+		await r.page.click('#pane-window button');
+		await r.page.waitForFunction(() => document.querySelectorAll('#pane-window label').length === 5, { timeout: 5000 });
+		await choose('Scheduling notes - Mozilla Firefox (firefox, workspace 2)');
+		await chipIs('+ window: Scheduling notes …');
+		await r.page.click('#home');                         // with a document open the Margin button offers another one
+		await r.page.waitForFunction(() => document.getElementById('palette').open, { timeout: 4000 });
+		await r.page.keyboard.type(path.join(FIXTURES, 'lesson.md'));
+		await r.page.waitForFunction(() => document.querySelector('#pal-list li[aria-selected="true"] .l')?.textContent === 'lesson.md', { timeout: 4000 });
+		await r.page.keyboard.press('Enter');
+		await r.page.waitForFunction(() => window.__margin.doc?.name === 'lesson.md' && !window.__margin.opening && !document.getElementById('palette').open, { timeout: 8000 });
+		await sleep(300);
+		assert.deepEqual([await chip(), await checked()], [null, ''], 'no chip, and the tab is back on None');
+		taken = grim.calls().length;
+		await r.click('p');
+		await r.ask('what do you see now');
+		assert.deepEqual([await pictures(), grim.calls().length], [0, taken], 'nothing was photographed for the new document');
 		assert.deepEqual(r.errors, []);
 	} finally { await server.stop(); }
 	// without Hyprland the list is empty and says so
 	const plain = await serverWith('nohypr', {});
 	try { assert.deepEqual(await (await plain.api('/api/sys/windows')).json(), { hyprland: false, windows: [] }); } finally { await plain.stop(); }
+});
+
+test('the launcher\'s address /margin leads to the page with its document: with the token, with the cookie alone, and with a slash at its end', async () => {
+	const server = await serverWith('address', {});
+	try {
+		const get = (p, headers = {}) => fetch(server.base + p, { redirect: 'manual', headers });
+		const doc = encodeURIComponent(SAMPLE), cookie = { cookie: `mg${server.port}=${server.token}` };
+		// first visit, from the launcher: the token becomes a cookie and leaves the address; the document stays in it
+		let res = await get(`/margin?t=${server.token}&doc=${doc}`);
+		assert.deepEqual([res.status, res.headers.get('location')], [302, `/?doc=${doc}`]);
+		assert.match(res.headers.get('set-cookie'), new RegExp(`^mg${server.port}=${server.token}; HttpOnly; SameSite=Strict; Path=/$`));
+		res = await get(`/margin/?t=${server.token}&doc=${doc}`);
+		assert.deepEqual([res.status, res.headers.get('location')], [302, `/?doc=${doc}`], 'a slash at the end changes nothing');
+		// the same address later (the window opened again by the browser, the token no longer in it): the cookie is enough, and the document is still named
+		res = await get(`/margin?doc=${doc}`, cookie);
+		assert.deepEqual([res.status, res.headers.get('location')], [302, `/?doc=${doc}`], 'the query is kept');
+		res = await get(`/margin/?doc=${doc}&x=a%20b`, cookie);
+		assert.deepEqual([res.status, res.headers.get('location')], [302, `/?doc=${doc}&x=a%20b`]);
+		res = await get('/margin', cookie);
+		assert.deepEqual([res.status, res.headers.get('location')], [302, '/'], 'no document named: the start page');
+		assert.equal((await get(`/margin?doc=${doc}`)).status, 401, 'no token and no cookie: refused, as every address');
+		assert.equal((await get('/marginal', cookie)).status, 404, 'only /margin is the launcher\'s address');
+		// in a browser: the window opened by the launcher shows the document; opened again without the token, it shows it again
+		const page = await browser.newPage();
+		const shown = async url => { await page.goto(url, { waitUntil: 'domcontentloaded' }); await page.waitForFunction('document.documentElement.dataset.ready === "1"', { timeout: 20e3 }); return page.evaluate(() => [location.pathname, new URLSearchParams(location.search).has('t'), window.__margin.doc?.name || null]); };
+		assert.deepEqual(await shown(`${server.base}/margin?t=${server.token}&doc=${doc}`), ['/', false, 'sample.html']);
+		assert.deepEqual(await shown(`${server.base}/margin?doc=${doc}`), ['/', false, 'sample.html'], 'not the start page');
+		assert.deepEqual(await shown(`${server.base}/margin/?doc=${doc}`), ['/', false, 'sample.html']);
+		assert.deepEqual(await shown(`${server.base}/margin`), ['/', false, null], 'no document: the start page');
+		await page.close();
+	} finally { await server.stop(); }
+});
+
+test('a page learns where its own window is on the screen, and how large the screen is', async () => {
+	const server = await serverWith('place', {}, { XDG_RUNTIME_DIR: hypr.rt });
+	try {
+		const before = hypr.requests().length;
+		const ask = title => server.api('/api/sys/window' + (title == null ? '' : '?title=' + encodeURIComponent(title)));
+		// the stand-in compositor has one window of Margin with this title: at 10,50, 1900 x 1020, on a 3840 x 2160 panel at scale 2 that is 344 x 194 mm
+		let res = await ask('Sample: a small network · Margin');
+		assert.equal(res.status, 200);
+		const place = await res.json();
+		assert.deepEqual(place, { x: 10, y: 50, w: 1900, h: 1020, screen: { w: 1920, h: 1080, mmW: 344, mmH: 194 } }, 'logical pixels; the screen also in millimetres');
+		if (process.env.MARGIN_WINDOW_EXAMPLE) fs.writeFileSync(process.env.MARGIN_WINDOW_EXAMPLE, `GET /api/sys/window?title=${encodeURIComponent('Sample: a small network · Margin')}\n${JSON.stringify(place)}\n`);
+		// a window of the older launcher (class without the launch path) is Margin's too
+		assert.deepEqual((await (await ask('Margin')).json()).screen, place.screen);
+		// no window of Margin has that title; a window of another program is never answered for, whatever the title asked
+		for (const title of ['Another document · Margin', 'Dashboard', 'Scheduling notes - Mozilla Firefox']) {
+			res = await ask(title);
+			assert.deepEqual([res.status, (await res.json()).error], [404, 'no compositor answers, or it has no Margin window with this title'], title);
+		}
+		assert.equal((await fetch(server.base + '/api/sys/window?title=Margin')).status, 401, 'no token, no answer');
+		assert.equal((await server.api('/api/sys/window?title=Margin', { method: 'POST', body: '{}' })).status, 404, 'there is nothing to send: the route only reads');
+		// the page asks for itself, by its own title
+		const r = await Reader.open(browser, server, SAMPLE);
+		assert.deepEqual(await r.ev(async () => { const res = await fetch('/api/sys/window?title=' + encodeURIComponent(document.title)); return [res.status, await res.json()]; }), [200, place]);
+		// the window moved to the right half of the screen (a tile change): the next answer says so
+		const recorded = JSON.parse(fs.readFileSync(path.join(FIXTURES, 'hypr-clients.json'), 'utf8'));
+		hypr.setClients(recorded.map(w => (w.title === 'Sample: a small network · Margin' ? { ...w, at: [966, 50], size: [944, 1020] } : w)));
+		assert.deepEqual(await (await ask('Sample: a small network · Margin')).json(), { ...place, x: 966, w: 944 });
+		hypr.setClients(recorded);
+		const asked = hypr.requests().slice(before);
+		assert.ok(asked.length > 0 && asked.every(q => q === 'j/clients' || q === 'j/monitors'), `the compositor was only asked, never told: ${[...new Set(asked)]}`);
+		await r.page.close();
+	} finally { await server.stop(); }
+	// no compositor answers: 404, not an invented place
+	const plain = await serverWith('noplace', {});
+	try { assert.equal((await plain.api('/api/sys/window?title=Margin')).status, 404); } finally { await plain.stop(); }
 });
