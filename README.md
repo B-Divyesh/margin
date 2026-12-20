@@ -775,7 +775,7 @@ build of the same probe was 7.1 MB on disk and 10.3 MB resident. Rust was chosen
 | Measurement | Value |
 |-------------|-------|
 | Frames processed while reading | 10 per second (20 for half a second after a blink, 4 with no face) |
-| Model time per frame at 640×480, graphics hardware | 27 to 32 ms (5 runs of `test/e2e/gaze.test.js`, headless) |
+| Model time per frame at 640×480, graphics hardware | 25 to 32 ms (6 runs of `test/e2e/gaze.test.js`, headless) |
 | Model time per frame at 640×480, software renderer | 40 to 50 ms |
 | Model time per frame at 320×240 | 20 to 24 ms and 36 to 40 ms (before the camera size was raised) |
 | Processor time of the whole browser, eyes off | 14.8 % of one core |
@@ -785,7 +785,7 @@ build of the same probe was 7.1 MB on disk and 10.3 MB resident. Rust was chosen
 | Stored calibration | 334 frames in 53,926 bytes of JSON (161 bytes a frame) |
 
 Note: the whole-browser figures were measured at 320×240 and not again at 640×480, where the
-model takes about 9 ms longer per frame, that is 9 % of one core more at 10 frames per second.
+model takes 5 to 9 ms longer per frame, that is 5 to 9 % of one core more at 10 frames per second.
 
 Eye tracking therefore costs a quarter to a third of one core on this laptop. It costs nothing when
 **Eyes** is off: the model is not loaded.
