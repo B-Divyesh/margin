@@ -130,15 +130,20 @@ test('Space types a space inside the ask box; Esc cancels a recording', async ()
 	assert.deepEqual(r.errors, []);
 });
 
-test('without a key, audio and talking are disabled and say why', async () => {
+test('without a key, audio says why it stays off and Space only pages', async () => {
 	const s2 = await startServer({ env: { MISTRAL_API_KEY: '', MARGIN_CONFIG_DIR: path.join(server.dir, 'nokey') } });
 	const r2 = await Reader.open(browser, s2, path.join(FIXTURES, 'sample.html'));
 	await r2.ev(() => window.__margin.statusReady);
 	await r2.page.click('#audio');
 	assert.equal(await r2.ev(() => document.getElementById('audio').getAttribute('aria-pressed')), 'false');
 	assert.match(await r2.ev(() => document.getElementById('toast').textContent), /needs a Mistral API key/);
+	// Talking is not offered where it cannot work: the ask line does not mention it, and Space is the page key and nothing else.
+	assert.equal(await r2.ev(() => document.getElementById('ask-input').placeholder), 'Ask about the marked passage…  / to type');
 	await r2.click(P, 1);
+	const y0 = await r2.doc(() => window.scrollY);
 	await r2.page.keyboard.down('Space'); await sleep(500); await r2.page.keyboard.up('Space');
-	assert.match(await r2.ev(() => document.getElementById('ask-status').textContent), /Talking needs a Mistral key/);
+	await r2.settle();
+	assert.ok(await r2.doc(() => window.scrollY) - y0 > 300, 'a held Space pages');
+	assert.equal(await r2.ev(() => document.getElementById('ask-status').textContent), '', 'and nothing is said about a key the reader did not ask to use');
 	await r2.page.close(); await s2.stop();
 });

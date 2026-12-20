@@ -13,7 +13,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { startServer, startBrowser, startMistral, Reader, FIXTURES, sleep } from './harness.js';
+import { startServer, startBrowser, startMistral, Reader, FIXTURES, ROOT, sleep } from './harness.js';
+import { line } from '../../scripts/keys.mjs';
 import { toneMp3, speechWav } from './fixtures.js';
 
 let server, browser, r, home, SAMPLE;
@@ -364,6 +365,10 @@ test('"?" lists the keys in two columns from the key table; any key closes the l
 	assert.deepEqual(sheet.keys, table, 'the list is the key table');
 	for (const k of ['/', 'j', 'k', 'n', 'N', 'x', 'u', 'h', 'l', 'g', 'o', ':, Ctrl+K', 'w', '[', ']', 'a', 'e', 'c', ',', '?', 'Alt+Right', 'Alt+Left', 'Alt+Shift+Left', 'Alt+Shift+Right', 'hold Space', 'Space, PageDown', 'Shift+Space, PageUp, b', 'Esc']) assert.ok(sheet.keys.includes(k), `the list has ${k}`);
 	assert.ok(!table.some(k => /Super|Meta|Win/.test(k)), 'no key uses the logo key: the window manager owns it');
+	// the table in the README is this list (node scripts/keys.mjs prints it)
+	const readme = fs.readFileSync(path.join(ROOT, 'README.md'), 'utf8');
+	const listed = await r.ev(() => [...document.querySelectorAll('#keys-sheet dl > div')].map(d => [d.querySelector('dt').textContent, d.querySelector('dd').textContent]));
+	for (const row of listed) assert.ok(readme.includes(line(row) + '\n'), `the README has the row ${line(row)}`);
 	await r.page.keyboard.press('x');                         // x removes an edit when the list is not open
 	assert.equal(await r.page.$('#keys-sheet'), null, 'any key closes it');
 	assert.equal((await r.edits()).length, n, 'and the key did nothing else');
@@ -1134,6 +1139,9 @@ test('the server takes a path in every form it gets typed or pasted in, and refu
 	const lesson = path.join(home, 'notes/lesson.md'), old = path.join(home, 'Notes Archive/old one.md');
 	for (const p of ['~/notes/lesson.md', '$HOME/notes/lesson.md', '${HOME}/notes/lesson.md', 'notes/lesson.md', '  ~/notes/lesson.md  ', `"${lesson}"`, `'~/notes/lesson.md'`, 'file://' + lesson, 'file://localhost' + lesson]) assert.deepEqual(await open(p), { status: 200, path: lesson, error: undefined }, p);
 	for (const p of ['~/Notes Archive/old one.md', 'file://' + old.replace(/ /g, '%20'), '~/Notes\\ Archive/old\\ one.md', `'${old}'`]) assert.deepEqual(await open(p), { status: 200, path: old, error: undefined }, p);
+	// one file is one document however it was named: the stored path is the canonical one
+	fs.symlinkSync(lesson, path.join(home, 'link-to-lesson.md'));
+	for (const p of ['~/notes//deep/../lesson.md', '~/./notes/lesson.md', '~/link-to-lesson.md']) assert.deepEqual(await open(p), { status: 200, path: lesson, error: undefined }, p);
 	assert.deepEqual(await open('~/notes/paper.pdf'), { status: 415, path: undefined, error: 'Cannot open ~/notes/paper.pdf: PDF is not supported. Margin opens .html, .md and text files. Convert it first: pdftohtml -s -i -noframes FILE' });
 	assert.deepEqual(await open('~/notes'), { status: 415, path: undefined, error: 'Cannot open ~/notes: it is a directory' });
 	assert.deepEqual(await open('~/notes/none.md'), { status: 404, path: undefined, error: 'Cannot open ~/notes/none.md: no such file' });

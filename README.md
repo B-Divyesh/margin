@@ -1,6 +1,6 @@
 # Margin
 
-    Date:          2026-12-19
+    Date:          2026-12-20
     Source files:  src/*.rs (server), web/ (user interface), test/ (tests)
     Platform:      Linux, a Chromium-based browser, the Claude Code command line tool
 
@@ -19,13 +19,14 @@ it does, how it is built, how to run it, and what was measured.
 ## Map
 
       ┌──────────────────────── browser window (--app) ────────────────────────┐
-      │ toolbar: Edits [Show|Hide last N unit|Hide all]   Audio  Eyes  Workspace│
+      │ bar: Margin  title  kind  Edits [Show all|Hide last N unit|Hide all]    │
+      │                                      Audio  Eyes  Settings  Workspace  │
       │ ┌───────────── document (iframe, scripts off) ──────────┐ ┌─ side ────┐ │
       │ │ original text                                         │ │ code      │ │
       │ │ ▌note written by Claude, second colour                │ │ terminal  │ │
       │ │ original text   ◀ pointer + caption                   │ │ machine   │ │
       │ └────────────────────────────────────────────────────────┘ └───────────┘ │
-      │ ask bar: [passage in focus]  type, or hold Space and talk               │
+      │ ask line: [passage in focus]  type, or hold Space and talk  Deeper  Ask │
       └───────────────┬──────────────────────────────────────────────────────────┘
                       │ HTTP + server-sent events, 127.0.0.1 only, token cookie
       ┌───────────────┴───────────────┐
@@ -97,6 +98,44 @@ Configuration is `~/.config/margin/config.json`; every key is optional.
 | `remote.shareHosts` | `false` | Whether ssh host aliases may be named in what Claude is told. |
 | `screen.command` | `"grim -"` | Screenshot command for the opt-in screen sharing; must write a PNG to standard output. |
 
+### 1.1 Opening a document
+
+`margin` without a file opens the start screen: a path box and the list of recent documents.
+The same box is behind the key `o` while a document is open (section 2.4).
+
+Path box
+: Completes like a shell. While a path is typed, the directory it names is listed below the
+  box, narrowed to the entries that match. `Tab` completes the common prefix, or the selected
+  entry. `Up`, `Down`, `Ctrl+P` and `Ctrl+N` move the selection. `Enter` opens a file and
+  descends into a directory. The home directory is written `~`.
+
+Recent list
+: One row per document: title, path, age and number of edits ("2 h ago · 3 edits"). A path
+  too long for the row is cut in the middle; the file name stays visible. `Down` from the box
+  enters the list. With the box empty, `1` to `9` open the first nine.
+
+The server accepts these forms of a path and stores the canonical one, so one file is one
+document however it was named.
+
+| Typed | Opens |
+|-------|-------|
+| `~/notes/a.md`, `$HOME/notes/a.md`, `notes/a.md` | the file under the home directory |
+| `file:///home/me/notes/a%20b.md` | the path of the address, percent escapes decoded |
+| `'~/notes/a b.md'`, `"..."` | the path inside the quotes (a path pasted from a shell) |
+| `notes//x/../a.md`, a symbolic link | the same file as its canonical path |
+
+A file that cannot be read as a document is refused with a reason, shown under the path box
+with the path kept and selected: a directory, a missing file, a binary format recognised by
+its first bytes (PDF, zip archives and office documents, PNG, JPEG and GIF images, programs,
+compressed files), or any other file that is not UTF-8 text. For a PDF the message names a
+converter: `pdftohtml -s -i -noframes FILE`.
+
+Plain text and source files (`.txt`, `.py`, `.rs`, ...) are shown in the monospace face with
+their line breaks and indentation kept.
+
+Note: the listing shows directories and the files Margin opens. Names that start with a dot
+are listed only when the typed name starts with a dot.
+
 ## 2. Reading and asking
 
 Block
@@ -119,21 +158,157 @@ Edit
 | scene | An animated explainer after a block (section 5). |
 | point | Nothing is stored: a pointer flies to a phrase and captions it (section 5). |
 
-Keys: `/` focuses the ask box, `Enter` asks, `Esc` stops, `h` hides or shows all edits, `Space`
-held talks (section 4), `Space` tapped pages down. Each edit has a `×` that removes it.
+Each edit has a `×` that removes it.
 
 The document is never modified on disk. Edits are stored in
 `~/.local/share/margin/docs/<id>/edits.json` and re-applied when the document is opened again.
 
+### 2.1 The bar
+
+The bar is one row at every window width from 600 px up. Nothing in it wraps and nothing is
+cut off; what gives way is decided by what fits.
+
+    Margin  title  [kind]   EDITS [Show all][Hide last 30 min][Hide all] 3 edits     Audio Eyes Settings Workspace
+    Margin  title  [kind]   [Edits: shown 3]                                         Audio Eyes Settings Workspace
+    Margin  titl…  [Edits: 2 of 3]                                                   Audio Eyes Settings Workspace
+
+| Window width | Edits control | Kind chip |
+|--------------|---------------|-----------|
+| 1100 px or more, and it fits | three positions in the bar (section 3) | shown |
+| narrower | one button that opens the same three positions below it | shown while it fits |
+| under 760 px | the button, with a shorter face | not shown |
+
+The title is cut with "…" before any control is; its tooltip is the path. **Calibrate** is in
+the bar only while eye tracking is on. With no document open the bar holds **Margin** and
+**Settings** only. The tooltip of every control ends with its key in parentheses.
+
+A pressed toggle is ink on a neutral ground. The accent colour is kept for what Claude wrote,
+the focus marker, the keyboard focus ring and **Ask**. The shell takes the light or the dark
+scheme from the brightness of the document's own background, so a white page is not framed in
+black. The window title is "<document> · Margin".
+
+Program output of `node scripts/shots.mjs` at the four tile sizes of a 1920x1080 screen
+(1900x1020, 944x1020, 944x504, 624x1020), 73 pictures: the bar is 34 px high in every picture,
+no page scrolls sideways, no control is cut off. Program output of `node scripts/contrast.mjs`,
+28 pairs of colours in two schemes: lowest contrast of text 5.43:1 (floor 4.5), of a control's
+outline 3.43:1 (floor 3).
+
+### 2.2 The ask line
+
+The ask line is a row under the document, as wide as the document, separated by a rule. It
+does not cover the text. It holds the passage in focus (quoted, not shown under 420 px of
+width), the ask box, **Deeper** and **Ask**; while Claude answers, **Ask** is **Stop**. Status
+and errors appear in the same row.
+
+`Enter` asks and returns the keys to the document. `Up` in the empty box recalls earlier
+questions. `Esc` in the box leaves the box and nothing else; the next `Esc` stops the pointer,
+the answer and the voice.
+
+### 2.3 Keys
+
+One table in the program drives the key handler, the tooltips and the list that `?` shows. The
+table below is program output of `node scripts/keys.mjs`, which reads that list. No key uses
+Super: a tiling window manager owns it.
+
+| Key | Effect |
+|-----|--------|
+| `/` | Ask about the marked passage |
+| `Enter` | In the ask box: ask |
+| `Shift+Enter` | In the ask box: ask for a deeper answer |
+| `Up` | In the ask box: earlier questions |
+| `Esc` | Leave a box; then stop the pointer, the answer, the voice |
+| `hold Space` | Talk; release to ask (needs a speech key) |
+| `Space`, `PageDown` | Page down |
+| `Shift+Space`, `PageUp`, `b` | Page up |
+| `j` | Mark the next passage |
+| `k` | Mark the passage before |
+| `g` | Go to a heading |
+| `o` | Open a document |
+| `:`, `Ctrl+K` | Run a command by name |
+| `h` | Hide all edits, or show them as before |
+| `l` | Hide the edits of the last … (type the number; m h d w M set the unit) |
+| `n` | Go to the next edit |
+| `N` | Go to the edit before |
+| `x` | Remove the edit at the marked passage |
+| `u` | Undo the last removal |
+| `a` | Read answers aloud: on or off |
+| `e` | Eye tracking: on or off |
+| `c` | Calibrate the eye tracking (while it is on) |
+| `w` | Workspace: open or close |
+| `[` | Workspace: the tab before |
+| `]` | Workspace: the next tab |
+| `Alt+Right` | Keys to the Workspace |
+| `Alt+Left` | Keys back to the document |
+| `Alt+Shift+Left` | Divider: 5 % less for the document |
+| `Alt+Shift+Right` | Divider: 5 % more for the document |
+| `,` | Settings |
+| `?` | This list of keys |
+
+Reading keys act while the document or the bar has the keys, not while a text box, the editor
+or the terminal has them. `Alt+Right`, `Alt+Left` and the divider keys act everywhere.
+
+Text boxes take the line-editing keys of a shell.
+
+| Key | Effect |
+|-----|--------|
+| `Ctrl+A`, `Ctrl+E` | to the start, to the end of the line |
+| `Ctrl+B`, `Ctrl+F`, `Alt+B`, `Alt+F` | one character, one word back or forward |
+| `Ctrl+W`, `Alt+Backspace`, `Alt+D` | delete the word before, the word after |
+| `Ctrl+U`, `Ctrl+K` | delete to the start, to the end of the line |
+| `Ctrl+Y` | insert what was deleted last |
+| `Ctrl+H`, `Ctrl+D` | delete the character before, after |
+
+Note: `Ctrl+W` in a text box deletes a word. It does not close the window.
+
+### 2.4 Palette
+
+A palette is one panel near the top of the window: a line to type in and at most 12 rows.
+Typing narrows the rows by fuzzy match; the matched letters are marked. `Enter` takes the
+selected row, `Esc` closes.
+
+| Key | Rows |
+|-----|------|
+| `o` | Recent documents; a typed path completes as on the start screen (section 1.1). |
+| `g` | The headings of the document. `Enter` goes to the heading. |
+| `:`, `Ctrl+K` | Every command of the key table, with its key. |
+
+### 2.5 Layout at tile sizes
+
+The Workspace (section 7) is placed by the size of the window, measured when it changes.
+
+| Window | Placement |
+|--------|-----------|
+| 1100 px wide or more | beside the document; `Alt+Shift+Left` and `Alt+Shift+Right` move the divider by 5 % |
+| narrower, 700 px high or more | under the document, about 45 % of the height; the same keys move the divider |
+| narrower and lower | one at a time; a strip under the bar names the hidden one, `Alt+Left` and `Alt+Right` switch |
+
+The divider position is stored per placement. No placement scrolls sideways.
+
+### 2.6 Reading position
+
+Margin stores, per document, the passage on the reading line and how far down the window it
+was. The position is restored when the document is opened again and when the page is
+reloaded. When the window changes size (a tile is moved, the Workspace opens) the passage that
+was on the reading line, or the marked passage if it was on screen, stays at the same relative
+height. Tested from 1900x1020 to 944x504 and back: the marked passage stays within 40 px of
+its relative position.
+
+Scripted smooth scrolling is replaced by a jump when the system asks for reduced motion.
+
 ## 3. Hiding edits
 
-The toolbar control has three positions.
+The control in the bar has three positions. In a narrow window the three are behind one
+button (section 2.1).
 
-| Position | Shows |
-|----------|-------|
-| Show | The document with every edit. |
-| Hide last N unit | Edits older than N units. N is typed; the unit is min, hours, days, weeks or months. |
-| Hide all | The original document only. |
+| Position | Key | Shows |
+|----------|-----|-------|
+| Show all | | The document with every edit. |
+| Hide last N unit | `l` | Edits older than N units. N is typed; the unit is min, hours, days, weeks or months. After `l`, the keys `m` `h` `d` `w` `M` set the unit. |
+| Hide all | `h` | The original document only. `h` again returns to the position before. |
+
+The count beside the control states what is hidden: "3 edits", "1 of 3 hidden", "all 3 hidden".
+The button of a narrow window carries the same in its face: "Edits: shown 3", "Edits: 2 of 3",
+"Edits: hidden".
 
 An edit made 12 minutes ago is hidden by "Hide last 30 min" and shown by "Hide last 10 min". The
 view updates by itself at the moment an edit ages past the limit.
@@ -145,7 +320,11 @@ service. With audio on, each finished note is read aloud; the first sentence is 
 so that sound starts early, and identical sentences are served from a disk cache.
 
 Holding `Space` for 230 ms or longer records the microphone; releasing it sends the recording
-for transcription and asks the transcribed question about the block in focus. `Esc` cancels.
+for transcription and asks the transcribed question about the block in focus. `Esc` cancels. A
+recording is dropped when the window loses the keyboard, as when the window manager switches
+workspace while `Space` is down.
+
+Without a speech key the ask line does not mention talking, and `Space` is the page key only.
 
 Note: the key is read at run time from the environment or from `voice.envFiles`. It stays in
 the server process: it is not sent to the page, not logged, and not written to any file.
@@ -547,10 +726,11 @@ The background map call (section 7.3) took 11.8, 9.8 and 10.8 s with the real se
 
 ## 10. Tests
 
-    cargo test                            # 34 tests: HTTP parser, reply parser, store, speech text,
-                                          #   terminal, document triage, index, links, credential hiding
-    node --test test/unit/                # 42 tests: time filter, placement, scenes, gaze simulation, focus vote, highlighter
-    node --test --test-concurrency=1 test/e2e/     # 56 browser and launcher tests
+    cargo test                            # 38 tests: HTTP parser, reply parser, store, speech text, terminal,
+                                          #   document triage, index, links, credential hiding, typed paths
+    node --test test/unit/                # 51 tests: time filter, placement, scenes, gaze simulation, focus vote,
+                                          #   highlighter, fuzzy match, colour contrast
+    node --test --test-concurrency=1 test/e2e/     # 85 browser and launcher tests
     MARGIN_E2E_LIVE=1 node --test test/e2e/live.test.js    # 4 tests against the real services
 
 | File | Tests | Subject |
@@ -561,12 +741,19 @@ The background map call (section 7.3) took 11.8, 9.8 and 10.8 s with the real se
 | `test/e2e/gaze.test.js` | 9 | calibration, gaze focus, scrolling, triple blink, camera path |
 | `test/e2e/work.test.js` | 16 | triage, code links, moved code, editor, terminal, failed command, machine, plugins, flow card, lesson |
 | `test/e2e/launch.test.js` | 5 | the `margin` command: start, reuse, errors, stop; the install script in a home of its own |
+| `test/e2e/ux.test.js` | 29 | the bar at tile sizes, ask line, keys and the `?` sheet, line editing, palettes, start screen, typed paths and refusals, Workspace placement, reading position, colour scheme |
 
 The browser tests drive the built binary with real mouse and key events. Claude is replaced by
 `test/mock-claude.js`, the speech service by a local server, the microphone by a WAV file, the
 camera by a video of a still face or by the synthetic face, the browser of the launcher test
 by a script that records its arguments. Unit tests never write to the reader's own
 directories.
+
+| Script | Prints |
+|--------|--------|
+| `node scripts/shots.mjs DIR [WxH ...]` | A picture of every state at each window size; per picture the bar height, the placement of the Workspace, and in capitals anything cut off or scrolling sideways. `SHOTS_DARK=1` for the dark scheme. |
+| `node scripts/contrast.mjs` | The contrast ratio of every pair of colours the shell uses, in both schemes. |
+| `node scripts/keys.mjs` | The key table of section 2.3. |
 
 ## 11. Limits
 
