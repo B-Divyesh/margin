@@ -7,75 +7,88 @@
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%236d28a8'/%3E%3Cpath d='M9 8v16M14 11h10M14 16h10M14 21h6' stroke='%23fff' stroke-width='2.4' stroke-linecap='round'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="/app.css">
 </head>
-<body>
+<body class="no-doc">
 <header id="bar">
-	<button id="home" class="ghost" title="Open another document">Margin</button>
+	<button id="home" class="ghost" title="Open a document">Margin</button>
 	<div id="doc-id">
-		<span id="doc-title">No document</span>
+		<span id="doc-title"></span>
 		<button id="ws-chip" class="chip" hidden title="What Margin thinks this document is, and the project it belongs to"></button>
 	</div>
 
-	<div class="group" id="edits-group" title="Claude's edits in this document">
-		<span class="label">Edits</span>
-		<div class="seg" role="radiogroup" aria-label="Show Claude's edits">
-			<button data-mode="all" role="radio" aria-checked="true">Show</button>
-			<button data-mode="recent" role="radio" aria-checked="false">Hide last</button>
-			<button data-mode="none" role="radio" aria-checked="false">Hide all</button>
+	<div class="group" id="edits-group" data-mode="all">
+		<span class="label" id="edits-label">Edits</span>
+		<button id="edits-btn" class="toggle" popovertarget="edits-pop" aria-haspopup="true" aria-expanded="false" aria-controls="edits-pop" title="Show or hide what Claude wrote (h hides all, l hides the last …)"><span class="f-long">Edits</span><span class="f-short">Edits</span></button>
+		<div id="edits-pop" popover>
+			<div class="seg" role="radiogroup" aria-labelledby="edits-label">
+				<button data-mode="all" role="radio" aria-checked="true" title="Show everything Claude wrote">Show all</button>
+				<span class="seg-mid">
+					<button data-mode="recent" role="radio" aria-checked="false" tabindex="-1" title="Hide what Claude wrote in the last minutes, hours, days, weeks or months">Hide last</button>
+					<span id="recent-ctl">
+						<input id="recent-n" type="number" min="1" max="999" value="30" aria-label="How far back to hide" title="How far back to hide; m h d w M set the unit">
+						<select id="recent-unit" aria-label="Unit" title="Unit of the number">
+							<option value="min">min</option><option value="hour">hours</option><option value="day">days</option><option value="week">weeks</option><option value="month">months</option>
+						</select>
+					</span>
+				</span>
+				<button data-mode="none" role="radio" aria-checked="false" tabindex="-1" title="Hide everything Claude wrote, or show it again">Hide all</button>
+			</div>
 		</div>
-		<span id="recent-ctl">
-			<input id="recent-n" type="number" min="1" max="999" value="30" aria-label="How far back to hide">
-			<select id="recent-unit" aria-label="Unit">
-				<option value="min">min</option><option value="hour">hours</option><option value="day">days</option><option value="week">weeks</option><option value="month">months</option>
-			</select>
-		</span>
-		<span id="edit-count" class="muted"></span>
+		<span id="edit-count" class="muted" aria-live="polite"></span>
 	</div>
 
 	<div class="group right">
-		<button id="audio" class="toggle" aria-pressed="false" title="Read Claude's edits aloud (off: text only)">Audio</button>
+		<button id="audio" class="toggle" aria-pressed="false" title="Read answers aloud (off: text only)">Audio</button>
 		<button id="eyes" class="toggle" aria-pressed="false" title="Eye tracking: scroll with your eyes, ask about what you look at. Blink three times quickly to pause or resume.">Eyes</button>
 		<button id="eyes-cal" class="ghost" hidden title="Calibrate eye tracking">Calibrate</button>
-		<button id="side-toggle" class="toggle" aria-pressed="false" title="Workspace beside the document: editor, terminal, flow, system">Workspace</button>
-		<button id="settings" class="ghost" title="Model and effort">Settings</button>
+		<button id="settings" class="ghost" title="Settings: model, effort, eye tracking">Settings</button>
+		<button id="side-toggle" class="toggle" aria-pressed="false" title="Workspace beside the document: code, terminal, machine">Workspace</button>
 	</div>
 </header>
 
-<main id="stage">
+<main id="stage" data-dock="right">
+	<button id="one-strip" hidden></button>
 	<section id="doc-pane">
 		<iframe id="doc" title="Document" hidden></iframe>
 		<div id="welcome">
 			<h1>Margin</h1>
-			<p class="lede">Read a document. Ask about the part you are looking at. Claude answers by writing into the text.</p>
+			<p class="lede">Read a document. Ask about the part you are looking at. Claude answers by writing into the text. The file on disk is not changed.</p>
 			<form id="open-form">
-				<input id="open-path" type="text" placeholder="/path/to/document.html or .md" autocomplete="off" spellcheck="false" aria-label="Document path">
+				<div id="open-box">
+					<input id="open-path" type="text" placeholder="~/notes/file.md   (.html, .md, text; Tab completes)" autocomplete="off" spellcheck="false" aria-label="Document path" role="combobox" aria-expanded="false" aria-controls="open-list" aria-autocomplete="list" aria-describedby="open-error">
+					<ul id="open-list" class="pick" role="listbox" hidden></ul>
+				</div>
 				<button type="submit" class="primary">Open</button>
 			</form>
-			<div id="status-lines" class="muted"></div>
-			<h2>Recent</h2>
-			<ul id="recent"></ul>
+			<div id="open-notes">
+				<p id="open-error" role="alert" hidden></p>
+				<div id="status-lines"></div>
+			</div>
+			<h2 id="recent-h">Recent</h2>
+			<ul id="recent" aria-labelledby="recent-h"></ul>
 		</div>
 		<div id="gaze-dot" hidden></div>
 		<div id="askbar" hidden>
-			<div id="ask-status" hidden></div>
 			<div id="ask-row">
 				<button id="focus-chip" class="chip" title="The passage your question will be about. Click a paragraph, select text, or look at it."></button>
-				<input id="ask-input" type="text" placeholder="Ask about this…  ( / to type, hold Space to talk )" autocomplete="off" aria-label="Question for Claude">
+				<span id="ask-extras"></span>
+				<input id="ask-input" type="text" placeholder="Ask about the marked passage…  / to type" autocomplete="off" aria-label="Question for Claude" title="Ask about the marked passage">
+				<span id="ask-status" role="status" hidden></span>
 				<button id="ask-deep" class="ghost" title="Think harder for this question">Deeper</button>
-				<button id="ask-send" class="primary">Ask</button>
-				<button id="ask-stop" class="ghost" hidden>Stop</button>
+				<button id="ask-send" class="primary" title="Ask">Ask</button>
+				<button id="ask-stop" class="ghost" hidden title="Stop the answer">Stop</button>
 			</div>
 		</div>
 	</section>
-	<div id="split" hidden role="separator" aria-orientation="vertical" title="Drag to resize"></div>
+	<div id="split" hidden role="separator" aria-orientation="vertical" aria-label="Size of the Workspace" tabindex="-1" title="Drag to resize"></div>
 	<aside id="side" hidden>
 		<nav id="side-tabs" role="tablist"></nav>
 		<div id="side-body"></div>
 	</aside>
 </main>
 
-<dialog id="settings-dlg">
+<dialog id="settings-dlg" aria-labelledby="settings-title">
 	<form method="dialog">
-		<h2>Settings</h2>
+		<h2 id="settings-title">Settings</h2>
 		<label>Model
 			<select id="set-model">
 				<option value="">Claude Code default</option><option value="fable">Fable</option><option value="opus">Opus</option><option value="sonnet">Sonnet</option><option value="haiku">Haiku</option>
@@ -89,7 +102,7 @@
 		</label>
 		<label class="row"><input id="set-gazedot" type="checkbox"> Show where Margin thinks you are looking</label>
 		<p class="muted" id="set-account"></p>
-		<button class="primary">Done</button>
+		<p class="dlg-end"><button class="primary" id="set-done" value="save">Done</button> <button type="button" class="ghost" id="set-cancel">Cancel</button></p>
 	</form>
 </dialog>
 

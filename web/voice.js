@@ -86,15 +86,19 @@ export class Voice {
 
 	/**
 	 * bindTalkKey() - wire push-to-talk.
-	 * @o: {isTyping(event) -> bool, onTap() (short press), onText(text) (transcribed speech),
-	 *      onStart(), onEnd()}
+	 * @o: {isTyping(event) -> bool, onTap(dir) (page: 1 down, -1 up), onText(text) (transcribed
+	 *      speech), onStart(), onEnd()}
 	 *
-	 * Return: {keydown(event), keyup(event)} to attach to every document that can have focus.
+	 * Space alone: a short press pages down, a held one talks. Shift+Space pages up. Without a
+	 * speech key there is nothing to hold for, so Space pages at once and repeats while held.
+	 * Space with Ctrl, Alt or the logo key belongs to the system and is never taken.
+	 *
+	 * Return: {keydown(event), keyup(event), cancel()} to attach to every document that can have focus.
 	 */
 	bindTalkKey(o) {
 		let downAt = 0, timer = 0, rec = null, chunks = [], stream = null, recording = false, cancelled = false, starting = false;
 		const begin = async () => {
-			if (!this.available) { this.ui.status?.('Talking needs a Mistral key (see README). Type your question instead.', 'bad'); return; }
+			if (!this.available) return;
 			starting = true;
 			this.warm();
 			try {
@@ -131,8 +135,9 @@ export class Voice {
 		return {
 			keydown: e => {
 				if (e.code === 'Escape' && recording) { cancelled = true; end(); return true; }
-				if (e.code !== 'Space' || o.isTyping(e)) return false;
+				if (e.code !== 'Space' || e.ctrlKey || e.altKey || e.metaKey || o.isTyping(e)) return false;
 				e.preventDefault();
+				if (e.shiftKey || !this.available) { o.onTap?.(e.shiftKey ? -1 : 1); return true; }
 				if (e.repeat || downAt) return true;
 				downAt = performance.now();
 				timer = setTimeout(begin, HOLD_MS);
@@ -142,9 +147,11 @@ export class Voice {
 				if (e.code !== 'Space' || !downAt) return false;
 				e.preventDefault();
 				const held = performance.now() - downAt; downAt = 0; clearTimeout(timer);
-				if (recording) end(); else if (held < HOLD_MS && !starting) o.onTap?.();
+				if (recording) end(); else if (held < HOLD_MS && !starting) o.onTap?.(1);
 				return true;
 			},
+			/** cancel() - drop what is being recorded: the window lost the keyboard, the key's release will not arrive here. */
+			cancel: () => { clearTimeout(timer); downAt = 0; if (recording) { cancelled = true; end(); } },
 			release: () => { stream?.getTracks().forEach(t => t.stop()); stream = null; },
 			get recording() { return recording; },
 		};

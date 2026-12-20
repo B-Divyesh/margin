@@ -164,9 +164,9 @@ pub fn check_openable(file: &Path) -> Result<(), String> {
 /// directory holds more than 500 such entries, those whose names hold the typed letters in
 /// order are kept first, so typing still finds a file in a large directory.
 ///
-/// Return: {home, dir, entries: [{name, dir}], more}. @dir ends with "/" and writes the home
-/// directory as "~"; @more is true when entries were left out. An unreadable or missing
-/// directory gives no entries and an "error" text.
+/// Return: {home, dir, leaf, entries: [{name, dir}], more}. @dir ends with "/" and writes the
+/// home directory as "~"; @leaf is the typed start of a name; @more is true when entries were
+/// left out. An unreadable or missing directory gives no entries and an "error" text.
 pub fn list_dir(prefix: &str) -> Value {
     let typed = prefix.trim();
     let bare = typed.trim_matches(|c| c == '"' || c == '\'');
@@ -180,7 +180,7 @@ pub fn list_dir(prefix: &str) -> Value {
     };
     let mut shown = tilde(&dir);
     if !shown.ends_with('/') { shown.push('/'); }
-    let mut out = json!({ "home": home(), "dir": shown, "entries": [], "more": false });
+    let mut out = json!({ "home": home(), "dir": shown, "leaf": leaf, "entries": [], "more": false });
     let rd = match fs::read_dir(&dir) { Ok(rd) => rd, Err(e) => { out["error"] = json!(if e.kind() == std::io::ErrorKind::NotFound { "no such directory".to_string() } else { e.to_string() }); return out; } };
     let hidden = leaf.starts_with('.');
     let low = leaf.to_lowercase();
@@ -409,6 +409,7 @@ mod tests {
         assert_eq!(names(&v), ["Archive/", "notes/", "a.html", "b.md", "main.rs"], "directories first; images, binaries and dot files are left out");
         assert_eq!(v["dir"], format!("{}/", tilde(&d)));
         assert_eq!(v["more"], false);
+        assert_eq!((at("no")["leaf"].as_str(), at("notes/")["leaf"].as_str()), (Some("no"), Some("")), "the typed start of a name comes back");
         assert_eq!(names(&at("no")), ["Archive/", "notes/", "a.html", "b.md", "main.rs"], "the page ranks; the server narrows only a large directory");
         assert_eq!(names(&at(".")), [".config/", "Archive/", "notes/", ".hidden.md", "a.html", "b.md", "main.rs"], "a typed dot shows dot files");
         assert!(names(&at("README")).contains(&"README".to_string()), "a file named in full is offered whatever its extension");

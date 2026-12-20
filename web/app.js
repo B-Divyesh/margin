@@ -11,7 +11,10 @@ import { DocView } from '/doc.js';
 import { mountScene, SCENE_STYLE } from '/scene.js';
 import { Pointer, POINTER_STYLE } from '/draw.js';
 import { Voice } from '/voice.js';
-import { normalize as normFilter, nextChange, UNIT_LABEL } from '/lib/timefilter.js';
+import { normalize as normFilter, nextChange } from '/lib/timefilter.js';
+import { Keys, readline, isTextField } from '/keys.js';
+import { Palette, Picker, pathMode, tilde, elide, ago } from '/palette.js';
+import { rank } from '/lib/fuzzy.js';
 
 const $ = id => document.getElementById(id);
 const api = (path, init) => fetch(path, { credentials: 'same-origin', ...init });
@@ -27,6 +30,12 @@ const app = {
 };
 window.__margin = app;        // inspection and tests
 
+/** calm() - the reader asked the system for less motion: a scripted scroll jumps instead of gliding. */
+const calm = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
+const glide = () => (calm() ? 'instant' : 'smooth');
+/** focusDoc() - give the keyboard to the document, where the single keys work. */
+const focusDoc = () => { if (app.doc && $('doc').offsetParent) view.win.focus(); else if (document.activeElement !== $('open-path')) document.activeElement?.blur?.(); };
+
 // ---------------------------------------------------------------------------------- ui bits
 
 let toastTimer = 0;
@@ -34,18 +43,17 @@ export function toast(text, ms = 3200) { const t = $('toast'); t.textContent = t
 let statusTimer = 0;
 export function status(text, cls = '', ms = 0) {
 	const s = $('ask-status'); clearTimeout(statusTimer);
-	s.hidden = !text; s.textContent = text || ''; s.className = cls;
-	$('askbar').classList.toggle('dim', false);
+	s.hidden = !text; s.textContent = s.title = text || ''; s.className = cls;      // the row may cut a long text short; the tooltip has all of it
 	if (text && (ms || cls === 'bad')) statusTimer = setTimeout(() => status(''), ms || 6000);
 }
 
 const voice = new Voice(api, { status, toast });
 const view = new DocView($('doc'), {
 	extraStyle: SCENE_STYLE + POINTER_STYLE,
-	onFocus: (b, source) => { updateChip(); for (const x of app.extensions) x.onFocus?.(b, source); },
+	onFocus: (b, source) => { updateChip(); notePlace(); for (const x of app.extensions) x.onFocus?.(b, source); },
 	onSelection: () => updateChip(),
-	onScroll: () => { scheduleChip(); for (const x of app.extensions) x.onScroll?.(); },
-	onManualScroll: () => { for (const x of app.extensions) x.onManualScroll?.(); },
+	onScroll: () => { scheduleChip(); notePlace(); for (const x of app.extensions) x.onScroll?.(); },
+	onManualScroll: () => { place.moved = performance.now(); for (const x of app.extensions) x.onManualScroll?.(); },
 	onPointerMove: () => scheduleChip(),
 	onKey: e => onKey(e),
 	onRemove: id => removeEdit(id),
@@ -55,7 +63,7 @@ const view = new DocView($('doc'), {
 	onReady: () => {},
 });
 const pointer = new Pointer(view, { speak: text => voice.speak({ text }), avoid: () => gazeAvoid() });
-Object.assign(app, { view, voice, pointer, api, getJson, postJson, toast, status, store, ask, refreshFocus: () => scheduleChip(), talking: () => talk.recording });
+Object.assign(app, { view, voice, pointer, api, getJson, postJson, toast, status, store, ask, calm, focusDoc, refreshFocus: () => scheduleChip(), talking: () => talk.recording });
 
 function gazeAvoid() {
 	const g = app.gaze; if (!g || Date.now() - g.t > 1500 || !g.inDoc) return [];
@@ -66,9 +74,12 @@ function gazeAvoid() {
 
 let chipTimer = 0;
 const scheduleChip = () => { if (!chipTimer) chipTimer = setTimeout(() => { chipTimer = 0; updateChip(); }, 250); };
+let marking = null;          // {id, until}: a passage a key marked, while the scroll that brings it into view is under way
 function updateChip() {
 	if (!app.doc) return;
-	const f = view.pickFocus(app.gaze);
+	let f = view.pickFocus(app.gaze);
+	// pickFocus() takes a marked passage only once it is on screen; until then the reading line must not take the mark back.
+	if (marking && performance.now() < marking.until && view.byId.has(marking.id) && f?.source !== 'selection') f = { block: view.byId.get(marking.id), source: 'click' }; else marking = null;
 	const chip = $('focus-chip');
 	if (!f) { chip.textContent = ''; return; }
 	if (f.source !== 'click' && f.source !== 'selection') view.setFocus(f.block.id, f.source === 'gaze' ? 'gaze' : 'auto');
@@ -76,6 +87,84 @@ function updateChip() {
 	chip.textContent = '“' + (st || f.block.text).slice(0, 44).trim() + ((st || f.block.text).length > 44 ? '…' : '') + '”';
 	chip.title = `Your question will be about this ${f.block.tag === 'code' ? 'code block' : 'passage'} (chosen by ${f.source}). Click a paragraph or select text to change it.`;
 }
+
+// ---------------------------------------------------------------------------------- place kept
+
+/**
+ * The place is one passage and where it stands: {id, line, rel} says that the point @rel of the
+ * way down block @id is at fraction @line of the window height. A passage the reader marked
+ * (click, selection, j or k) is taken while its start is on screen; otherwise the passage on
+ * the reading line. The place is stored per document and put back when the document is opened
+ * again, and when the frame changes size (a tile change, the Workspace opening): the text
+ * reflows, the passage stays where the eyes are.
+ */
+const READ_AT = 0.38;                     // the reading line, as a fraction of the height (doc.js uses the same)
+const place = { at: null, w: 0, h: 0, hold: 0, timer: 0, moved: 0 };
+function findPlace() {
+	const w = view.win, h = w?.innerHeight; if (!app.doc || !h) return null;
+	const f = view.focus && ['click', 'selection', 'key'].includes(view.focus.source) ? view.rectOf(view.focus.id) : null;
+	if (f?.height && f.top >= 0 && f.top < h) return { id: view.focus.id, line: f.top / h, rel: 0 };
+	const b = view.blockAtY(h * READ_AT), r = b && view.rectOf(b.id);
+	return r?.height ? { id: b.id, line: READ_AT, rel: (h * READ_AT - r.top) / r.height } : null;
+}
+function savePlace() {
+	if (!app.doc || !place.at) return;
+	const w = view.win, max = view.dom.documentElement.scrollHeight - w.innerHeight;
+	store.set('pos.' + app.doc.id, { ...place.at, y: max > 0 ? +(w.scrollY / max).toFixed(4) : 0 });
+}
+/**
+ * notePlace() - the reader moved (a scroll, a new mark): take the place again, and store it
+ * within half a second. A scroll that comes with a change of the frame's size is not the
+ * reader's: the text reflowed, and the observer below puts the old place back.
+ */
+function notePlace() {
+	const w = view.win; if (!app.doc || !w) return;
+	if (performance.now() < place.hold || w.innerWidth !== place.w || w.innerHeight !== place.h) return;
+	place.at = findPlace();
+	if (!place.timer) place.timer = setTimeout(() => { place.timer = 0; savePlace(); }, 500);
+}
+/** takePlace() - take the place as it is now, for the size the frame has now. */
+function takePlace() { const w = view.win; place.w = w.innerWidth; place.h = w.innerHeight; place.at = findPlace(); }
+/** putPlace() - scroll so that the place @p is where it was. Return: false if its passage is gone. */
+function putPlace(p) {
+	const r = p && view.rectOf(p.id); if (!r?.height) return false;
+	const dy = r.top + p.rel * r.height - p.line * view.win.innerHeight;
+	if (Math.abs(dy) >= 1) view.win.scrollBy({ top: dy, behavior: 'instant' });
+	return true;
+}
+function restorePlace() {
+	const p = store.get('pos.' + app.doc.id, null); if (!p) return;
+	const w = view.win;
+	if (!putPlace(p) && p.y) w.scrollTo({ top: p.y * (view.dom.documentElement.scrollHeight - w.innerHeight), behavior: 'instant' });      // the passage was rewritten: about as far down
+}
+new ResizeObserver(() => {
+	if (!app.doc || !$('doc').offsetParent) return;
+	const w = view.win;
+	// No place yet, or the reader moved in this very moment (a page key right after opening the Workspace): the place is where they are now.
+	if (!place.at || performance.now() - place.moved < 150) { takePlace(); return; }
+	place.hold = performance.now() + 400;          // the scrolling this causes is not the reader moving on
+	place.w = w.innerWidth; place.h = w.innerHeight;
+	putPlace(place.at);
+}).observe($('doc'));
+addEventListener('pagehide', savePlace);
+
+/**
+ * followScheme() - the shell takes the brightness of the page it frames: a light document in
+ * the dark scheme gets a light bar, not a dark slab on white paper. The frame itself keeps
+ * following the system, so a document with a dark form of its own still shows it.
+ */
+const ink = document.createElement('canvas').getContext('2d', { willReadFrequently: true });
+const rgba = c => { ink.clearRect(0, 0, 1, 1); ink.fillStyle = c; ink.fillRect(0, 0, 1, 1); return ink.getImageData(0, 0, 1, 1).data; };      // any CSS colour, as bytes
+const lum = c => (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]) / 255;
+function followScheme() {
+	const root = document.documentElement.style;
+	if (!app.doc) { root.colorScheme = ''; return; }
+	const d = view.dom, cs = e => view.win.getComputedStyle(e);
+	const bg = [cs(d.body).backgroundColor, cs(d.documentElement).backgroundColor].map(rgba).find(c => c[3] > 127);
+	// No background of its own: the page is on the browser's canvas, which is light unless the page's text is light.
+	root.colorScheme = (bg ? lum(bg) > 0.4 : lum(rgba(cs(d.body).color)) < 0.6) ? 'light' : 'dark';
+}
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => setTimeout(followScheme, 50));
 
 // ---------------------------------------------------------------------------------- asking
 
@@ -170,12 +259,16 @@ async function removeEdit(editId) {
 
 // ---------------------------------------------------------------------------------- edits filter
 
-let filterTimer = 0;
+const bar = $('bar'), pop = $('edits-pop'), editsBtn = $('edits-btn');
+const segs = [...document.querySelectorAll('#edits-group .seg [role=radio]')];
+let filterTimer = 0, beforeHide = 'all';
 function setFilter(patch) {
+	const was = app.filter?.mode;
 	app.filter = normFilter({ ...app.filter, ...patch });
-	if (app.doc) store.set('filter.' + app.doc.id, app.filter);
+	if (was && was !== 'none' && app.filter.mode === 'none') beforeHide = was;          // h comes back to it
+	if (app.doc) store.set('filter.' + app.doc.id, { ...app.filter, back: beforeHide });
 	$('edits-group').dataset.mode = app.filter.mode;
-	for (const b of document.querySelectorAll('#edits-group .seg button')) b.setAttribute('aria-checked', String(b.dataset.mode === app.filter.mode));
+	for (const b of segs) { const on = b.dataset.mode === app.filter.mode; b.setAttribute('aria-checked', String(on)); b.tabIndex = on ? 0 : -1; }      // one tab stop; the arrows move
 	if (document.activeElement !== $('recent-n')) $('recent-n').value = app.filter.amount;
 	$('recent-unit').value = app.filter.unit;
 	view.setFilter(app.filter);
@@ -183,35 +276,130 @@ function setFilter(patch) {
 }
 function refreshCounts() {
 	if (!app.doc) return;
-	const { total, hidden } = view.refreshFilter();
-	$('edit-count').textContent = total ? (hidden ? `${total - hidden} of ${total} shown` : `${total} edit${total > 1 ? 's' : ''}`) : '';
+	const { total, hidden } = view.refreshFilter(), none = app.filter.mode === 'none', shown = total - hidden;
+	// Beside the three choices the count says what is hidden; the single button of a narrow bar states the state.
+	$('edit-count').textContent = !total ? '' : !hidden ? `${total} edit${total > 1 ? 's' : ''}` : shown ? `${hidden} of ${total} hidden` : `all ${total} hidden`;
+	editsBtn.querySelector('.f-long').textContent = none ? 'Edits: hidden' : hidden ? `Edits: ${shown} of ${total}` : total ? `Edits: shown ${total}` : 'Edits: shown';
+	editsBtn.querySelector('.f-short').textContent = none ? 'Edits off' : hidden ? `Edits ${shown}/${total}` : total ? `Edits ${total}` : 'Edits';
+	editsBtn.setAttribute('aria-label', none ? 'Edits: all hidden' : hidden ? `Edits: ${shown} of ${total} shown` : `Edits: all ${total} shown`);
 	clearTimeout(filterTimer);
 	const next = nextChange(view.editTimes(), app.filter);
 	if (next != null) filterTimer = setTimeout(refreshCounts, Math.min(next + 50, 2 ** 31 - 1));
 }
-for (const b of document.querySelectorAll('#edits-group .seg button')) b.addEventListener('click', () => setFilter({ mode: b.dataset.mode }));
+/** hideAll() - the h key: hide everything Claude wrote, or return to what was shown before. */
+const hideAll = () => setFilter({ mode: app.filter.mode === 'none' ? beforeHide : 'none' });
+/** hideLast() - the l key: choose "Hide last" and put the caret in its number. */
+function hideLast() {
+	setFilter({ mode: 'recent' });
+	if (pop.hasAttribute('popover') && !pop.matches(':popover-open')) pop.showPopover();
+	$('recent-n').focus();
+}
+for (const b of segs) b.addEventListener('click', e => {
+	setFilter({ mode: b.dataset.mode });
+	if (!pop.matches(':popover-open') || !e.detail) return;
+	if (b.dataset.mode === 'recent') $('recent-n').focus(); else pop.hidePopover();      // a choice made with the pointer: the number is next, or the popover is done
+});
+// The radio pattern: one of the three has the tab stop, the arrows move and choose.
+pop.addEventListener('keydown', e => {
+	const i = segs.indexOf(e.target); if (i < 0 || e.ctrlKey || e.altKey || e.metaKey) return;
+	const d = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key];
+	const to = e.key === 'Home' ? 0 : e.key === 'End' ? segs.length - 1 : d ? (i + d + segs.length) % segs.length : -1;
+	if (to < 0) return;
+	e.preventDefault(); e.stopPropagation(); setFilter({ mode: segs[to].dataset.mode }); segs[to].focus();
+});
+// In a narrow bar the three choices are a popover under one button (the browser opens and closes it: popovertarget).
+pop.addEventListener('beforetoggle', e => {
+	editsBtn.setAttribute('aria-expanded', String(e.newState === 'open'));
+	if (e.newState !== 'open') return;
+	const r = editsBtn.getBoundingClientRect();
+	Object.assign(pop.style, { top: r.bottom + 4 + 'px', left: Math.max(4, Math.min(r.left, innerWidth - 260)) + 'px' });
+});
+pop.addEventListener('toggle', e => {
+	const open = e.newState === 'open';
+	if (open) { pop.style.left = Math.max(4, Math.min(parseFloat(pop.style.left), innerWidth - pop.offsetWidth - 4)) + 'px'; if (!pop.contains(document.activeElement)) segs.find(b => b.tabIndex === 0)?.focus(); }
+	else { if (pop.contains(document.activeElement) || document.activeElement === editsBtn) focusDoc(); fitBar(); }
+});
+const closeEdits = () => { if (pop.matches(':popover-open')) pop.hidePopover(); };
 $('recent-n').addEventListener('input', e => { if (e.target.value) setFilter({ amount: e.target.value, mode: 'recent' }); });
 // Focusing the number selects it, so typing replaces the old value instead of extending it.
 $('recent-n').addEventListener('focus', e => e.target.select());
 $('recent-n').addEventListener('mousedown', e => { const n = e.target; if (document.activeElement !== n) { e.preventDefault(); n.focus(); n.select(); } });      // a click must not turn the selection into a caret
 $('recent-n').addEventListener('change', e => { e.target.value = app.filter.amount; });
+$('recent-n').addEventListener('keydown', e => {
+	const unit = e.ctrlKey || e.altKey || e.metaKey ? null : { m: 'min', h: 'hour', d: 'day', w: 'week', M: 'month' }[e.key];
+	if (unit) { e.preventDefault(); setFilter({ unit, mode: 'recent' }); }          // 30 then h: the last 30 hours
+	else if (e.key === 'Enter') { e.preventDefault(); closeEdits(); focusDoc(); }
+});
 $('recent-unit').addEventListener('change', e => setFilter({ unit: e.target.value, mode: 'recent' }));
+
+/**
+ * fitBar() - the bar is one row at every width: pick the widest form whose controls all fit.
+ *
+ *   wide   the three choices for Claude's edits stand in the bar (1100 px and wider);
+ *          otherwise they are one button with a popover
+ *   sq1    tighter spacing            sq2   "Eyes: paused" reads "Eyes" (the dashed outline says paused)
+ *   sq3    the shortest Edits face, no kind chip        sq4   the title may shrink to nothing
+ *
+ * The title gives way first, but only down to about fourteen characters: below that the next
+ * form is tried, and only the last one lets the title go under its six.
+ */
+function fitBar() {
+	if (pop.matches(':popover-open')) return;                              // changing its form would close it; fitted again when it closes
+	const t = $('doc-title'), id = $('doc-id');
+	const room = () => bar.scrollWidth <= bar.clientWidth && id.scrollWidth <= id.clientWidth;
+	const good = () => room() && (t.scrollWidth <= t.clientWidth || t.clientWidth >= 110);
+	bar.classList.remove('sq1', 'sq2', 'sq3', 'sq4');
+	const wide = innerWidth >= 1100;
+	bar.classList.toggle('wide', wide); pop.toggleAttribute('popover', !wide);
+	if (wide && good()) return;
+	if (wide) { bar.classList.remove('wide'); pop.setAttribute('popover', ''); }
+	for (const c of ['sq1', 'sq2', 'sq3']) { if (good()) return; bar.classList.add(c); }
+	if (!room()) bar.classList.add('sq4');
+}
+// Not a ResizeObserver on the bar: fitting changes what is in the bar, never its size, and must not call itself.
+addEventListener('resize', fitBar);
+new MutationObserver(fitBar).observe(bar, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['hidden'] });
+document.fonts?.ready.then(fitBar);
 
 // ---------------------------------------------------------------------------------- documents
 
+const palette = new Palette();
+let home = '', recentDocs = [];
+const shownPath = p => tilde(p, home);
+const lsPath = prefix => getJson('/api/ls?path=' + encodeURIComponent(prefix)).then(r => { home = r.home || home; return r; });
+
+/**
+ * A plain text or source file keeps its lines: one fixed-width face, tabs four wide. (The server
+ * wraps each run of lines in a paragraph with white-space: pre-wrap; this sets the face.)
+ */
+const TEXT_STYLE = 'body{font:14px/1.5 ui-monospace,"JetBrains Mono","Cascadia Mono",Menlo,Consolas,monospace;tab-size:4;max-width:none}main,article{max-width:110ch}p{margin:0 0 1.5em}';
+
+/**
+ * openDoc() - open the document at @path (any form the server takes: ~, $HOME, file://, quoted).
+ *
+ * Return: true if it opened. A failure is reported where the path was typed: in the palette,
+ * under the box of the start screen, or else in the ask line; app.openError keeps it.
+ */
 export async function openDoc(path) {
 	let res;
-	try { res = await postJson('/api/open', { path, model: app.settings.model, effort: app.settings.effort }); } catch (err) { toast(err.message, 5000); return false; }
+	try { res = await postJson('/api/open', { path, model: app.settings.model, effort: app.settings.effort }); }
+	catch (err) { await openFailed(path, err.message); return false; }
+	savePlace();
 	app.es?.close(); pointer.stop(); voice.stopSpeaking();
-	app.doc = res.doc; app.turns.clear();
-	$('welcome').hidden = true;
+	app.doc = res.doc; app.turns.clear(); app.openError = null; app.opening = true; place.at = null;
+	$('welcome').hidden = true; startPick.clear();
 	await view.load(res.doc, res.edits);
+	if (res.doc.type === 'text') { const st = view.dom.createElement('style'); st.textContent = TEXT_STYLE; view.dom.head.appendChild(st); }
+	document.body.classList.remove('no-doc');
 	document.title = res.doc.title + ' · Margin';
-	$('doc-title').textContent = res.doc.title; $('doc-title').title = res.doc.path;
+	$('doc-title').textContent = res.doc.title; $('doc-title').title = shownPath(res.doc.path);
 	$('askbar').hidden = false;
 	history.replaceState(null, '', '/?doc=' + encodeURIComponent(res.doc.path));
-	app.filter = normFilter(store.get('filter.' + res.doc.id, { mode: 'all', amount: 30, unit: 'min' }));
+	const f = store.get('filter.' + res.doc.id, { mode: 'all', amount: 30, unit: 'min' });
+	app.filter = normFilter(f); beforeHide = ['all', 'recent'].includes(f.back) ? f.back : 'all';
 	setFilter({});
+	followScheme();
+	restorePlace(); takePlace();
 	postJson(`/api/doc/${res.doc.id}/blocks`, { blocks: view.blockList() }).catch(() => {});
 	app.es = new EventSource(`/api/doc/${res.doc.id}/events`);
 	app.es.onmessage = m => {
@@ -219,73 +407,301 @@ export async function openDoc(path) {
 		if (ev.kind === 'claude') { if (ev.type === 'turn_end') endTurn(ev.turn, ev); else onClaude(ev); }
 		else for (const x of app.extensions) x.onEvent?.(ev);
 	};
-	updateChip();
+	updateChip(); keys.tips(); fitBar();
 	for (const x of app.extensions) x.onDoc?.(res.doc);
+	app.opening = false;
+	if (!palette.open) focusDoc();
 	return true;
 }
-
-async function showWelcome() {
-	app.es?.close(); app.doc = null;
-	$('doc').hidden = true; $('askbar').hidden = true; $('welcome').hidden = false;
-	$('doc-title').textContent = 'No document'; document.title = 'Margin';
-	history.replaceState(null, '', '/');
-	const { docs } = await getJson('/api/recent').catch(() => ({ docs: [] }));
-	const ul = $('recent'); ul.textContent = '';
-	for (const d of docs) {
-		const li = document.createElement('li'), b = document.createElement('button');
-		const t = document.createElement('span'); t.className = 't'; t.textContent = d.title || d.path.split('/').pop();
-		const p = document.createElement('span'); p.className = 'p'; p.textContent = d.path;
-		const n = document.createElement('span'); n.className = 'n'; n.textContent = d.edits ? `${d.edits} edit${d.edits > 1 ? 's' : ''}` : '';
-		b.append(t, n, p); b.addEventListener('click', () => openDoc(d.path)); li.appendChild(b); ul.appendChild(li);
-	}
-	if (!docs.length) ul.innerHTML = '<li class="muted" style="padding:9px 4px">Nothing yet. Open a document above, or run <code>margin file.html</code>.</li>';
-	$('open-path').focus();
+async function openFailed(path, message) {
+	app.openError = { path, message };
+	if (palette.open) palette.note(message, true);
+	else if (!app.doc) await showWelcome();
+	else status(message, 'bad');
 }
+
+/** showWelcome() - the start screen: a path box that completes, and the documents read before. */
+async function showWelcome() {
+	savePlace();
+	app.es?.close(); pointer.stop(); voice.stopSpeaking(); closeEdits();
+	const had = app.doc; app.doc = null; place.at = null;
+	document.body.classList.add('no-doc');
+	$('doc').hidden = true; $('askbar').hidden = true; $('welcome').hidden = false;
+	$('doc-title').textContent = ''; document.title = 'Margin';
+	history.replaceState(null, '', '/');
+	followScheme();
+	if (had) for (const x of app.extensions) x.onClose?.();
+	const box = $('open-path'), err = app.openError; app.openError = null;
+	box.value = err ? err.path : ''; startPick.clear();
+	$('open-error').textContent = err ? err.message : ''; $('open-error').hidden = !err; box.setAttribute('aria-invalid', String(!!err));
+	box.focus(); if (err) box.select();                       // the path stays, selected: typing replaces it, an arrow key edits it
+	if (!home) await lsPath('~').catch(() => {});
+	const { docs } = await getJson('/api/recent').catch(() => ({ docs: [] }));
+	recentDocs = docs;
+	const ul = $('recent'); ul.textContent = '';
+	docs.forEach((d, i) => {
+		const li = document.createElement('li'), b = document.createElement('button');
+		const span = (cls, text) => { const s = document.createElement('span'); s.className = cls; s.textContent = text; return s; };
+		const n = [d.last ? ago(d.last) : '', d.edits ? `${d.edits} edit${d.edits > 1 ? 's' : ''}` : ''].filter(Boolean).join(' · ');
+		const p = span('p', shownPath(d.path)); p.dataset.path = p.title = shownPath(d.path);
+		b.append(span('k', i < 9 ? String(i + 1) : ''), span('t', d.title || d.path.split('/').pop()), span('n', n), p);
+		b.addEventListener('click', () => openDoc(d.path)); li.appendChild(b); ul.appendChild(li);
+	});
+	if (!docs.length) { const li = document.createElement('li'); li.className = 'none'; li.textContent = 'Nothing read yet. Type a path above, or start Margin with one: margin notes.md'; ul.appendChild(li); }
+	$('recent-h').hidden = !docs.length;
+	fitPaths();
+}
+/** fitPaths() - cut each path of the Recent list in the middle so that it fits its row and the file name stays. */
+function fitPaths() {
+	const rows = [...document.querySelectorAll('#recent .p')]; if (!rows.length || !rows[0].clientWidth) return;
+	const probe = document.createElement('span'); probe.className = 'p'; probe.style.cssText = 'position:absolute;visibility:hidden;width:auto'; probe.textContent = '0'.repeat(40);
+	rows[0].parentNode.appendChild(probe); const ch = probe.getBoundingClientRect().width / 40; probe.remove();
+	for (const p of rows) p.textContent = elide(p.dataset.path, Math.max(12, Math.floor(p.clientWidth / ch) - 1));
+}
+new ResizeObserver(fitPaths).observe($('recent'));
+
+// The path box of the start screen completes like a shell; the same mode serves the palette's "open".
+const openMode = extra => pathMode({ ls: lsPath, open: path => openDoc(path), ...extra });
+const startPick = new Picker($('open-path'), $('open-list'));
+startPick.use(openMode({
+	mode: {
+		hint: '',
+		below: () => $('recent').querySelector('button')?.focus(),
+		digit: n => { const d = recentDocs[n - 1]; if (d) openDoc(d.path); return !!d; },
+	},
+}));
+$('open-path').addEventListener('input', () => { $('open-error').hidden = true; $('open-path').setAttribute('aria-invalid', 'false'); });
+$('open-path').addEventListener('keydown', e => { if (e.key === 'Escape' && !$('open-list').hidden) { e.preventDefault(); startPick.clear(); } });
+$('open-path').addEventListener('blur', () => setTimeout(() => { if (document.activeElement !== $('open-path')) startPick.clear(); }, 0));
 $('open-form').addEventListener('submit', e => { e.preventDefault(); const p = $('open-path').value.trim(); if (p) openDoc(p); });
-$('home').addEventListener('click', showWelcome);
+// Up and Down walk the Recent list; Up on its first row is the path box again.
+$('recent').addEventListener('keydown', e => {
+	const rows = [...$('recent').querySelectorAll('button')], i = rows.indexOf(document.activeElement);
+	const d = { ArrowDown: 1, j: 1, ArrowUp: -1, k: -1 }[e.key]; if (!d || i < 0 || e.ctrlKey || e.altKey || e.metaKey) return;
+	e.preventDefault();
+	if (i + d < 0) $('open-path').focus(); else rows[Math.min(rows.length - 1, i + d)].focus();
+});
+
+/** The three palettes: documents (o), headings (g), commands (: or Ctrl+K). */
+function paletteOpen() {
+	palette.show(openMode({
+		empty: false,
+		recent: () => recentDocs.filter(d => d.path !== app.doc?.path).map(d => ({ title: d.title || d.path.split('/').pop(), path: d.path, shown: elide(shownPath(d.path), 48) })),
+		open: async path => { if (await openDoc(path)) palette.close(); },
+	}));
+	getJson('/api/recent').then(r => { recentDocs = r.docs; if (palette.open && !palette.input.value) palette.refresh(); }).catch(() => {});
+	if (!home) lsPath('~').catch(() => {});
+}
+function paletteHeadings() {
+	const heads = view.blocks.filter(b => /^h[1-6]$/.test(b.tag) && view.rectOf(b.id)?.height);
+	if (!heads.length) { status('This document has no headings.', '', 3000); return; }
+	// The section in view: the last heading above the reading line.
+	const line = view.win.innerHeight * READ_AT; let here = heads[0];
+	for (const h of heads) { if (view.rectOf(h.id).top <= line) here = h; else break; }
+	const min = Math.min(...heads.map(h => +h.tag[1]));
+	const item = (h, at) => ({ label: '  '.repeat(+h.tag[1] - min) + h.text, at: at?.map(i => i + 2 * (+h.tag[1] - min)), current: !at && h === here, run: () => { mark(h.id); const r = view.rectOf(h.id); view.win.scrollBy({ top: r.top - 60, behavior: glide() }); focusDoc(); } });
+	palette.show({
+		prompt: 'go to', placeholder: 'heading', hint: `${heads.length} headings · Enter goes there · Esc closes`,
+		items: q => (q.trim() ? rank(q, heads, h => h.text, 200).map(r => item(r.item, r.at)) : heads.map(h => item(h))),
+	});
+}
+function paletteCommands() {
+	const cmds = keys.table.filter(k => k.run && k.palette !== false && (k.doc === false || app.doc)).map(k => ({ label: k.label, key: k.shown || k.keys[0], run: () => k.run() }));
+	if (app.doc) cmds.push({ label: 'Close the document', run: showWelcome });
+	palette.show({
+		prompt: ':', placeholder: 'command', hint: 'Enter runs · Esc closes',
+		items: q => (q.trim() ? rank(q, cmds, c => c.label, 200).map(r => ({ ...r.item, at: r.at })) : cmds),
+	});
+}
+// The keys go back to the document when the palette closes, unless what it ran took them (the ask box, a dialog, the list of keys).
+palette.onClose = () => setTimeout(() => { if (!document.querySelector('dialog[open]') && !keys.sheetOpen && !document.activeElement?.matches('input, textarea, select')) focusDoc(); }, 0);
+// With a document open the Margin button offers another one; without, it is the start screen already.
+$('home').addEventListener('click', () => { if (app.doc) paletteOpen(); else $('open-path').focus(); });
 
 // ---------------------------------------------------------------------------------- keys
 
 // A checkbox, radio button or button takes no text: single-key shortcuts still work after clicking one.
 const isTyping = e => { const t = e.target; return !!(t?.closest?.('input:not([type=checkbox],[type=radio],[type=button],[type=range]), textarea, select, [contenteditable=""], [contenteditable="true"], .xterm, dialog')); };
+
+/**
+ * pageBy() - one page down (@dir 1) or up (-1): 85 % of the height, so two lines carry over.
+ * A press while the last one still glides adds to where that one was going.
+ */
+let pageTo = null, pageAt = 0;
+function pageBy(dir) {
+	const w = view.win, max = view.dom.documentElement.scrollHeight - w.innerHeight, now = performance.now();
+	const from = pageTo != null && now - pageAt < 500 ? pageTo : w.scrollY;
+	pageTo = Math.max(0, Math.min(max, from + dir * w.innerHeight * 0.85)); pageAt = now;
+	w.scrollTo({ top: pageTo, behavior: glide() });
+	place.moved = now;
+	for (const x of app.extensions) x.onManualScroll?.();
+}
+/** mark() - make block @id the marked passage, as a click on it does. */
+function mark(id) { place.moved = performance.now(); view.clicked = { id, t: Date.now() }; marking = { id, until: performance.now() + 1500 }; view.setFocus(id, 'click'); updateChip(); }
+/** moveMark() - j and k: the mark goes to the next (@d 1) or previous passage; from off screen it starts on the reading line. */
+function moveMark(d) {
+	const h = view.win.innerHeight, box = b => view.rectOf(b.id);
+	const cur = view.focus && view.byId.get(view.focus.id), r = cur && box(cur);
+	let to = null;
+	if (r?.height && r.bottom > 0 && r.top < h) { for (let i = view.blocks.indexOf(cur) + d; view.blocks[i]; i += d) if (box(view.blocks[i])?.height) { to = view.blocks[i]; break; } }
+	else to = view.blockAtY(h * READ_AT) || view.pickFocus(null)?.block;
+	if (!to) return;
+	mark(to.id); view.reveal(to.id, { smooth: !calm() });
+}
+/** gotoEdit() - n and N: bring the next (@d 1) or previous shown edit into view and mark its passage. */
+let editAt = null;
+function gotoEdit(d) {
+	if (view.nextEdit) { view.nextEdit(d); return; }
+	const all = [...view.edits.values()].filter(r => r.el?.isConnected && r.el.getClientRects().length).sort((x, y) => (x.el.compareDocumentPosition(y.el) & 4 ? -1 : 1));
+	if (!all.length) { status(view.edits.size ? 'All edits are hidden.' : 'No edits in this document yet.', '', 3000); return; }
+	const h = view.win.innerHeight, top = r => r.el.getBoundingClientRect().top;
+	let i = all.findIndex(r => r.edit.id === editAt);
+	if (i >= 0 && (top(all[i]) < 0 || top(all[i]) > h)) i = -1;                    // the reader moved on: go by the reading line
+	const to = i >= 0 ? all[i + d] : d > 0 ? all.find(r => top(r) > h * READ_AT) : all.findLast(r => top(r) < h * READ_AT);
+	if (!to) { status(d > 0 ? 'No edit further down.' : 'No edit further up.', '', 3000); return; }
+	editAt = to.edit.id;
+	if (view.byId.has(to.target)) mark(to.target);
+	view.reveal(editAt, { smooth: !calm() });
+}
+/** removeMarked() - x: remove the edit n or N went to last, or else the newest shown edit of the marked passage. */
+function removeMarked() {
+	const shown = r => r?.el?.isConnected && r.el.getClientRects().length;
+	let rec = shown(view.edits.get(editAt)) && view.edits.get(editAt).target === view.focus?.id ? view.edits.get(editAt) : null;
+	if (!rec && view.focus) for (const r of view.edits.values()) if (r.target === view.focus.id && shown(r) && (!rec || r.edit.t >= rec.edit.t)) rec = r;
+	if (!rec) { status('No edit at the marked passage.', '', 3000); return; }
+	(app.removeEdit || removeEdit)(rec.edit.id);
+}
+function undoRemove() { if (app.undoRemove) app.undoRemove(); else status('Nothing to undo.', '', 3000); }
+
+const PRESSED_BY_SPACE = 'button, a[href], summary, [role=tab], [role=option]';
 const talk = voice.bindTalkKey({
-	isTyping,
-	onTap: () => view.win.scrollBy({ top: view.win.innerHeight * 0.85, behavior: 'smooth' }),
+	isTyping: e => isTyping(e) || !!e.target.closest?.(PRESSED_BY_SPACE),
+	onTap: (dir = 1) => pageBy(dir),
 	onText: text => ask(text, { spoken: true }),
 	onStart: () => { app.talkFocus = view.pickFocus(app.gaze); },
 });
+// Speech goes on only while this window has the keyboard: a held Space must not keep recording into another window.
+const lostWindow = () => setTimeout(() => { if (!document.hasFocus() || document.hidden) talk.cancel(); }, 0);
+addEventListener('blur', lostWindow); document.addEventListener('visibilitychange', lostWindow);
+
+const press = id => () => { const b = $(id); if (!b.hidden && !b.disabled) b.click(); };
+/** The key table (keys.js). Its order is the order of the "?" sheet. */
+const keys = new Keys([
+	{ keys: ['/'], when: 'reading', label: 'Ask about the marked passage', at: '#ask-input', run: () => { front('doc'); $('ask-input').focus(); } },
+	{ keys: ['Enter'], when: 'field', label: 'In the ask box: ask', at: '#ask-send' },
+	{ keys: ['Shift+Enter'], when: 'field', label: 'In the ask box: ask for a deeper answer', at: '#ask-deep' },
+	{ keys: ['Up'], when: 'field', label: 'In the ask box: earlier questions' },
+	{ keys: ['Esc'], when: 'reading', label: 'Leave a box; then stop the pointer, the answer, the voice', at: '#ask-stop' },
+	{ keys: [], shown: 'hold Space', when: 'reading', label: 'Talk; release to ask (needs a speech key)' },
+	{ keys: ['Space', 'PageDown'], when: 'reading', label: 'Page down', repeat: true, run: () => pageBy(1), palette: false },
+	{ keys: ['Shift+Space', 'PageUp', 'b'], when: 'reading', label: 'Page up', repeat: true, run: () => pageBy(-1), palette: false },
+	{ keys: ['j'], when: 'reading', label: 'Mark the next passage', repeat: true, run: () => moveMark(1), palette: false },
+	{ keys: ['k'], when: 'reading', label: 'Mark the passage before', repeat: true, run: () => moveMark(-1), palette: false },
+	{ keys: ['g'], when: 'reading', label: 'Go to a heading', run: paletteHeadings },
+	{ keys: ['o'], when: 'reading', label: 'Open a document', doc: false, at: '#home', run: () => (app.doc ? paletteOpen() : $('open-path').focus()) },
+	{ keys: [':', 'Ctrl+k'], shown: ':, Ctrl+K', when: 'reading', label: 'Run a command by name', doc: false, run: paletteCommands, palette: false },
+	{ keys: ['h'], when: 'reading', label: 'Hide all edits, or show them as before', at: '#edits-group [data-mode="none"]', run: hideAll },
+	{ keys: ['l'], when: 'reading', label: 'Hide the edits of the last … (type the number; m h d w M set the unit)', at: '#edits-group [data-mode="recent"], #recent-n, #recent-unit', run: hideLast },
+	{ keys: ['n'], when: 'reading', label: 'Go to the next edit', repeat: true, run: () => gotoEdit(1) },
+	{ keys: ['N'], when: 'reading', label: 'Go to the edit before', repeat: true, run: () => gotoEdit(-1) },
+	{ keys: ['x'], when: 'reading', label: 'Remove the edit at the marked passage', run: removeMarked },
+	{ keys: ['u'], when: 'reading', label: 'Undo the last removal', run: undoRemove },
+	{ keys: ['a'], when: 'reading', label: 'Read answers aloud: on or off', at: '#audio', run: press('audio') },
+	{ keys: ['e'], when: 'reading', label: 'Eye tracking: on or off', at: '#eyes', run: press('eyes') },
+	{ keys: ['c'], when: 'reading', label: 'Calibrate the eye tracking (while it is on)', at: '#eyes-cal', run: press('eyes-cal') },
+	{ keys: ['w'], when: 'reading', label: 'Workspace: open or close', at: '#side-toggle', run: () => toggleSide() },
+	{ keys: ['['], when: 'reading', label: 'Workspace: the tab before', run: () => stepPane(-1) },
+	{ keys: [']'], when: 'reading', label: 'Workspace: the next tab', run: () => stepPane(1) },
+	{ keys: ['Alt+Right'], when: 'always', label: 'Keys to the Workspace', at: '#one-strip.to-side', run: () => focusSide() },
+	{ keys: ['Alt+Left'], when: 'always', label: 'Keys back to the document', at: '#one-strip.to-doc', run: () => { front('doc'); focusDoc(); } },
+	{ keys: ['Alt+Shift+Left'], when: 'always', label: 'Divider: 5 % less for the document', repeat: true, run: () => nudgeSplit(-5), palette: false },
+	{ keys: ['Alt+Shift+Right'], when: 'always', label: 'Divider: 5 % more for the document', at: '#split', repeat: true, run: () => nudgeSplit(5), palette: false },
+	{ keys: [','], when: 'reading', label: 'Settings', doc: false, at: '#settings', run: () => openSettings() },
+	{ keys: ['?'], when: 'reading', label: 'This list of keys', doc: false, run: () => keys.sheet() },
+]);
+app.keys = keys;
+// A click in the document closes the list of keys too (the frame's pointer events do not reach this page).
+const shutSheet = () => keys.sheet(false);
+keys.onSheet = on => {
+	if (on) view.dom?.addEventListener('pointerdown', shutSheet, true);
+	else { view.dom?.removeEventListener('pointerdown', shutSheet, true); focusDoc(); }
+};
+
+function onEscape(e) {
+	const a = e.view === window ? document.activeElement : null;
+	if (pop.matches(':popover-open')) { closeEdits(); return; }
+	// In a box of the bar or the ask line, Esc only leaves the box; the next Esc is the one that stops things.
+	if (a?.matches('input, select') && a.closest('#bar, #edits-pop, #askbar')) { focusDoc(); return; }
+	if (!app.doc) return;
+	if (pointer.busy) pointer.stop();
+	else if (!$('ask-stop').hidden) stop();
+	else if (voice.playing) voice.stopSpeaking();
+	else if (a?.closest('#bar, #askbar, #one-strip')) focusDoc();
+}
+/** onKey() - keys of the page and, passed on by doc.js, of the document's frame. */
 function onKey(e) {
 	if (e.type === 'keyup') { talk.keyup(e); return; }
-	if (!app.doc) return;
-	if (talk.keydown(e)) return;
-	if (e.key === 'Escape') {
-		if (pointer.busy) pointer.stop();
-		else if (!$('ask-stop').hidden) stop();
-		else if (voice.playing) voice.stopSpeaking();
-		else if (document.activeElement === $('ask-input')) $('ask-input').blur();
-		return;
-	}
-	if (isTyping(e) || e.ctrlKey || e.metaKey || e.altKey) return;
-	const w = view.win, page = w.innerHeight * 0.85;
-	const scroll = { ArrowDown: 60, ArrowUp: -60, PageDown: page, PageUp: -page }[e.key];
-	if (e.key === '/') { e.preventDefault(); $('ask-input').focus(); }
-	else if (e.key === 'h') setFilter({ mode: app.filter.mode === 'none' ? 'all' : 'none' });
-	else if (e.key === 'ArrowRight' && pointer.busy) pointer.skip();
+	if (keys.sheetKey(e) || e.isComposing) return;
+	if (keys.take(e, 'always', !!app.doc)) return;
+	if (app.doc && talk.keydown(e)) return;
+	if (e.key === 'Escape') { onEscape(e); return; }
+	if (isTyping(e)) return;
+	if (e.code === 'Space' && e.target.closest?.(PRESSED_BY_SPACE)) return;          // Space on a control that has the keyboard presses it
+	if (keys.take(e, 'reading', !!app.doc)) return;
+	if (!app.doc || e.ctrlKey || e.metaKey || e.altKey) return;
+	const w = view.win;
+	const scroll = { ArrowDown: 60, ArrowUp: -60 }[e.key];
+	if (e.key === 'ArrowRight' && pointer.busy) pointer.skip();
 	else if (scroll && e.view === window) { e.preventDefault(); w.scrollBy({ top: scroll }); for (const x of app.extensions) x.onManualScroll?.(); }
 	else if ((e.key === 'Home' || e.key === 'End') && e.view === window) { e.preventDefault(); w.scrollTo({ top: e.key === 'Home' ? 0 : view.dom.documentElement.scrollHeight }); }
 	else for (const x of app.extensions) x.onKey?.(e);
 }
 document.addEventListener('keydown', onKey);
 document.addEventListener('keyup', onKey);
+// Before anything in the page sees the key: the keys that work everywhere (also in the editor and
+// the terminal of the Workspace), and the shell's editing keys in the one-line boxes.
+addEventListener('keydown', e => {
+	if (keys.sheetKey(e)) { e.stopPropagation(); return; }
+	if (e.isComposing) return;
+	if (keys.take(e, 'always', !!app.doc)) { e.stopPropagation(); return; }
+	const t = e.target;
+	if (t.matches?.('input')) { if (readline(e)) e.stopPropagation(); }
+	// Ctrl+W closes an application window. In a box that takes text it must never do that; what it does there is the box's affair.
+	if (e.ctrlKey && !e.altKey && !e.metaKey && e.key.toLowerCase() === 'w' && isTyping(e) && !t.closest('.xterm')) e.preventDefault();
+}, true);
+// A button pressed with the pointer does not keep the keyboard: Space would press it again instead of paging.
+document.addEventListener('click', e => {
+	const b = e.detail > 0 && e.target.closest?.('#bar button, #askbar button, #one-strip');
+	if (b && document.activeElement === b) focusDoc();
+});
 
 async function stop() { try { await postJson(`/api/doc/${app.doc.id}/stop`, {}); } catch { /* nothing to stop */ } }
 $('ask-stop').addEventListener('click', stop);
-$('ask-send').addEventListener('click', () => { const v = $('ask-input').value; $('ask-input').value = ''; ask(v); });
-$('ask-deep').addEventListener('click', () => { const v = $('ask-input').value; $('ask-input').value = ''; ask(v || 'Explain this in depth, step by step, with a worked example.', { deep: true }); });
+
+/** The ask line. Enter asks and gives the keys back to the document; Up brings earlier questions back. */
+const asked = store.get('asked', []); let askedAt = asked.length;
+function sendAsk(deep) {
+	const box = $('ask-input'), v = box.value.trim();
+	box.value = '';
+	if (v) { if (asked.at(-1) !== v) { asked.push(v); if (asked.length > 50) asked.shift(); store.set('asked', asked); } }
+	askedAt = asked.length;
+	ask(v || (deep ? 'Explain this in depth, step by step, with a worked example.' : ''), { deep });
+	focusDoc();
+}
+$('ask-send').addEventListener('click', () => sendAsk(false));
+$('ask-deep').addEventListener('click', () => sendAsk(true));
 $('ask-input').addEventListener('keydown', e => {
-	if (e.key === 'Enter') { e.preventDefault(); const v = e.target.value; e.target.value = ''; ask(v, { deep: e.shiftKey }); }
+	const box = e.target, k = e.key, ctrl = e.ctrlKey && !e.altKey && !e.metaKey, plain = !e.ctrlKey && !e.altKey && !e.metaKey;
+	if (k === 'Enter' && !e.isComposing) { e.preventDefault(); sendAsk(e.shiftKey); return; }
+	const d = (plain && k === 'ArrowUp') || (ctrl && k === 'p') ? -1 : (plain && k === 'ArrowDown') || (ctrl && k === 'n') ? 1 : 0;
+	if (!d) return;
+	e.preventDefault();                                   // also keeps Ctrl+N and Ctrl+P from opening a window or the print dialog
+	// Only an empty box, or one still showing a recalled question, walks the history: typed text is never replaced.
+	if (box.value && box.value !== asked[askedAt]) return;
+	const to = askedAt + d; if (to < 0 || to > asked.length) return;
+	askedAt = to; box.value = asked[to] ?? ''; box.setSelectionRange(box.value.length, box.value.length);
 });
-$('focus-chip').addEventListener('click', () => { const f = view.pickFocus(app.gaze); if (f) view.reveal(f.block.id); });
+$('focus-chip').addEventListener('click', () => { const f = view.pickFocus(app.gaze); if (f) view.reveal(f.block.id, { smooth: !calm() }); });
 
 // ---------------------------------------------------------------------------------- toggles
 
@@ -323,41 +739,171 @@ function setSide(on) {
 }
 app.setSide = setSide;
 $('side-toggle').addEventListener('click', () => setSide(!app.sideOpen));
+// ---------------------------------------------------------------------------------- layout
+
+/**
+ * Where the Workspace stands follows the size of the window, not a setting (a tiling window
+ * manager resizes the window all the time):
+ *
+ *   data-dock="right"    1100 px and wider: beside the document, a vertical divider
+ *   data-dock="bottom"   narrower, 700 px and higher: under the document, a horizontal divider
+ *   data-dock="one"      narrower and lower: one of the two at a time; data-front names it, a
+ *                        thin strip names the other
+ */
+const stage = $('stage'), strip = $('one-strip'), split = $('split');
+const DOCK = { right: { key: 'docWidth', prop: '--doc-w', min: 25, max: 80, start: 56 }, bottom: { key: 'docHeight', prop: '--pane-h', min: 20, max: 75, start: 45 } };
+let booted = false;
+/** front() - in the one-at-a-time layout, show the document ('doc') or the Workspace ('side'). */
+function front(which) {
+	if (stage.dataset.dock !== 'one' || !app.sideOpen) { delete stage.dataset.front; paintStrip(); return; }
+	const was = stage.dataset.front;
+	stage.dataset.front = which; paintStrip();
+	if (was !== which) for (const x of app.extensions) x.onLayout?.();
+}
+function paintStrip() {
+	const one = stage.dataset.dock === 'one' && app.sideOpen, side = stage.dataset.front === 'side';
+	strip.hidden = !one; if (!one) return;
+	const tab = document.querySelector('#side-tabs [aria-selected="true"]')?.firstChild?.textContent || '';
+	strip.className = side ? 'to-doc' : 'to-side';
+	strip.textContent = side ? `Document: ${app.doc?.title || ''}` : `Workspace${tab ? ': ' + tab : ''}`;
+	strip.title = side ? 'Show the document' : 'Show the Workspace';
+	keys.tips();
+}
+strip.addEventListener('click', () => { if (stage.dataset.front === 'side') { front('doc'); focusDoc(); } else focusSide(); });
+function layout() {
+	const dock = innerWidth >= 1100 ? 'right' : innerHeight >= 700 ? 'bottom' : 'one', was = stage.dataset.dock;
+	stage.dataset.dock = dock;
+	if (dock !== 'one') delete stage.dataset.front;
+	else if (app.sideOpen && !stage.dataset.front) stage.dataset.front = $('side').contains(document.activeElement) ? 'side' : 'doc';      // whichever has the keyboard stays in view
+	paintStrip(); splitAria();
+	if (was !== dock) for (const x of app.extensions) x.onLayout?.();
+}
+new ResizeObserver(layout).observe(stage);
+// setSide() adds and removes the class "split". Opening the Workspace on purpose brings it to the
+// front; one that opens by itself while a document loads stays behind its strip.
+let wasOpen = false;
+new MutationObserver(() => {
+	const open = stage.classList.contains('split'); if (open === wasOpen) return; wasOpen = open;
+	if (stage.dataset.dock === 'one') { if (open) stage.dataset.front = booted && !app.opening ? 'side' : 'doc'; else delete stage.dataset.front; }
+	paintStrip(); splitAria();
+}).observe(stage, { attributes: true, attributeFilter: ['class'] });
+new MutationObserver(paintStrip).observe($('side-tabs'), { subtree: true, attributes: true, attributeFilter: ['aria-selected'] });
+
+/** toggleSide() - the Workspace button and the w key. In the one-at-a-time layout a Workspace that is open but behind comes to the front. */
+function toggleSide() {
+	if (stage.dataset.dock === 'one' && app.sideOpen && stage.dataset.front !== 'side') { front('side'); return; }
+	setSide(!app.sideOpen);
+	if (!app.sideOpen) focusDoc();
+}
+// Before the listener above: the one case in which the button does not open or close.
+$('side-toggle').addEventListener('click', e => { if (stage.dataset.dock === 'one' && app.sideOpen && stage.dataset.front !== 'side') { e.stopImmediatePropagation(); front('side'); } }, true);
+/** stepPane() - [ and ]: the tab before or after the one shown; opens the Workspace if it is closed. */
+function stepPane(d) {
+	const ids = [...panes.keys()]; if (!ids.length) return;
+	const i = ids.indexOf(app.pane);
+	app.showPane(app.sideOpen && i >= 0 ? ids[(i + d + ids.length) % ids.length] : ids[Math.max(0, i)]);
+	front('side');
+}
+/** focusSide() - Alt+Right: the keys go to the Workspace, to where they were there last. */
+let sideLast = null;
+$('side').addEventListener('focusin', e => { sideLast = e.target; });
+function focusSide() {
+	if (!app.sideOpen) setSide(true);
+	if (!app.sideOpen) return;
+	front('side');
+	const pane = document.querySelector('#side-body > .pane.on');
+	const t = (sideLast?.isConnected && sideLast.offsetParent && $('side').contains(sideLast) ? sideLast : null)
+		|| pane?.querySelector('.xterm-helper-textarea, textarea, input:not([type=hidden]), [contenteditable="true"], [tabindex]:not([tabindex="-1"])')
+		|| document.querySelector('#side-tabs [aria-selected="true"]');
+	t?.focus();
+}
+
+/** The divider: dragged, or moved 5 % at a time with Alt+Shift+Left and Alt+Shift+Right. Each layout keeps its own size. */
+function splitAria() {
+	const d = DOCK[stage.dataset.dock];
+	split.setAttribute('aria-orientation', stage.dataset.dock === 'bottom' ? 'horizontal' : 'vertical');
+	if (!d) return;
+	const v = parseFloat(stage.style.getPropertyValue(d.prop)) || d.start;
+	// The value read out is the document's share in both layouts; under the document, the stored size is the Workspace's.
+	split.setAttribute('aria-valuenow', String(Math.round(stage.dataset.dock === 'bottom' ? 100 - v : v)));
+	split.setAttribute('aria-valuemin', String(stage.dataset.dock === 'bottom' ? 100 - d.max : d.min)); split.setAttribute('aria-valuemax', String(stage.dataset.dock === 'bottom' ? 100 - d.min : d.max));
+}
+function setSplit(pct) {
+	const d = DOCK[stage.dataset.dock]; if (!d) return;
+	const v = Math.min(d.max, Math.max(d.min, pct)).toFixed(1) + '%';
+	stage.style.setProperty(d.prop, v); store.set(d.key, v); splitAria();
+}
+/** nudgeSplit() - give the document @by percent more (or, negative, less) of the window. */
+function nudgeSplit(by) {
+	const d = DOCK[stage.dataset.dock]; if (!d || !app.sideOpen) return;
+	const v = parseFloat(stage.style.getPropertyValue(d.prop)) || d.start;
+	setSplit(stage.dataset.dock === 'bottom' ? v - by : v + by);
+	for (const x of app.extensions) x.onLayout?.();
+}
 {
-	const split = $('split'); let drag = false;
-	const w0 = store.get('docWidth', null); if (w0) $('stage').style.setProperty('--doc-w', w0);
+	let drag = false;
+	for (const d of Object.values(DOCK)) { const v = store.get(d.key, null); if (v) stage.style.setProperty(d.prop, v); }
 	split.addEventListener('pointerdown', e => { drag = true; split.classList.add('drag'); split.setPointerCapture(e.pointerId); $('doc').style.pointerEvents = 'none'; });
-	split.addEventListener('pointermove', e => { if (!drag) return; const pct = Math.min(80, Math.max(25, (e.clientX / innerWidth) * 100)).toFixed(1) + '%'; $('stage').style.setProperty('--doc-w', pct); store.set('docWidth', pct); });
+	split.addEventListener('pointermove', e => {
+		if (!drag) return;
+		const r = stage.getBoundingClientRect();
+		if (stage.dataset.dock === 'bottom') setSplit(100 - ((e.clientY - r.top) / r.height) * 100); else setSplit(((e.clientX - r.left) / r.width) * 100);
+	});
 	const end = () => { if (!drag) return; drag = false; split.classList.remove('drag'); $('doc').style.pointerEvents = ''; for (const x of app.extensions) x.onLayout?.(); };
 	split.addEventListener('pointerup', end); split.addEventListener('pointercancel', end);
 }
 
-$('settings').addEventListener('click', () => {
+function openSettings() {
 	$('set-model').value = app.settings.model; $('set-effort').value = app.settings.effort; $('set-scroll').value = app.settings.eyeScroll; $('set-gazedot').checked = !!app.settings.gazeDot;
-	$('settings-dlg').showModal();
-});
+	$('settings-dlg').returnValue = ''; $('settings-dlg').showModal();
+}
+$('settings').addEventListener('click', openSettings);
+$('set-cancel').addEventListener('click', () => $('settings-dlg').close(''));
+// Only "Done" saves: Esc and Cancel leave the settings as they were.
 $('settings-dlg').addEventListener('close', () => {
-	Object.assign(app.settings, { model: $('set-model').value, effort: $('set-effort').value, eyeScroll: $('set-scroll').value, gazeDot: $('set-gazedot').checked });
-	store.set('settings', app.settings);
-	for (const x of app.extensions) x.onSettings?.(app.settings);
+	if ($('settings-dlg').returnValue === 'save') {
+		Object.assign(app.settings, { model: $('set-model').value, effort: $('set-effort').value, eyeScroll: $('set-scroll').value, gazeDot: $('set-gazedot').checked });
+		store.set('settings', app.settings);
+		for (const x of app.extensions) x.onSettings?.(app.settings);
+	}
+	focusDoc();
 });
 
 // ---------------------------------------------------------------------------------- boot
 
-async function boot() {
-	// The document opens first; the sign-in and speech checks arrive while it is already on screen.
+/**
+ * checkStatus() - ask the server whether Claude Code is signed in and whether speech is set up.
+ * The start screen says so only when something needs doing; speech being absent needs nothing
+ * done, so it only stops the ask line from offering it.
+ */
+function checkStatus() {
 	const lines = $('status-lines');
-	const line = (cls, text) => { const p = document.createElement('div'); p.className = cls; p.textContent = text; lines.appendChild(p); };
-	const ready = getJson('/api/status').then(st => {
-		line(st.claude.loggedIn ? 'ok' : 'bad', st.claude.loggedIn ? `Claude Code: signed in${st.claude.subscriptionType ? ` (${st.claude.subscriptionType})` : ''}.` : `Claude Code: ${st.claude.error || 'not signed in. Run `claude` once and sign in.'}`);
-		line(st.voice ? 'ok' : 'muted', st.voice ? 'Speech: Voxtral key found. Audio is off until you turn it on.' : 'Speech: no Mistral key. Typing works; talking and audio are disabled.');
+	const line = (cls, text) => {
+		lines.textContent = '';
+		const p = document.createElement('div'); p.className = cls; p.textContent = text;
+		const again = document.createElement('button'); again.type = 'button'; again.className = 'ghost'; again.textContent = 'Check again';
+		again.addEventListener('click', () => { lines.textContent = 'Checking …'; app.statusReady = checkStatus(); });
+		p.appendChild(again); lines.appendChild(p);
+	};
+	return getJson('/api/status').then(st => {
+		lines.textContent = '';
+		if (!st.claude.loggedIn) line('bad', `Claude Code: ${st.claude.error || 'not signed in'}. Run claude in a terminal and sign in.`);
 		voice.available = !!st.voice;
+		$('ask-input').placeholder = 'Ask about the marked passage…  / to type' + (st.voice ? ', hold Space to talk' : '');
 		$('set-account').textContent = st.claude.loggedIn ? 'Answers come from the Claude account signed into Claude Code on this machine.' : 'Claude Code is not signed in.';
 		app.server = st;
 		if (!st.claude.loggedIn && app.doc) status(`Claude Code: ${st.claude.error || 'not signed in'}`, 'bad');
 		if (store.get('audio', false) && voice.available) { $('audio').setAttribute('aria-pressed', 'true'); voice.setAudio(true); }
 		for (const x of app.extensions) x.onStatus?.(st);
 	}).catch(() => line('bad', 'The Margin server is not answering.'));
+}
+
+// Back from the terminal where the reader signed in: look again without being asked.
+addEventListener('focus', () => { if (!app.doc && $('status-lines').firstChild) app.statusReady = checkStatus(); });
+
+async function boot() {
+	// The document opens first; the sign-in and speech checks arrive while it is already on screen.
+	const ready = checkStatus();
 	app.statusReady = ready;
 	const plugins = await getJson('/api/plugins').then(r => r.plugins.map(n => '/plugins/' + n)).catch(() => []);          // the reader's own, from <config>/plugins/
 	for (const mod of ['/gaze/index.js', '/workspace.js', ...plugins]) {
@@ -369,8 +915,10 @@ async function boot() {
 		}
 	}
 	const doc = new URLSearchParams(location.search).get('doc');
-	if (!(doc && await openDoc(doc))) await showWelcome();
+	if (!doc) await showWelcome(); else await openDoc(doc);                 // a path that does not open leaves the start screen, with the reason under the box
 	if (app.doc && store.get('side', false) && panes.size) setSide(true);
+	booted = true;
+	keys.watchTips($('bar'), $('askbar'));
 	document.documentElement.dataset.ready = '1';
 }
 boot();

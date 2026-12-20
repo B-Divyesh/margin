@@ -100,7 +100,7 @@ test('"Hide last N" hides only edits newer than N units; the number and unit are
 
 	await r.page.click('#edits-group .seg button[data-mode="recent"]');          // default: last 30 min
 	assert.deepEqual(await shown(), ['2h', '3d', '40d']);
-	assert.equal(await r.ev(() => document.getElementById('edit-count').textContent), '3 of 4 shown');
+	assert.equal(await r.ev(() => document.getElementById('edit-count').textContent), '1 of 4 hidden');
 
 	// first use: a plain click selects the number; later the field already has focus, so select all like a person would
 	let used = false;
