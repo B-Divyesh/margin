@@ -1,6 +1,6 @@
 # Margin
 
-    Date:          2026-12-19
+    Date:          2026-12-20
     Source files:  src/*.rs (server), web/ (user interface), test/ (tests)
     Platform:      Linux, a Chromium-based browser, the Claude Code command line tool
 
@@ -224,7 +224,7 @@ chosen there is photographed once per question and sent with it. Nothing is capt
 | Step | Command run by the server |
 |------|---------------------------|
 | The chosen window, by its identifier | `grim -T <stableId> -` |
-| If that fails and the window is on a workspace that is shown | `grim -s 1 -g "X,Y WxH" -` (the rectangle of the window) |
+| If that fails and the window is on a workspace that is shown | `grim -s 1 -g "X,Y WxH" -`: the rectangle of the window, with whatever covers it there |
 | If the window is on a workspace that is not shown | Nothing. The page says that no picture was sent. The whole screen is never sent in its place. |
 
 The program is the first word of `screen.command`. Each argument is passed as such; no shell
