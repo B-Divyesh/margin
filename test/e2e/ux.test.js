@@ -730,7 +730,9 @@ test('the Workspace goes beside the document when wide, under it when narrow and
 	// beside the Workspace the row is short: the focus chip gives way first, the chips after it keep their text
 	const full = seen['1900x1020'], tight = seen['1100x800'];
 	assert.ok(tight.focusW < full.focusW - 20 && tight.focusW > 0, `the focus chip is shorter (${full.focusW} -> ${tight.focusW} px)`);
-	assert.ok(tight.extrasW > full.extrasW - 20, `the chips kept their width (${full.extrasW} -> ${tight.extrasW} px)`);
+	assert.ok(tight.extrasW > full.extrasW - 1, `the chips kept their width (${full.extrasW} -> ${tight.extrasW} px)`);
+	await size(1100, 800);
+	assert.deepEqual(await r.ev(() => [...document.querySelectorAll('#ask-extras .ask-x .lab')].filter(l => l.scrollWidth > l.clientWidth).map(l => l.textContent)), [], 'no chip is cut short while the focus chip can still give way');
 	// under the document: the divider is horizontal and moves by key and by mouse
 	await size(944, 1020);
 	let s = await stageOf();

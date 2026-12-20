@@ -168,10 +168,12 @@ body.no-doc #stage{grid-template:minmax(0,1fr)/minmax(0,1fr) !important}
 #ask-row>*{flex:0 0 auto}
 /* What gives way in a narrow row: the focus chip first (it shortens, and goes under 420 px), then the
    chips of #ask-extras (each shortens to an ellipsis, then they scroll out of the row). The box for the
-   question keeps twelve characters inside its padding at every width. */
+   question keeps twelve characters inside its padding at every width.
+   "First" needs the focus chip's shrink factor to be far above the chips': flex shares the shortage in
+   proportion, and with 100 to 3 the chips lost 4 px of 219, enough to cut "1-7" to "1…". */
 #ask-input{flex:1 0 calc(12ch + 4px);min-width:calc(12ch + 4px);border:0;background:none;padding:4px 2px}
 #ask-input:focus{outline:none}
-#focus-chip{flex:0 100 auto;min-width:8ch;max-width:28ch;background:var(--accent-bg);border-color:transparent;color:var(--accent)}
+#focus-chip{flex:0 1000000 auto;min-width:8ch;max-width:28ch;background:var(--accent-bg);border-color:transparent;color:var(--accent)}
 #focus-chip:empty,#ask-extras:empty,#ask-send:disabled{display:none}
 #ask-status{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;color:var(--mute)}
 #ask-status.listening{color:var(--on-accent);background:var(--accent);border-radius:999px;padding:1px 10px}
