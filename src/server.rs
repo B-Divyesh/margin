@@ -144,6 +144,13 @@ pub fn percent_encode(s: &str) -> String {
     }
     o
 }
+/// unescape() - drop the backslashes a shell puts before blanks and other characters.
+fn unescape(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    let mut it = s.chars();
+    while let Some(c) = it.next() { if c == '\\' { if let Some(n) = it.next() { o.push(n); } } else { o.push(c); } }
+    o
+}
 fn percent_encode_path(s: &str) -> String {
     s.split('/').map(percent_encode).collect::<Vec<_>>().join("/")
 }
@@ -260,11 +267,17 @@ fn route(ctx: &Arc<Ctx>, req: Request) -> Result<Response, Response> {
             Response::json(200, &json!({ "claude": claude::auth_status(), "voice": voice::available(), "eyes": eyes_dir().is_some(), "version": env!("CARGO_PKG_VERSION"),
                 "config": { "claude": { "model": c["claude"]["model"], "effort": c["claude"]["effort"] }, "editor": c["editor"] } }))
         }
+        // What the path box offers for the text typed so far: {home, dir, entries: [{name, dir}], more}.
+        ("GET", ["api", "ls"]) => Response::json(200, &crate::util::list_dir(req.query("path").unwrap_or(""))),
         ("GET", ["api", "recent"]) => Response::json(200, &json!({ "docs": store::recent_docs(20) })),
         ("POST", ["api", "open"]) => {
             let b = req.json()?;
             let p = b["path"].as_str().filter(|p| !p.is_empty()).ok_or_else(|| fail(400, "path required"))?;
-            let doc = store::open_doc(&crate::util::expand(p)).map_err(|e| fail(404, format!("Cannot open {p}: {e}")))?;
+            let p = p.trim();
+            let mut file = crate::util::normalise_path(p);
+            if !file.exists() && p.contains('\\') { file = crate::util::normalise_path(&unescape(p)); }      // pasted from a shell: My\ Notes
+            crate::util::check_openable(&file).map_err(|e| fail(if e == "no such file" { 404 } else { 415 }, format!("Cannot open {p}: {e}")))?;
+            let doc = store::open_doc(&file).map_err(|e| fail(404, format!("Cannot open {p}: {e}")))?;
             let edits: Vec<Value> = store::list_edits(&doc.id).into_iter().filter(|e| e["removed"] != true).collect();
             if config()["claude"]["prewarm"] != false {
                 let (model, effort) = (b["model"].as_str().filter(|m| ok_model(m)), b["effort"].as_str().filter(|e| ok_effort(e)));
@@ -413,5 +426,6 @@ mod tests {
         assert_eq!(percent_encode_path("/a b/c"), "/a%20b/c");
         assert!(ok_model("claude-fable-5-2") && ok_model("opus[1m]") && ok_model("") && !ok_model("--flag x") && !ok_model("a;b"));
         assert!(ok_effort("low") && ok_effort("") && !ok_effort("LOW"));
+        assert_eq!(unescape(r"/a/My\ Notes/b\(1\).md"), "/a/My Notes/b(1).md");
     }
 }
