@@ -1071,6 +1071,62 @@ test('the start screen: Margin and Settings in the bar, and a path box that comp
 	} finally { await page.close(); }
 });
 
+test('Enter and Tab pressed before the list has caught up with the typing wait for it: what was typed is opened, not an entry of the older list', async () => {
+	const s = await Reader.open(browser, server, null);
+	const page = s.page;
+	// a slow listing (a home on the network, a large directory): the answers of the server are held back until let go
+	let hold = false; const held = [];
+	const letGo = () => { hold = false; for (const q of held.splice(0)) q.continue(); };
+	await page.setRequestInterception(true);
+	page.on('request', q => { if (hold && new URL(q.url()).pathname === '/api/ls') held.push(q); else q.continue(); });
+	const state = () => page.evaluate(() => [window.__margin.doc?.name || null, !!window.__margin.opening, document.activeElement.value]);
+	try {
+		const listed = () => page.waitForFunction(() => [...document.querySelectorAll('#open-list li .l')].some(l => l.textContent === 'plain.txt') && document.querySelectorAll('#open-list li').length > 5, { timeout: 4000 });
+		await page.keyboard.type('~/notes/');
+		await listed();
+		assert.equal((await startList(page)).selected, 'deep/', 'the list of the directory, its first entry selected');
+		// Tab right after two letters: it completes those letters, not the entry that is selected in the list still on screen
+		hold = true;
+		await page.keyboard.type('pl');
+		await page.keyboard.press('Tab');
+		await sleep(250);
+		assert.deepEqual([(await startList(page)).value, (await startList(page)).selected, held.length > 0], ['~/notes/pl', 'deep/', true], 'the list is still the old one; nothing is filled in from it');
+		letGo();
+		await page.waitForFunction(() => document.getElementById('open-path').value === '~/notes/plain.txt', { timeout: 4000 });
+		// Enter right after the last letter of a path
+		await page.keyboard.down('Control'); await page.keyboard.press('a'); await page.keyboard.press('k'); await page.keyboard.up('Control');
+		await page.keyboard.type('~/notes/');
+		await listed();
+		hold = true;
+		await page.keyboard.type('plain.txt');
+		await page.keyboard.press('Enter');
+		await sleep(300);
+		assert.deepEqual(await state(), [null, false, '~/notes/plain.txt'], 'nothing is opened from the list of a moment ago, and the typed path stays');
+		letGo();
+		await page.waitForFunction(() => window.__margin.doc?.name === 'plain.txt' && !window.__margin.opening, { timeout: 6000 });
+		// the same in the palette, where the list of a moment ago is the documents read before
+		await page.keyboard.press('o');
+		await page.waitForFunction(() => document.getElementById('palette').open && document.querySelectorAll('#pal-list li').length > 0);
+		const before = await page.$eval('#pal-list li[aria-selected="true"] .l', e => e.textContent);
+		hold = true;
+		await page.keyboard.type('~/notes/main.p');
+		await page.keyboard.press('Enter');
+		await page.keyboard.type('y');                       // the reader types on before the list is there: that Enter counts for nothing
+		await sleep(300);
+		assert.deepEqual(await state(), ['plain.txt', false, '~/notes/main.py'], `"${before}" of the older list is not opened`);
+		letGo();
+		await page.waitForFunction(() => document.querySelector('#pal-list li[aria-selected="true"] .l')?.textContent === 'main.py', { timeout: 4000 });
+		await sleep(200);
+		assert.deepEqual(await state(), ['plain.txt', false, '~/notes/main.py'], 'the Enter before the last letter opened nothing');
+		hold = true;
+		await page.keyboard.press('Backspace'); await page.keyboard.type('y');
+		await page.keyboard.press('Enter');
+		letGo();
+		await page.waitForFunction(() => window.__margin.doc?.name === 'main.py' && !window.__margin.opening && !document.getElementById('palette').open, { timeout: 6000 });
+		assert.deepEqual(s.errors, []);
+	} finally { await page.close(); }
+});
+
 test('a path that cannot be opened is said under the box: the path stays, selected, and nothing else on the screen moves', async () => {
 	const s = await Reader.open(browser, server, null);
 	const page = s.page;

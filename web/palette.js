@@ -45,7 +45,20 @@ export class Picker {
 	clear() { this.seq++; this.items = []; this.#draw(); }
 
 	/** refresh() - ask the mode for the items that fit what is typed and draw them. A slower, older answer never replaces a newer one. */
-	async refresh() {
+	refresh() { return (this.fresh = this.#refresh()); }
+	/**
+	 * #fits() - do @act once the list is the one for the text in the box now.
+	 *
+	 * A listing takes a moment (the path mode asks the server). Until it is there the list on screen belongs to
+	 * an earlier text: Enter pressed right after the last letter of a path ran the entry of a directory on the
+	 * way to it, and the typed path was gone. Enter and Tab wait for the list they are meant for. If the reader
+	 * types on in that moment, the key counts for nothing.
+	 */
+	#fits(act) {
+		const text = this.input.value, mode = this.mode;
+		Promise.resolve(this.fresh).then(() => { if (mode === this.mode && text === this.input.value) act(); });
+	}
+	async #refresh() {
 		const mode = this.mode, seq = ++this.seq; if (!mode) return;
 		let items;
 		try { items = await mode.items(this.input.value, this); } catch (e) { items = [{ label: String(e.message || e), dead: true }]; }
@@ -101,12 +114,14 @@ export class Picker {
 		else if (plain && k === 'Tab' && !e.shiftKey) {
 			if (!this.input.value && !live) return;                      // nothing to complete: Tab moves on as usual
 			e.preventDefault();
-			const it = this.items[this.sel]; const fill = mode.tab ? mode.tab(this.input.value, this.items, it) : it?.fill;
-			if (fill != null && fill !== this.input.value) this.set(fill);
+			this.#fits(() => {
+				const it = this.items[this.sel]; const fill = mode.tab ? mode.tab(this.input.value, this.items, it) : it?.fill;
+				if (fill != null && fill !== this.input.value) this.set(fill);
+			});
 		}
 		else if (plain && k === 'Enter') {
 			e.preventDefault();
-			if (live && this.sel >= 0) this.run(this.sel); else mode.enter?.(this.input.value, this);
+			this.#fits(() => { if (this.items.some(it => !it.dead) && this.sel >= 0) this.run(this.sel); else mode.enter?.(this.input.value, this); });
 		}
 		else if (plain && /^[1-9]$/.test(k) && !this.input.value && mode.digit?.(+k)) e.preventDefault();
 		else if (ctrl && k === 'g') { e.preventDefault(); this.cancel?.(); }          // Emacs: C-g quits
