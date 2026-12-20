@@ -136,15 +136,23 @@ async function lookError(ms = 2500) {
 
 test('moving the window to another tile needs no new calibration: the estimate follows', async () => {
 	const tgt = await docY(P, 2);
+	// This test measures the estimate over 2.5 s at a time. The passage lies below the reading line, where the page may
+	// follow by itself; a glide in the middle of a measurement shows up as an error of the estimate (1 run in 8). Scrolling
+	// by gaze is therefore held for the measurement, the way a pane holds it.
+	let a, b, stored; const s0 = await scrolled();
+	await r.ev(() => window.__margin.eyes.holds.add('test'));
+	try {
 	await mode({ type: 'text', x: 420, docY: tgt.y });
 	await sleep(600);
-	const stored = await r.ev(() => localStorage.getItem('margin.gazecal2').length);
-	const a = await lookError();
+	stored = await r.ev(() => localStorage.getItem('margin.gazecal2').length);
+	a = await lookError();
 	// the tile moves 580 px left and 200 px up; the page is not told, it asks every few seconds
 	await r.ev(() => { window.__sim.win = { x: 20, y: 40 }; });
 	await r.page.waitForFunction(() => window.__margin.eyes.G.geo.ox === 20 && window.__margin.eyes.G.geo.oy === 40, { timeout: 8000 });
 	await sleep(700);
-	const b = await lookError();
+	b = await lookError();
+	} finally { await r.ev(() => window.__margin.eyes.holds.delete('test')); }
+	assert.equal(await scrolled(), s0, 'the page was not moved by gaze during the measurement');
 	console.log(`  [sim 3-D] window at 600,240: estimate off by ${(a.x - a.want.x).toFixed(0)} px sideways, ${(a.y - a.want.y).toFixed(0)} px vertically; after the move to 20,40 (580 px left, 200 px up): ${(b.x - b.want.x).toFixed(0)} px, ${(b.y - b.want.y).toFixed(0)} px`);
 	for (const q of [a, b]) { assert.ok(q.n > 12, `${q.n} estimates`); assert.ok(Math.abs(q.x - q.want.x) < 230 && Math.abs(q.y - q.want.y) < 200, `estimate ${q.x.toFixed(0)},${q.y.toFixed(0)}; the reader looks at ${q.want.x.toFixed(0)},${q.want.y.toFixed(0)}`); }
 	assert.equal(await r.ev(() => !!document.getElementById('calib')), false, 'no calibration screen');
