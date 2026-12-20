@@ -141,7 +141,6 @@ test('a new gloss shows its answer; it is a button that keeps the author\'s colo
 	g = await gloss();
 	assert.deepEqual([g.open, g.expanded, g.def.shown], [false, 'false', false], 'a click closes it');
 	assert.equal(await para(p => p.innerText), pristine.text, 'closed, the paragraph reads as the author wrote it');
-	await sleep(100);
 	assert.equal(g.tip, '"a short definition of the term"', 'the pointer on a closed gloss shows the meaning');
 	assert.equal((await active(r))?.cls || '', '', 'a click with the mouse does not leave the keyboard on the gloss');
 
@@ -210,7 +209,8 @@ test('the remove control is a 24 px target that shows under the marker and on ke
 	await r.click('.mg-note', 0); await r.away();
 	assert.equal(await r.view(v => v.editAtFocus()), first.id);
 	assert.deepEqual([await opacity(r, X, 0), await opacity(r, X, 1)], [1, 0]);
-	await sleep(260);                                                          // the marker glides to its place in 0.18 s
+	// the marker glides to its place in 0.18 s
+	await r.frame().waitForFunction(() => { const m = document.getElementById('mg-focus').getBoundingClientRect(), n = document.querySelector('.mg-note').getBoundingClientRect(); return Math.abs(m.top - n.top) < 1 && Math.abs(m.height - n.height) < 1; }, { timeout: 3000 });
 	const mark = await r.rect('#mg-focus'), box = await r.rect('.mg-note', 0);
 	assert.ok(Math.abs(mark.y - box.y) < 1 && Math.abs(mark.h - box.h) < 1 && mark.x < box.x, 'the marker stands beside the note that was clicked');
 	// keyboard focus shows it too
@@ -326,6 +326,53 @@ test('a rewrite is a ruled block with a label, and "original" shows the author\'
 	assert.deepEqual(r.errors, []);
 });
 
+test('an edit that is still being written is not removed: the hook behind x refuses it and says how to stop it', async () => {
+	const r = await open('sample.html');
+	await ask(r, 2, 'first question');
+	const first = (await r.edits())[0].id;
+	await r.click(P, 2);
+	await r.ask('a slow answer', { wait: false });                          // about 3 s of writing
+	await r.frame().waitForFunction(() => (document.querySelector('.mg-note.mg-live .mg-body')?.textContent.length || 0) > 60, { timeout: 8000 });
+	const live = await r.doc(() => document.querySelector('.mg-note.mg-live').dataset.edit);
+	assert.equal(await r.doc(() => !!document.querySelector('.mg-note.mg-live .mg-x')), false, 'an edit that is being written has no remove control');
+	assert.equal(await r.view(v => v.editAtFocus()), live, 'the edit under the marker is the one being written, not the note before it');
+	assert.equal(await r.ev(() => window.__margin.removeEdit()), false, 'the hook removes nothing');
+	assert.deepEqual(await toast(r), { on: true, text: 'This edit is still being written. Esc stops it.', button: null });
+	assert.equal(await r.view((v, id) => v.remove(id), live), null, 'nor does the view');
+	assert.deepEqual((await r.edits()).map(e => e.id), [first, live], 'both notes stand');
+	assert.equal(await r.doc(() => !!document.querySelector('.mg-note.mg-live')), true, 'and the answer is still being written');
+	// the answer goes on to its end, on the page and into the store
+	await r.page.waitForFunction(() => (window.__margin.turnsDone || 0) > 1, { timeout: 20e3 });
+	const done = (await r.edits()).find(e => e.id === live);
+	assert.equal(done.shown, true); assert.match(done.text, /^This note arrives slowly/);
+	await r.page.waitForFunction(id => fetch(`/api/doc/${id}/edits`).then(x => x.json()).then(j => j.edits.length === 2), {}, r.docId);
+	assert.deepEqual(r.stored().map(e => [e.id, e.removed === true, e.content.length > 600]), [[first, false, false], [live, false, true]], 'the whole answer is stored once');
+	// finished, it is removed like any other edit
+	assert.equal(await r.ev(() => window.__margin.removeEdit()), true);
+	assert.deepEqual((await r.edits()).map(e => e.id), [first]);
+	assert.deepEqual(await toast(r), { on: true, text: 'Edit removed.', button: 'Undo (u)' });
+	assert.deepEqual(r.errors, []);
+});
+
+test('the original of a rewritten list item is struck through; a note of Claude\'s on that item is not', async () => {
+	const r = await open('sample.html');
+	const LI = 'main ul > li[data-mg]';
+	await r.click(LI, 0); await r.ask('why is this so');
+	await r.click(LI, 0); await r.ask('rewrite this simpler');
+	await r.click('.mg-orig-btn');
+	const s = await r.doc(sel => {
+		const li = document.querySelector(sel), note = li.querySelector(':scope > .mg-note'), a = li.getBoundingClientRect(), b = note.getBoundingClientRect();
+		return { original: { shown: li.getClientRects().length > 0, struck: getComputedStyle(li).textDecorationLine }, rewrite: li.nextElementSibling.className.split(' ').slice(0, 2).join(' '),
+			note: { shown: note.getClientRects().length > 0, display: getComputedStyle(note).display, inside: b.top >= a.top && b.bottom <= a.bottom + 0.5 && b.left >= a.left, wide: b.width > a.width * 0.9 } };
+	}, LI);
+	assert.deepEqual(s.original, { shown: true, struck: 'line-through' }, 'the author\'s item shows struck through');
+	assert.equal(s.rewrite, 'mg mg-rewrite', 'above the rewrite');
+	// The line through a block is drawn across every block inside it, and a child cannot switch it off; it is not
+	// drawn across an inline block. So this is what keeps the line off Claude's words.
+	assert.deepEqual(s.note, { shown: true, display: 'inline-block', inside: true, wide: true }, 'the note stands in the item at full width, outside the line that strikes the author\'s words');
+	assert.deepEqual(r.errors, []);
+});
+
 test('every block edit says who wrote it and when, run in with its first line and in the page\'s own face', async () => {
 	const r = await open('sample.html');
 	await oneOfEach(r);
@@ -422,6 +469,22 @@ for (const [name, file, scheme, tone] of [['a light page', 'sample.html', 'light
 		await r.shot(`edits-${tone}-${file.replace('.html', '')}`);
 	});
 }
+
+test('a page whose background is a picture or a gradient is judged by the colour of its text', async () => {
+	const body = '<main><h1>A gradient</h1><p>The weighted sum is z = w1*x1 + w2*x2 + b. Each weight states how much one input matters.</p><p>A second paragraph, long enough to be a block of its own.</p></main>';
+	for (const [name, style, tone] of [['dark gradient', 'body{background:linear-gradient(#101020,#202040);color:#e0e0e0}', 'dark'], ['light gradient', 'body{background:linear-gradient(#ffffff,#e8e8f0);color:#222222}', 'light']]) {
+		const file = path.join(server.dir, `${++seq}-gradient.html`);
+		fs.writeFileSync(file, `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>${name}</title><style>${style}</style></head><body>${body}</body></html>`);
+		const r = await Reader.open(browser, server, file);
+		opened.push(r);
+		assert.equal(await r.doc(() => getComputedStyle(document.body).backgroundColor), 'rgba(0, 0, 0, 0)', 'the page paints no colour that could be measured');
+		assert.equal(await r.ev(() => window.__margin.view.tone), tone, `a ${name} with ${tone === 'dark' ? 'light' : 'dark'} text measures ${tone}`);
+		await ask(r, 1, 'why is this so');
+		const note = await r.doc(() => { const cs = getComputedStyle(document.querySelector('.mg-note')); return { ink: cs.color, ground: cs.backgroundColor }; });
+		assert.deepEqual(note, { ink: css(PALETTE[tone].ink), ground: css(PALETTE[tone].bg) }, `Claude writes in the ${tone} palette`);
+		assert.deepEqual(r.errors, []);
+	}
+});
 
 test('the palette follows the page when the desktop scheme changes under a page that allows both', async () => {
 	const r = await open('nocolor.html', { scheme: 'light' });
@@ -618,13 +681,13 @@ test('with "reduce motion" set, the view jumps instead of gliding, the pointer a
 		await r.click(P, 6);
 		await r.ask('animate how it forms');
 		const scene = () => r.doc(() => { const s = document.querySelector('.mg-scene'); return { n: s.querySelector('.n').textContent, play: s.querySelector('.ctl button:nth-child(2)').textContent }; });
-		await sleep(2700);
 		if (calm) {
+			await sleep(2700);                                                     // longer than its first step takes when it plays
 			assert.deepEqual(await scene(), { n: '1 / 3', play: 'Play' }, 'the explainer did not start by itself');
 			await r.click('.mg-scene .ctl button:nth-child(2)');
 			await r.frame().waitForFunction(() => document.querySelector('.mg-scene .n').textContent !== '1 / 3', { timeout: 5000 });
 			assert.equal((await scene()).n, '2 / 3', 'Play starts it');
-		} else assert.notEqual((await scene()).n, '1 / 3', 'the explainer started by itself');
+		} else await r.frame().waitForFunction(() => document.querySelector('.mg-scene .n').textContent !== '1 / 3', { timeout: 8000 });      // the explainer started by itself
 		assert.deepEqual(r.errors, []);
 		await r.page.close();
 	}

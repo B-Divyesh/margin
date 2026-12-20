@@ -54,6 +54,9 @@ const KEYBOARD = { preventScroll: true, focusVisible: true };
 // The label of an edit (.mg-by) floats at the start of the edit, so it costs no line. It is set smaller than
 // the text; a zero-width space at the size of the text (.72 x 1.3889 = 1) gives the float the line box of the
 // first line, so label and text share a baseline in any face and at any line height.
+//
+// An original that is shown is struck through. A note of Claude's on a list item stands inside that item; it is
+// laid out there as an inline block, because a line through a block is not drawn across an inline block inside it.
 const STYLE = `
 :root{${vars(PALETTE.light)}}
 :root[data-mg-tone="dark"]{${vars(PALETTE.dark)}}
@@ -91,6 +94,8 @@ li>.mg-note,dd>.mg-note{margin:8px 0 6px}
 .mg:focus-visible,.mg-x:focus-visible,.mg-btn:focus-visible,.mg-tick:focus-visible{outline:2px solid var(--mg-accent);outline-offset:2px}
 .mg-off:not(.mg-gloss),.mg-replaced:not(.mg-orig){display:none !important}
 .mg-replaced.mg-orig{text-decoration:line-through;text-decoration-color:var(--mg-accent);text-decoration-thickness:1px;opacity:.8}
+.mg-replaced.mg-orig>:is(.mg-note,.mg-draw,.mg-scene,.mg-run){display:inline-block;box-sizing:border-box;width:100%;vertical-align:top}
+.mg-replaced.mg-orig>.mg-run{display:inline-flex}
 .mg-gloss.mg-off{border:0;cursor:auto}
 .mg-gloss.mg-off::before,.mg-gloss.mg-off+.mg-def{display:none}
 #mg-focus{position:absolute;width:2px;border-radius:1px;background:var(--mg-mark);opacity:.9;pointer-events:none;z-index:9;transition:top .18s ease,height .18s ease,left .18s ease,opacity .3s}
@@ -394,7 +399,8 @@ export class DocView {
 
 	/**
 	 * editAtFocus() - the edit under the focus marker: the one the reader clicked or came to with
-	 * nextEdit(), else the newest edit that shows on the passage in focus.
+	 * nextEdit(), else the newest edit that shows on the passage in focus. An answer that is still
+	 * being written counts as the newest, so that a "remove" key does not take the edit before it.
 	 *
 	 * Return: its id, or null. It is the edit whose remove control shows, and the one a "remove" key takes.
 	 */
@@ -402,7 +408,7 @@ export class DocView {
 		const f = this.focus; if (!f) return null;
 		if (f.edit && this.#shown(this.edits.get(f.edit))) return f.edit;
 		let best = null;
-		for (const r of this.edits.values()) if (r.target === f.id && this.#shown(r) && (!best || r.edit.t >= best.edit.t)) best = r;
+		for (const r of this.edits.values()) if (r.target === f.id && (r.writing || this.#shown(r)) && (!best || r.edit.t >= best.edit.t)) best = r;
 		return best ? best.edit.id : null;
 	}
 	#markCurrent() {
@@ -596,7 +602,7 @@ export class DocView {
 		let el = null, body = null;
 		const tag = edit.tag === 'rewrite' && !where.block.el.matches(TEXTUAL) ? 'note' : edit.tag;      // code and tables are explained, not replaced
 		const fresh = !!edit.live || restored;                                // written or put back while the reader watches
-		const rec = { edit: { ...edit, tag }, el: null, target: where?.block.id, off: false, old: false, open: fresh };
+		const rec = { edit: { ...edit, tag }, el: null, target: where?.block.id, off: false, old: false, open: fresh, writing: true };
 		// The answer to a question shows where it is written, whatever the filter hides at that moment.
 		if (fresh && where) this.peek.add(where.block.id);
 		if (tag === 'note' || tag === 'ask') {
@@ -635,6 +641,7 @@ export class DocView {
 				rec.edit.content = content;
 				const ok = this.#finish(rec, body, where);
 				if (!ok) { el?.remove(); this.edits.delete(edit.id); return null; }
+				rec.writing = false;
 				if (el) this.#controls(rec, el);
 				this.refreshFilter();
 				return rec.edit;
@@ -719,9 +726,14 @@ export class DocView {
 
 	flash(editId) { const el = this.edits.get(editId)?.el; if (el) { el.classList.remove('mg-flash'); void el.offsetWidth; el.classList.add('mg-flash'); } }
 
-	/** remove() - take an edit out of the document. Return: the edit as it was, so that it can be put back, or null. */
+	/**
+	 * remove() - take an edit out of the document.
+	 * An edit that is still being written stays: its answer would go on into nothing and be stored all the same.
+	 *
+	 * Return: the edit as it was, so that it can be put back, or null.
+	 */
 	remove(editId) {
-		const rec = this.edits.get(editId); if (!rec) return null;
+		const rec = this.edits.get(editId); if (!rec || rec.writing) return null;
 		if (rec.def) { const p = rec.el.parentNode; rec.def.remove(); rec.el.replaceWith(...rec.el.childNodes); p?.normalize(); }      // the author's words, whole again
 		else rec.el?.remove();
 		this.edits.delete(editId);

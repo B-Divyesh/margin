@@ -180,10 +180,14 @@ const removed = [];
  * removeEdit() - take an edit out of the document and offer to undo it.
  * @editId: the edit; left out, the edit under the focus marker.
  *
+ * An edit that is still being written is not removed: Esc stops its answer.
+ *
  * Return: true if an edit was removed.
  */
 async function removeEdit(editId = view.editAtFocus()) {
-	const doc = app.doc?.id, edit = doc && view.remove(editId);
+	const doc = app.doc?.id;
+	if (doc && view.edits.get(editId)?.writing) { toast('This edit is still being written. Esc stops it.'); return false; }
+	const edit = doc && view.remove(editId);
 	if (!edit) return false;
 	removed.push({ doc, edit });
 	refreshCounts();
