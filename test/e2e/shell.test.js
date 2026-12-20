@@ -183,8 +183,10 @@ test('a terminal that runs a command keeps the server until the command ends', a
 	assert.equal((await post(server, `/api/doc/${id}/term`, { cols: 80, rows: 24 })).status, 200);
 	await sleep(400);                                    // the shell prints its prompt
 	assert.equal((await post(server, `/api/doc/${id}/term/in`, { data: 'sleep 6\n' })).status, 200);
+	// the window closes once the command runs: a child of the shell, which is a child of the server
+	const runs = () => spawnSync('sh', ['-c', `for p in $(pgrep -P ${server.proc.pid}); do pgrep -P $p -x sleep; done`], { encoding: 'utf8' }).stdout.trim() !== '';
+	assert.ok(await until(runs, 5000) >= 0, 'the shell started the command');
 	const t0 = Date.now();
-	await sleep(300);
 	await r.page.close();
 	assert.ok(await until(async () => (await server.pages()).length === 0, 2000) >= 0);
 	await sleep(3600);
