@@ -173,7 +173,9 @@ export class DocView {
 			const a = t.closest?.('a[href]');
 			if (a) {
 				const href = a.getAttribute('href');
-				if (/^(https?:|mailto:)/i.test(href)) { e.preventDefault(); window.open(a.href, '_blank', 'noopener'); return; }
+				// A web link opens in the reader's default browser, through the server: Margin's own browser instance is not for browsing.
+				if (/^https?:/i.test(href)) { e.preventDefault(); fetch('/api/external', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url: a.href }) }).then(r => r.ok || window.open(a.href, '_blank', 'noopener'), () => {}); return; }
+				if (/^mailto:/i.test(href)) { e.preventDefault(); window.open(a.href, '_blank', 'noopener'); return; }
 				if (!href.startsWith('#')) {
 					e.preventDefault();
 					const u = new URL(a.href);

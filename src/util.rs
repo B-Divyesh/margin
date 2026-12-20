@@ -115,7 +115,7 @@ fn default_config() -> Value {
         // Remote hosts: whether ssh host aliases may be named in what Claude is told.
         "remote": { "shareHosts": false },
         // Screen capture command for the opt-in "look at my screen" plugin. Must write a PNG to stdout.
-        "screen": { "command": "grim -" }
+        "screen": { "command": "grim -s 1 -" }
     })
 }
 

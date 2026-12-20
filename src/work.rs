@@ -574,6 +574,8 @@ impl Work {
     pub fn shutdown(&self) {
         for s in self.spaces.lock().unwrap().values() { if let Some(t) = s.term.lock().unwrap().take() { t.close(); } }
     }
+    /// busy() - true while some terminal runs a command in the foreground; the server does not stop under it.
+    pub fn busy(&self) -> bool { self.spaces.lock().unwrap().values().any(|s| s.term.lock().unwrap().as_ref().is_some_and(|t| t.alive() && t.busy())) }
 
     /// map() - ask Claude once which code each passage refers to, the flow, and the usual commands.
     /// The answer is checked against the project (files must exist, lines are clamped), stored

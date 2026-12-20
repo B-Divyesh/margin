@@ -63,6 +63,8 @@ impl Term {
         unsafe { libc::ioctl(self.master.as_raw_fd(), libc::TIOCSWINSZ, &ws) };
     }
     pub fn alive(&self) -> bool { matches!(self.child.lock().unwrap().try_wait(), Ok(None)) }
+    /// busy() - true while a command started from the shell holds the terminal (its foreground process group is not the shell's).
+    pub fn busy(&self) -> bool { let fg = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) }; fg > 0 && fg != self.child.lock().unwrap().id() as i32 }
     /// close() - hang up the shell and everything it started, then make sure it is gone.
     pub fn close(&self) {
         let mut c = self.child.lock().unwrap();

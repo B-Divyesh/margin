@@ -226,6 +226,7 @@ export async function openDoc(path) {
 
 async function showWelcome() {
 	app.es?.close(); app.doc = null;
+	app.es = new EventSource('/api/events');      // one stream per page, here too: its end tells the server that the window closed
 	$('doc').hidden = true; $('askbar').hidden = true; $('welcome').hidden = false;
 	$('doc-title').textContent = 'No document'; document.title = 'Margin';
 	history.replaceState(null, '', '/');
