@@ -30,6 +30,7 @@ export const LEARN = {
 	turnStep: 8,           // head-turn cells: degrees
 	refitMin: 12, refitEvery: 4, refitGain: 0.9,   // rule 2: anchors needed; new anchors between attempts; adopt at 10 % less error
 	weight: 3,             // an anchor frame weighs this many calibration frames
+	ratioMs: 600e3,        // clicks older than this say nothing about the present state
 	sigmaPow: 1.2,         // the error grows with distance as Z to this power (fitted in simulation)
 	maxFrames: 1500,       // calibration frames kept; the oldest session goes first
 };
@@ -106,7 +107,7 @@ export class Gaze {
 	/**
 	 * confidence() - how far an estimate from this frame can be trusted, 0..1: the product of
 	 *   pose     the head inside the postures the fit has seen (soft edge)
-	 *   anchors  recent clicks agree with the estimates (median of the last five residuals; 0 at 2.5 calibration errors)
+	 *   anchors  recent clicks agree with the estimates (the last six within ten minutes; 0 when five of them miss by 2.5 calibration errors)
 	 *   screen   few recent estimates far off the screen to the sides or above (0 at a quarter of them)
 	 *   face     the face large enough in the picture
 	 *   eyes     the lids open enough (rec.open: opening relative to the reader's usual)
@@ -114,8 +115,14 @@ export class Gaze {
 	 */
 	confidence(rec, Z) {
 		const f = { pose: 1, anchors: 1, screen: 1, face: 1, eyes: 1 }, env = this.env, hd = head(rec.e);
-		if (env) f.pose = soft(Math.log(Z), env.z[0], env.z[1], 0.10, 0.60) * soft(hd.turn, env.turn[0], env.turn[1], 2, 7) * soft(hd.nod, env.nod[0], env.nod[1], 2, 7);
-		if (this.ratios.length >= 3) f.anchors = clamp((2.5 - median(this.ratios.slice(-5))) / 1.5, 0, 1);
+		// How far past the postures seen the fit can be trusted depends on how much it has seen: after a head-movement
+		// phase the error grows slowly outside (1.4 times at 8 degrees past), without one it doubles within 6 degrees.
+		const edge = (v, r) => soft(v, r[0], r[1], clamp((r[1] - r[0]) ** 2 / 16, 2, 10), 5);
+		if (env) f.pose = soft(Math.log(Z), env.z[0], env.z[1], 0.25, 0.60) * edge(hd.turn, env.turn) * edge(hd.nod, env.nod);
+		// One click in five is made without looking (assumed). The second smallest of six residuals stays small unless five of
+		// them are large: 0.16 % of the time by chance at that rate, always when the estimates are really off.
+		const rs = this.ratios.filter(q => rec.t - q.t < LEARN.ratioMs).slice(-6).map(q => q.r).sort((a, b) => a - b);
+		if (rs.length >= 5) f.anchors = clamp((2.5 - rs[1]) / 1.5, 0, 1);
 		if (this.outside.length >= 20) f.screen = clamp(1 - (this.outside.reduce((a, o) => a + o.out, 0) / this.outside.length - 0.05) / 0.20, 0, 1);
 		if (rec.size && rec.e.face > 1e-4) { const px = rec.e.face * rec.size[1], ok = Gate.minFace(rec.size); f.face = clamp((px - 0.75 * ok) / (0.25 * ok), 0, 1); }
 		if (rec.open != null) f.eyes = clamp((rec.open - 0.5) / 0.2, 0, 1);
@@ -163,7 +170,7 @@ export class Gaze {
 		const raw = fr.map(r => Fan.apply(m, r.e)), ex = median(raw.map(q => q.x)), ey = median(raw.map(q => q.y)), Z = median(raw.map(q => q.Z));
 		const d = Math.hypot(ex + Z * this.off[0] - x, ey + Z * this.off[1] - y), sg = this.sigma(Z), e1 = Math.hypot(sg.x, sg.y);
 		const gate = Math.min(LEARN.gatePx, Math.max(LEARN.gateMin, LEARN.gateErr * e1));
-		this.ratios.push(Math.min(4, d / e1)); if (this.ratios.length > 12) this.ratios.shift();
+		this.ratios.push({ r: Math.min(4, d / e1), t: fr[fr.length - 1].t }); if (this.ratios.length > 12) this.ratios.shift();
 		if (d > gate) return { used: false, why: 'far', d, gate };
 		this.off[0] += LEARN.alpha * ((x - ex) / Z - this.off[0]); this.off[1] += LEARN.alpha * ((y - ey) / Z - this.off[1]);
 		const e = {}; for (const k of E_KEYS) e[k] = median(fr.map(r => r.e[k]));

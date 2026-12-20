@@ -8,6 +8,7 @@
  *   window.__sim.sit({dist, dx, dy, yaw, pitch, roll}, ms)     change posture
  *   window.__sim.blinks(n)                                      blink n times
  *   window.__sim.win = {x, y}                                   where the window is on the screen
+ *   window.__sim.noise(k)                                       landmark noise, 1 = as the simulator assumes
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -26,19 +27,21 @@ export async function installSim(page, o = {}) {
 	await page.evaluate(`(() => { ${sim3dSource()}
 		const SCR = { wCm: ${SCREEN.mmW / 10}, hCm: ${SCREEN.mmH / 10}, wPx: ${SCREEN.w}, hPx: ${SCREEN.h}, camAboveCm: 0.8 };
 		const body = makeSim(makePerson(${o.person || 5}), { screen: SCR, captureW: 640, captureH: 480, noiseSeed: 3 }), rng = makeRng(99);
-		const sim = window.__sim = { body, mode: { type: 'calib' }, win: ${JSON.stringify(o.win || { x: 320, y: 140 })}, target: null, since: 0, stopped: 0, started: 0, trace: [], frames: 0,
-			seat: { dist: 60, dx: 0, dy: 0, yaw: 0, pitch: 0, roll: 0 }, from: null, goal: null, tGoal: 0, durGoal: 1, prompt: '', tPrompt: 0, acted: '' };
+		const sim = window.__sim = { body, mode: { type: 'calib' }, win: ${JSON.stringify(o.win || { x: 600, y: 240 })}, target: null, since: 0, stopped: 0, started: 0, trace: [], frames: 0,
+			seat: { dist: 60, dx: 0, dy: 0, yaw: 0, pitch: 0, roll: 0 }, base: { dist: 60, dx: 0, dy: 0, yaw: 0, pitch: 0, roll: 0 }, from: null, goal: null, tGoal: 0, durGoal: 1, prompt: '', tPrompt: 0, acted: '' };
 		const frameEl = document.getElementById('doc'), KEYS = ['dist', 'dx', 'dy', 'yaw', 'pitch', 'roll'];
 		const MOVES = { in: { dist: -11 }, back: { dist: 13 }, left: { dx: -6 }, right: { dx: 6 }, turnL: { yaw: -10 }, turnR: { yaw: 10 }, up: { pitch: -9 }, down: { pitch: 9 } };
 		/** sit() - change posture over @ms, e.g. sit({dist: 75}) leans back. */
-		sim.sit = (seat, ms = 1200) => { sim.from = { ...sim.seat }; sim.goal = { dist: 60, dx: 0, dy: 0, yaw: 0, pitch: 0, roll: 0, ...seat }; sim.tGoal = performance.now(); sim.durGoal = ms; };
+		sim.sit = (seat, ms = 1200) => { sim.base = { dist: 60, dx: 0, dy: 0, yaw: 0, pitch: 0, roll: 0, ...seat }; sim.from = { ...sim.seat }; sim.goal = { ...sim.base }; sim.tGoal = performance.now(); sim.durGoal = ms; };
+		/** noise() - scale the landmark noise; 1 is the level the simulator assumes. */
+		sim.noise = k => { body.cfg.sigmaCrop = 0.5 * k; body.cfg.sigmaSrc = 0.2 * k; };
 		sim.posture = now => {
 			// during calibration: do what the prompt asks, 400 ms after it appears, at 13 cm/s and 14 degrees/s at most
 			const top = !!document.querySelector('#calib[data-phase="move"] .top') && /a little in every direction/.test(document.querySelector('#calib .top').textContent);
 			const pr = top ? 'free' + Math.floor(now / 750) % 8 : (document.querySelector('#calib[data-phase="move"] .prompt')?.dataset.move || '');
 			if (pr !== sim.prompt) { sim.prompt = pr; sim.tPrompt = now; }
 			if (sim.prompt !== sim.acted && now - sim.tPrompt >= (top ? 0 : 400)) {
-				sim.acted = sim.prompt; sim.from = { ...sim.seat }; sim.goal = { dist: 60, dx: 0, dy: 0, yaw: 0, pitch: 0, roll: 0 };
+				sim.acted = sim.prompt; sim.from = { ...sim.seat }; sim.goal = { ...sim.base };
 				const mv = top ? Object.values(MOVES)[+pr.slice(4)] : MOVES[pr]; if (mv) for (const k in mv) sim.goal[k] += mv[k] * (top ? 0.6 : 0.95);
 				sim.durGoal = Math.max(400, ...KEYS.map(k => Math.abs(sim.goal[k] - sim.from[k]) / (k[0] === 'd' ? 13 : 14) * 1000)); sim.tGoal = now;
 			}

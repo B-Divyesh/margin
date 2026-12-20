@@ -20,9 +20,10 @@ const BASE = '/vendor/mediapipe';
 const RATE = { read: 100, boost: 50, idle: 250 };           // ms between processed frames: reading (10/s), calibration and blink gesture (20/s), no face (4/s)
 const CAL_KEY = 'gazecal2', OLD_KEY = 'gazecal', CAL_MAX_AGE = 14 * 864e5;
 const CAPTURE = { low: [320, 240], medium: [640, 480], high: [1280, 720] };
-// MediaPipe low-passes the landmarks itself when frames come at video rate (a 3 degree eye movement shows 34 % in the
-// first frame). It derives the rate from the timestamps: frames stamped 100 s apart are not smoothed, and face
-// tracking from frame to frame is kept. scripts/gaze-step.mjs measures both.
+// MediaPipe low-passes the landmarks itself when frames come at video rate: of an eye movement of 1 degree the
+// first frame shows 35 to 55 %, of 3 degrees 64 to 79 %. It derives the rate from the timestamps: frames stamped
+// 100 s apart are not smoothed (90 to 110 % in the first frame), and face tracking from frame to frame is kept.
+// Measured by scripts/gaze-step.mjs and checked in test/e2e/gaze.test.js.
 export const STAMP_MS = 100000;
 // The dot and the focus use a smoothed estimate. Tuned on the physical simulator's noise (test/unit/gaze-fan.test.js).
 export const SMOOTH = { minCutoff: 0.35, beta: 0.0004 };
@@ -177,9 +178,12 @@ export async function init(app) {
 		const inView = x >= r.left - 40 && x <= r.right + 40 && y >= r.top - 20 && y <= r.bottom + 20 && !(y > bar.top && x > bar.left && x < bar.right);
 		const h = view.win.innerHeight, yd = Math.max(0, Math.min(h, y - r.top));
 		const sigma = Math.max(28, Math.min(240, est.sigma.y / g.k / Math.max(0.25, Math.min(1, G.conf * 2))));       // wider when unsure
-		// What the rest of the page reads. inDoc is false while unsure, so the focus falls back to the pointer;
+		// What the rest of the page reads. inDoc says the gaze may pick the passage: not while unsure (the focus then
+		// falls back to the pointer), and not while the caret is in the question box. Eyes that type are on the box
+		// or the keyboard, and an estimate that scatters by a few lines puts them on the text just above the box.
 		// conf, low, why, raw (unsmoothed, window pixels) and Z are there for the scroll rules.
-		app.gaze = { x: x - r.left, y: yd, t: Date.now(), sigma, inDoc: inView && !low, inView, conf: G.conf, low, why: est.why, raw: { x: p.x, y: p.y }, Z: est.Z };
+		const typing = document.activeElement === $('ask-input');
+		app.gaze = { x: x - r.left, y: yd, t: Date.now(), sigma, inDoc: inView && !low && !typing, inView, conf: G.conf, low, why: est.why, raw: { x: p.x, y: p.y }, Z: est.Z };
 		if (app.settings.gazeDot) { dot.hidden = false; dot.style.opacity = low ? '.3' : ''; dot.style.transform = `translate(${Math.max(0, Math.min(r.width, x - r.left))}px,${yd}px)`; } else dot.hidden = true;
 		// Scrolling from where the gaze rests needs a trusted estimate. Unsmoothed: the controller takes its own median.
 		if (inView && !low && !blocked()) G.scroll.sample(Math.max(0, Math.min(h, p.y - r.top)), now, h, { sigma, conf: G.conf });
