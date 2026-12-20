@@ -7,11 +7,11 @@
  * head when asked, reads real lines of the real document, clicks, leans, glances away, blinks.
  * The page is scrolled by the program, never by the test. All accuracy here is simulation.
  *
- * Note: the three tests of the scroll controller (reading, a held look, pause and resume) run with
- * a third of the landmark noise the simulator assumes. The controller's rules date from the flat
- * synthetic face, whose eye was three times easier to read. With the assumed noise 15 of 24
- * simulated sittings miss the limits of the reading test (README 6.8); the scroll rules are
- * being rewritten for that. Everything else here runs at the assumed noise.
+ * Note on noise. Holds (typing, the question line, re-arm), the focus and the tile change run at
+ * the landmark noise the simulator assumes. The tests that need the page to FOLLOW the gaze
+ * (reading down, a held look, looking up with a compressed estimate, leaning while reading) run at
+ * a third of it, marked "noise ÷3": at the assumed noise following works but is late for a fast
+ * reader and looking up works in 12 of 16 simulated sittings (README 6.6, scripts/gaze-scroll.mjs).
  *
  * Part 2 runs the real camera path on a video of a still face: model loading under the page's
  * security policy, landmarks, frame rate, cost per frame, and the library's own smoothing.
@@ -24,6 +24,8 @@ import { startServer, startBrowser, Reader, FIXTURES, sleep } from './harness.js
 import { faceVideo } from './fixtures.js';
 import { installSim } from '../lib/simreader.js';
 import { stepResponse } from '../lib/stepresponse.js';
+import { load } from '../lib/replay.js';
+import { evaluate } from '../../scripts/gaze-eval.mjs';
 
 let server, browser, r;
 const P = 'main p[data-mg]';
@@ -31,6 +33,8 @@ const state = () => r.ev(() => window.__margin.eyes.state);
 const mode = m => r.ev(m => { const s = window.__sim; if (m.type === 'read') m.t0 = performance.now(); s.mode = m; }, m);
 const trace = from => r.ev(from => window.__sim.trace.filter(p => p.t >= from), from);
 const now = () => r.ev(() => performance.now());
+const scrolled = () => r.ev(() => window.__margin.eyes.G.stats.scrolled);            // pixels the page was moved by gaze, signed
+const hold = () => r.ev(() => document.getElementById('eyes').dataset.hold || '');   // why scrolling waits, '' when it may move
 const docY = (sel, i) => r.doc((sel, i) => { const e = document.querySelectorAll(sel)[i], b = e.getBoundingClientRect(); return { y: b.top + scrollY + b.height / 2, id: e.dataset.mg, h: b.height }; }, sel, i);
 
 before(async () => {
@@ -249,9 +253,10 @@ test('reading down the page scrolls it smoothly, with no hand on the mouse', asy
 	console.log(`  [sim 3-D, noise ÷3] 16 s of reading at 40 px/s: page moved ${moved} px by itself; steady speed ${speed.toFixed(0)} px/s; backward steps ${back}; largest step in one frame ${maxStep} px; line being read stayed between ${(100 * lo).toFixed(0)} % and ${(100 * hi).toFixed(0)} % of the height`);
 	assert.ok(moved > 300, `moved ${moved} px`);
 	assert.equal(back, 0, 'the page never moved backwards');
-	assert.ok(maxStep <= 6, `largest step in one frame ${maxStep} px`);
+	assert.ok(maxStep <= 10, `largest step in one frame ${maxStep} px`);          // a glide peaks at about 310 px/s: 5 px a frame, more when a frame is late
 	assert.ok(lo > 0.15 && hi < 0.8, `line between ${lo.toFixed(2)} and ${hi.toFixed(2)}`);
-	assert.ok(Math.abs(speed - 40) < 14, `steady speed ${speed.toFixed(1)} px/s`);
+	// The page moves in glides of up to 30 % of the height, so the speed over 8 s is granular: one glide more or less is 28 px/s.
+	assert.ok(speed > 10 && speed < 70, `speed over the last 8 s ${speed.toFixed(1)} px/s for a reader at 40 px/s`);
 });
 
 test('a look held on one place stops the page; the mouse wheel always wins', async () => {
@@ -281,6 +286,130 @@ test('a look held on one place stops the page; the mouse wheel always wins', asy
 	await sleep(1000);
 	const quiet = await trace(t1);
 	assert.ok(quiet.every(p => Math.abs(p.y - y1) <= 2), 'no automatic scrolling for a second after the wheel');
+});
+
+// ---------------------------------------------------------------------------------- everyday use
+
+test('leaning in and back in the middle of reading keeps the passage in focus and the page calm', async () => {
+	await r.ev(() => window.__sim.noise(1 / 3));
+	await r.doc(() => window.scrollTo(0, 400));
+	const startY = await r.doc(() => scrollY + innerHeight * 0.40);
+	await mode({ type: 'text', x: 400, docY: startY });
+	await sleep(4500);                                        // the scroll above counts as one by hand: the pause, then the reading line is learned
+	const t0 = await now(), s0 = await scrolled();
+	await mode({ type: 'read', startY, lineH: 28, msPerLine: 1500 });
+	let hits = 0, byGaze = 0, n = 0;
+	for (let i = 0; i < 44; i++) {                            // 22 s
+		if (i === 6) await r.ev(() => window.__sim.sit({ dist: 49 }, 1500));
+		if (i === 18) await r.ev(() => window.__sim.sit({ dist: 73 }, 2000));
+		if (i === 32) await r.ev(() => window.__sim.sit({}, 1500));
+		await sleep(500);
+		const q = await r.ev(() => { const m = window.__margin, v = m.view, f = v.pickFocus(m.gaze), y = window.__sim.mode.docY - v.win.scrollY, at = v.blockAtY(y, 400); return { src: f?.source, ok: !!f && !!at && (f.block.id === at.id || f.alternatives.some(b => b.id === at.id)) }; });
+		n++; if (q.src === 'gaze') byGaze++; if (q.ok) hits++;
+	}
+	const tr = await trace(t0), moved = (await scrolled()) - s0;
+	let back = 0, maxStep = 0; for (let i = 1; i < tr.length; i++) { const d = tr[i].y - tr[i - 1].y; if (d < 0) back++; if (tr[i].t - tr[i - 1].t < 40) maxStep = Math.max(maxStep, d); }
+	const ys = tr.filter(p => p.lineY != null).map(p => p.lineY / p.h), lo = Math.min(...ys), hi = Math.max(...ys), read = 22e3 / 1500 * 28;
+	console.log(`  [sim 3-D, noise ÷3] 22 s of reading while leaning in to 49 cm and back to 73 cm: the passage read was the focus or an alternative in ${hits} of ${n} samples (${byGaze} from the eyes); the page moved ${moved} px for ${read.toFixed(0)} px read, ${back} backward steps, line between ${(100 * lo).toFixed(0)} % and ${(100 * hi).toFixed(0)} % of the height`);
+	assert.ok(hits >= 0.8 * n, `the passage being read was in focus in ${hits} of ${n} samples`);
+	assert.ok(byGaze >= 0.8 * n, `the focus came from the eyes in ${byGaze} of ${n} samples`);
+	assert.equal(back, 0, 'no backward step');
+	assert.ok(maxStep <= 10, `largest step in one frame ${maxStep} px`);
+	assert.ok(moved <= read + 0.3 * 760, `moved ${moved} px while ${read.toFixed(0)} px were read: no runaway`);
+	assert.ok(lo > 0.12 && hi < 0.88, `line between ${lo.toFixed(2)} and ${hi.toFixed(2)}`);
+	await r.ev(() => window.__sim.sit({}, 600));
+});
+
+test('typing while looking at the question line scrolls nothing; after Enter nothing moves until the eyes are back in the text', async () => {
+	await r.ev(() => window.__sim.noise(1));                   // the holds must work at the assumed noise
+	const y = await r.doc(() => scrollY + innerHeight * 0.45);
+	await mode({ type: 'text', x: 400, docY: y });
+	await sleep(2500);
+	const box = await r.ev(() => { const b = document.getElementById('ask-input').getBoundingClientRect(), a = document.getElementById('askbar').getBoundingClientRect(); return { x: b.left + b.width / 2, y: b.top + b.height / 2, top: a.top }; });
+	const s0 = await scrolled();
+	// reach: the eyes go to the question line while the hand brings the pointer there
+	await mode({ type: 'point', x: box.x, y: box.y });
+	await r.page.mouse.move(box.x - 200, box.y - 160, { steps: 4 }); await r.page.mouse.move(box.x, box.y, { steps: 8 });
+	await r.page.mouse.click(box.x, box.y);
+	const before = await r.turnsDone(), why = new Set();
+	for (const word of 'what does this paragraph say in one line'.split(' ')) { await r.page.keyboard.type(word + ' ', { delay: 90 }); why.add(await hold()); }       // about 4 s of typing
+	assert.deepEqual([...why], ['typing'], 'while typing the Eyes button says why nothing scrolls');
+	assert.equal(await scrolled(), s0, 'nothing scrolled while reaching and typing');
+	await r.page.keyboard.press('Enter');
+	// watch: the reader looks at the status line above the box while the answer comes
+	await mode({ type: 'point', x: box.x, y: box.top - 12 });
+	const seen = new Set();
+	for (let i = 0; i < 20; i++) { await sleep(250); seen.add(await hold()); }                          // 5 s
+	await r.page.waitForFunction(n => (window.__margin.turnsDone || 0) > n, { timeout: 30e3 }, before);
+	assert.ok(!seen.has(''), `scrolling stayed held after Enter (${[...seen].join(', ')})`);
+	// still not in the text: a look just above the question line is taken for the question line
+	await mode({ type: 'point', x: box.x, y: box.top - 40 });
+	for (let i = 0; i < 12; i++) { await sleep(250); seen.add(await hold()); }                          // 3 s
+	assert.ok(!seen.has(''), `still held while the eyes are near the question line (${[...seen].join(', ')})`);
+	assert.equal(await scrolled(), s0, 'nothing scrolled by gaze from the click into the box until now');
+	assert.equal(await r.ev(() => document.activeElement.id), 'ask-input', 'the caret is still in the box, as after a real Enter');
+	// back in the text: the wait ends by itself
+	const y2 = await r.doc(() => scrollY + innerHeight * 0.36);
+	await mode({ type: 'text', x: 400, docY: y2 });
+	await r.page.waitForFunction(() => !document.getElementById('eyes').dataset.hold, { timeout: 8000 });
+	// and reading on is followed again
+	await r.ev(() => window.__sim.noise(1 / 3));
+	const s1 = await scrolled(), start = await r.doc(() => scrollY + innerHeight * 0.40);
+	await mode({ type: 'read', startY: start, lineH: 28, msPerLine: 700 });
+	let follows = 0; for (let i = 0; i < 30 && follows < 60; i++) { await sleep(500); follows = (await scrolled()) - s1; }
+	console.log(`  [sim 3-D] a typed question: 0 px scrolled by gaze while reaching, typing and watching (reasons shown: ${[...seen].join(', ')}); back in the text the page followed again (${follows} px, noise ÷3)`);
+	assert.ok(follows >= 60, `reading on was followed again: ${follows} px`);
+	await r.ev(() => document.getElementById('ask-input').blur());
+	assert.deepEqual(r.errors, []);
+});
+
+test('looking up scrolls up, also when the estimate is compressed', async () => {
+	await r.ev(() => { window.__sim.noise(1 / 3); window.__sim.distort = { g: 0.6 }; });       // the eyes point at 60 % of the way from the middle: what a stale calibration reports
+	await r.doc(() => window.scrollTo(0, 1500));
+	const y = await r.doc(() => scrollY + innerHeight * 0.45);
+	await mode({ type: 'text', x: 400, docY: y });
+	await sleep(4500);
+	await mode({ type: 'read', startY: y, lineH: 28, msPerLine: 1500 });
+	await sleep(7000);
+	const top = await r.ev(() => { const b = document.getElementById('doc').getBoundingClientRect(); return { x: b.left + 400, y: b.top + 0.08 * b.height }; });
+	const s0 = await scrolled(), y0 = await r.doc(() => scrollY), t0 = await now();
+	await mode({ type: 'point', x: top.x, y: top.y });
+	// A glide that was under way when the eyes went up finishes first (glides are never cut short); then the page must come back.
+	let low = s0, cur = s0; for (let i = 0; i < 20 && cur > low - 60; i++) { await sleep(500); cur = await scrolled(); low = Math.max(low, cur); }
+	const tr = await trace(t0), y1 = await r.doc(() => scrollY), top0 = Math.max(...tr.map(p => p.y)), iUp = tr.findIndex((p, i) => i && p.y < tr[i - 1].y);
+	let down = 0; for (let i = Math.max(1, iUp); i < tr.length; i++) if (tr[i].y > tr[i - 1].y) down++;
+	console.log(`  [sim 3-D, noise ÷3, estimate compressed to 0.6] a look at the top of the pane: the page came down ${low - cur} px, starting ${iUp > 0 ? ((tr[iUp].t - t0) / 1000).toFixed(1) : '-'} s after the eyes went up (${top0} -> ${y1}; a glide under way added ${top0 - y0} px first); ${down} steps the other way afterwards`);
+	assert.ok(low - cur >= 60, `the page came down ${low - cur} px`);
+	assert.ok(y1 <= top0 - 60, `scroll position ${top0} -> ${y1}`);
+	assert.equal(down, 0, 'once it comes down, no step the other way');
+	await r.ev(() => { window.__sim.distort = null; });
+});
+
+test('a tile change (the window gets another size and place) keeps the calibration', async () => {
+	await r.ev(() => window.__sim.noise(1));
+	await r.page.setViewport({ width: 1000, height: 700 });
+	await r.ev(() => { window.__sim.win = { x: 100, y: 300 }; });
+	await sleep(1500);
+	assert.equal(await state(), 'on');
+	assert.equal(await r.ev(() => !!document.getElementById('calib')), false, 'no calibration is asked for');
+	const check = async label => {
+		await r.doc(() => window.scrollTo(0, 300));
+		const idx = await r.doc(sel => { const ps = [...document.querySelectorAll(sel)]; let best = 0, d = 1e9; ps.forEach((e, i) => { const b = e.getBoundingClientRect(), dd = Math.abs((b.top + b.bottom) / 2 - innerHeight * 0.4); if (dd < d) { d = dd; best = i; } }); return best; }, P);
+		const tgt = await docY(P, idx);
+		await mode({ type: 'text', x: 400, docY: tgt.y });
+		await sleep(2000);
+		const g = await r.ev(() => window.__margin.gaze), want = await r.doc(y => y - scrollY, tgt.y);
+		console.log(`  [sim 3-D] ${label}: the reader looks at ${want.toFixed(0)} px, the estimate says ${g.y.toFixed(0)} px (stated ±${g.sigma.toFixed(0)} px)`);
+		assert.ok(g && g.inDoc && Math.abs(g.y - want) < Math.max(60, 2 * g.sigma), `${label}: estimate ${g.y.toFixed(0)} px for ${want.toFixed(0)} px`);
+	};
+	await check('window 1000 x 700 at (100, 300)');
+	await r.page.setViewport({ width: 1280, height: 800 });
+	await r.ev(() => { window.__sim.win = { x: 600, y: 240 }; });
+	await sleep(1500);
+	await check('back at 1280 x 800 at (600, 240)');
+	assert.equal(await r.ev(() => !!document.getElementById('calib')), false);
+	assert.deepEqual(r.errors, []);
+	await r.ev(() => window.__sim.noise(1 / 3));               // the next test reads and expects to be followed
 });
 
 test('three quick blinks pause everything; three more resume; ordinary blinks do nothing', async () => {
@@ -348,6 +477,74 @@ test('a calibration stored by an earlier version is not used, and the reader is 
 	assert.deepEqual(r.errors, []);
 });
 
+test('Record a test: the guided recording is stored on this computer, the evaluator reads it, Settings lists and deletes it', async () => {
+	const dir = path.join(server.dir, 'data', 'gaze');
+	assert.equal(await state(), 'off');                         // Eyes is off: the recorder starts the camera itself and releases it
+	await r.ev(() => { const s = window.__sim; s.noise(1); s.readT0 = null; s.mode = { type: 'calib' }; window.__margin.eyes.rec.scale = 0.5; });       // the protocol at double speed: 94 s
+	await r.page.click('#settings');
+	await r.page.waitForSelector('#settings-dlg[open] #rec-start');
+	const sw = await r.ev(() => ({ on: document.getElementById('rec-video').checked, label: document.getElementById('rec-video').parentElement.textContent.trim(), note: document.getElementById('rec-note').textContent }));
+	assert.equal(sw.on, false, 'the video is not kept unless asked for');
+	assert.equal(sw.label, 'Also keep the video (stays on this computer)');
+	assert.match(sw.note, /face landmarks, not pictures/); assert.match(sw.note, /With the video kept, the face model can be run again later at other camera sizes/);
+	await r.page.click('#rec-start');
+	await r.page.waitForSelector('#gaze-rec .say');
+	assert.equal(await r.ev(() => document.getElementById('settings-dlg').open), false);
+	const steps = new Set(); let clicks = 0;
+	for (let i = 0; i < 700; i++) {                            // up to 140 s
+		const q = await r.ev(() => { const e = document.getElementById('gaze-rec'); if (!e) return { gone: true }; if (e.querySelector('.done')) return { done: e.querySelector('.done').textContent };
+			const p = e.querySelector('.prompt'), sp = e.querySelectorAll('.text span')[window.__sim.word || 0], b = sp?.getBoundingClientRect(); return { say: e.querySelector('.say b')?.textContent, ask: !p.hidden, x: b ? b.left + b.width / 2 : 0, y: b ? b.top + b.height / 2 : 0 }; });
+		if (q.done || q.gone) { assert.match(q.done || '', /Recorded\./); assert.match(q.done, /node scripts\/gaze-eval\.mjs/); assert.match(q.done, /rec-\d+\.jsonl\.gz/); break; }
+		steps.add(q.say);
+		if (q.ask) { await r.page.mouse.move(q.x - 30, q.y - 20, { steps: 3 }); await r.page.mouse.click(q.x, q.y); clicks++; await sleep(300); }       // asked: click the word being read
+		if (/Step 12 /.test(q.say || '') && i % 3 === 0) await r.page.keyboard.type('page ', { delay: 20 });
+		await sleep(200);
+	}
+	assert.equal(steps.size, 13, `went through the 13 steps (${steps.size})`);
+	assert.ok(clicks >= 3, `${clicks} words clicked when asked`);
+	await r.page.click('#gaze-rec .close');
+	assert.equal(await r.ev(() => !!document.getElementById('gaze-rec')), false);
+	assert.equal(await state(), 'off', 'the camera the recorder started is released');
+	// the file, read by the evaluator
+	const files = fs.readdirSync(dir);
+	assert.equal(files.length, 1, files.join(' ')); assert.match(files[0], /^rec-\d{13}\.jsonl\.gz$/);
+	const bytes = fs.statSync(path.join(dir, files[0])).size, p = load(path.join(dir, files[0])), E = evaluate(p);
+	assert.equal(p.head.sim, true); assert.equal(p.head.steps.length, 13); assert.equal(p.end.frames, p.frames.length);
+	assert.ok(p.frames.length > 900, `${p.frames.length} frames`);
+	assert.ok(p.frames.every(f => f.res.lm.length === 478) && p.frames.filter(f => f.res.matrix).length > 0.95 * p.frames.length, 'landmarks and the matrix in the frames');
+	assert.deepEqual([p.head.win.w, p.head.win.h, p.head.screen.w], [1280, 800, 1920]);
+	assert.ok(p.events.filter(e => e.type === 'click' && e.word && e.asked).length >= 3, 'the clicks on words are in the file');
+	assert.ok(p.events.some(e => e.type === 'key'), 'typing is in the file');
+	const all = k => E.splits.filter(s => s.at !== 'ease' && s[k]).flatMap(s => s[k].px).sort((a, b) => a - b), mid = a => a[a.length >> 1];
+	console.log(`  [sim 3-D] recorded at double speed: ${p.frames.length} frames, ${(bytes / 1e6).toFixed(2)} MB (simulated landmarks compress far better than real ones); evaluator, fitted at one posture and scored at the others: old model ${mid(all('old')).toFixed(0)} px, fan model ${mid(all('fan')).toFixed(0)} px, model A ${mid(all('a')).toFixed(0)} px; triple blinks found in the blink step: ${E.blinks.blink || 0}`);
+	assert.equal(E.splits.length, 9);
+	assert.ok(mid(all('fan')) < mid(all('old')), 'the evaluator ranks the fan model above the old one on this recording');
+	assert.ok((E.blinks.blink || 0) >= 2, `${E.blinks.blink} triple blinks found`);
+	// Settings lists it and deletes it
+	await r.page.click('#settings');
+	await r.page.waitForSelector('#rec-list li[data-id]');
+	assert.match(await r.ev(() => document.querySelector('#rec-list li[data-id]').textContent), /\d \u00b7 \d+(\.\d)? MB/);
+	assert.match(await r.ev(() => document.getElementById('rec-list').textContent), /In .*gaze/);
+	await r.page.click('#rec-list li[data-id] button');
+	await r.page.waitForFunction(() => !document.querySelector('#rec-list li[data-id]'), { timeout: 5000 });
+	assert.deepEqual(fs.readdirSync(dir), []);
+	await r.page.keyboard.press('Escape');
+	assert.deepEqual(r.errors, []);
+});
+
+test('Record a test: Esc cancels and nothing is kept', async () => {
+	await r.ev(() => { window.__sim.mode = { type: 'calib' }; });
+	await r.page.click('#settings'); await r.page.waitForSelector('#settings-dlg[open] #rec-start'); await r.page.click('#rec-start');
+	await r.page.waitForSelector('#gaze-rec .dot:not([hidden])', { timeout: 15000 });
+	await sleep(1500);
+	await r.page.keyboard.press('Escape');
+	await r.page.waitForFunction(() => !document.getElementById('gaze-rec'), { timeout: 5000 });
+	await sleep(300);
+	assert.deepEqual(fs.readdirSync(path.join(server.dir, 'data', 'gaze')), []);
+	assert.equal(await state(), 'off');
+	assert.deepEqual(r.errors, []);
+});
+
 // The camera path is run twice: with graphics hardware, as in a normal browser window, and with the
 // software renderer a headless browser defaults to. Timing is asserted only for the first.
 for (const cfg of [{ name: 'graphics hardware', args: ['--use-angle=gl-egl', '--enable-gpu', '--ignore-gpu-blocklist'], path: 'GPU', timed: true }, { name: 'software renderer', args: [], path: 'CPU' }]) {
@@ -401,10 +598,22 @@ for (const cfg of [{ name: 'graphics hardware', args: ['--use-angle=gl-egl', '--
 				// a smaller camera picture, chosen in Settings: the camera is opened again at that size
 				await r2.page.click('#settings');
 				await r2.page.select('#set-capture', 'low');
-				await r2.page.click('#settings-dlg button.primary, #settings-dlg [value=done], #settings-dlg button');
+				await r2.page.click('#settings-dlg button.primary');             // Done
 				await r2.page.waitForFunction(() => { const G = window.__margin.eyes.G; return G.state === 'on' && G.source?.size?.[0] === 320 && G.stats.faces > 0; }, { timeout: 30e3 });
 				await r2.page.keyboard.press('Escape');
 				assert.deepEqual(await r2.ev(() => window.__margin.eyes.G.source.size), [320, 240]);
+				await r2.ev(() => window.__margin.eyes.G.source.detail(true)); await sleep(700);
+				// the size of a test recording with real landmarks: 80 frames as lines of the file, compressed as the page compresses them
+				const sz = await r2.ev(async () => {
+					const { encFrame } = await import('/gaze/rec.js'), G = window.__margin.eyes.G, recs = [], tap = rec => recs.push(rec);
+					G.taps.push(tap); for (let i = 0; i < 200 && recs.length < 80; i++) await new Promise(r => setTimeout(r, 100)); G.taps.splice(G.taps.indexOf(tap), 1);
+					const text = recs.map((rec, i) => JSON.stringify(encFrame(rec, i * 50, 1, { x: 500, y: 400 }, 600))).join('\n') + '\n';
+					const gz = new Uint8Array(await new Response(new Blob([text]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer());
+					return { n: recs.length, raw: text.length, gz: gz.length };
+				});
+				console.log(`  [measured, landmarks of the still face video, ${cfg.name}] ${sz.n} frames as lines of a recording: ${(sz.raw / sz.n).toFixed(0)} bytes a frame, ${(sz.gz / sz.n).toFixed(0)} bytes gzip-compressed; a test of 2,700 frames is about ${(2700 * sz.gz / sz.n / 1e6).toFixed(1)} MB`);
+				assert.ok(sz.n >= 40 && sz.gz / sz.n > 2000 && sz.gz / sz.n < 9000, `${sz.gz / sz.n} bytes a frame`);
+				await r2.ev(() => window.__margin.eyes.G.source.detail(false));
 			}
 			await r2.page.click('#eyes');
 			assert.equal(await r2.ev(() => window.__margin.eyes.G.source), null, 'camera released');

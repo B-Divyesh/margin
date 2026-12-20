@@ -55,7 +55,8 @@ export function attachRecorder(app, G) {
 		return j;
 	}
 	$('settings').addEventListener('click', list);
-	$('rec-start').addEventListener('click', () => { $('settings-dlg').close(); record({ video: $('rec-video').checked }); });
+	const api = { record, list, scale: 1 };                             // scale: tests run the protocol faster
+	$('rec-start').addEventListener('click', () => { $('settings-dlg').close(); record({ video: $('rec-video').checked, scale: api.scale }); });
 
 	let busy = false;
 	/**
@@ -171,5 +172,5 @@ export function attachRecorder(app, G) {
 			frame();
 		});
 	}
-	return { record, list };
+	return api;
 }

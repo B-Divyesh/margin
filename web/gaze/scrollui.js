@@ -56,7 +56,9 @@ export function attachScroll(app, G, btn) {
 			talking: !!app.talking?.() || /^transcrib/i.test($('ask-status')?.textContent || ''),
 			dialog: holds.size > 0 || !!document.querySelector('dialog[open], #calib, #gaze-rec, [role=menu]:not([hidden]), [role=dialog]:not([hidden]), [role=listbox]:not([hidden])'),
 			selection: !!sel, field: !ask && !!a?.closest?.(FIELD), ask, askEmpty: ask && !a.value,
-			lastKey: S.key, lastPointer: S.pointer, lastFocus: S.focus, overBar: $('askbar').matches(':hover'), auto: now < S.auto,
+			lastKey: S.key, lastPointer: S.pointer, lastFocus: S.focus, auto: now < S.auto,
+			// A pointer that was left over the question line after a click there says nothing ten seconds later: it counts for 5 s after it last moved.
+			overBar: now - S.pointer < 5000 && $('askbar').matches(':hover'),
 		};
 	}
 	/** layout() - the pane, the text column and the ask line, in pane pixels. The column is measured once a second. */

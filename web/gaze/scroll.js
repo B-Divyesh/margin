@@ -61,6 +61,7 @@ export class IntentScroller {
 	reset() {
 		this.buf = []; this.pending = []; this.lastBuf = -1e9; this.jumpT = -1e9; this.lastJumped = false; this.sigma = NaN;
 		this.home = NaN; this.loObs = Infinity; this.slow = NaN; this.slowT0 = 0;
+		this.after = null; this.far = 0;
 		this.S = 0; this.base = NaN; this.baseT0 = 0; this.baseSeen = -1e9; this.awayT = 0;        // pixels scrolled by this controller; where the reader was reading, as level + S
 		this.glide = null; this.arm = { dir: 0, ms: 0 }; this.v = 0; this.rate = 0; this.lastDown = 0;
 		this.pausedUntil = 0; this.rehomeAt = 0; this.cue = { dir: 0, k: 0 }; this.lastDir = 0; this.lastEnd = -1e9; this.lastStepT = null;
@@ -129,7 +130,7 @@ export class IntentScroller {
 				// Reading pace: the pixels of this glide over the time since the follow glide before it. Exact in page pixels, whatever the estimate's gain.
 				if (g.dir > 0 && !g.chained && !g.jumped) { const gap = g.t0 - this.lastDown; if (this.lastDown > 0 && gap >= 3000 && gap < 40000) this.rate += 0.4 * (g.done / (gap / 1000) - this.rate); else if (gap >= 40000) this.rate = 0; this.lastDown = g.t0; }
 				else if (g.dir < 0 || g.jumped) { this.lastDown = 0; this.rate = 0; }
-				this.jumpT = -1e9; this.lastJumped = !!g.jumped; this.glide = null; this.v = 0; this.buf = []; this.pending = []; this.slow = NaN; this.lastDir = g.dir; this.lastEnd = t; this.arm = { dir: 0, ms: 0 };
+				this.jumpT = -1e9; this.lastJumped = !!g.jumped; this.after = { y: g.y0 - g.dir * g.done }; this.glide = null; this.v = 0; this.buf = []; this.pending = []; this.slow = NaN; this.lastDir = g.dir; this.lastEnd = t; this.arm = { dir: 0, ms: 0 };
 			}
 			return g.dir * dy;
 		}
@@ -145,6 +146,8 @@ export class IntentScroller {
 			const cur = Number.isFinite(this.home) ? this.home : o.home0 * h;
 			this.home = clamp(cur + o.rehomeGain * (this.slow - cur), o.homeMin * h, o.homeMax * h); this.rehomeAt = 0; this.rehomed = t;
 		}
+		// The first level after a glide: an eye that stayed with its text is where the text went. One that is elsewhere jumped while the page moved.
+		if (this.after) { if (Math.abs(y - this.after.y) > (this.far || o.jumpFrac * h)) this.jumpT = t; this.after = null; }
 		// The reader has just placed the text by hand: until the place they settle at is learned (or 8 s have passed
 		// without a rest) nothing moves. Following at once would undo what the hand did.
 		if (this.rehomeAt && t > this.rehomeAt + o.rehomeWaitMs) this.rehomeAt = 0;
@@ -179,7 +182,7 @@ export class IntentScroller {
 		let S = Math.abs(d);
 		if (dir > 0 && !jumped) S += Math.min(this.rate * o.aheadS, 0.06 * h);                       // a fast reader has read on by the time the glide ends
 		S = clamp(dir < 0 ? Math.max(S, o.upMin * h) : S, o.stepMinPx, (dir > 0 && jumped ? o.jumpMax : o.stepMax) * h); S = Math.min(S, space);
-		this.glide = { dir, S, done: 0, t0: t, T: o.glideMs * clamp(Math.sqrt(S / 150), 0.6, 1.6), chained, jumped: dir > 0 && jumped };
+		this.glide = { dir, S, done: 0, t0: t, y0: y, T: o.glideMs * clamp(Math.sqrt(S / 150), 0.6, 1.6), chained, jumped: dir > 0 && jumped };
 		this.glides++; this.last = { t, dir, S, d, rise, home, edge };
 		return 0;
 	}
