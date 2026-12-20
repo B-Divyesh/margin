@@ -93,12 +93,13 @@ export class Pointer {
 			const to = { x: Math.max(6, r.left - 6), y: Math.min(vh - 10, Math.max(8, r.top + Math.min(r.height / 2, 14))) };
 			const from = this.pos || { x: vw - 60, y: vh - 120 };
 			this.callout.classList.remove('on');
-			this.ptr.style.transform = `translate(${from.x}px,${from.y}px)`;      // place it before it becomes visible
+			const ms = this.view.calm() ? 0 : flightMs(from, to), t0 = w.performance.now();      // less motion asked for: the pointer appears at its target
+			const start = ms ? from : to;
+			this.ptr.style.transform = `translate(${start.x}px,${start.y}px)`;    // place it before it becomes visible
 			this.ptr.classList.add('on');
-			const ms = flightMs(from, to), t0 = w.performance.now();
 			await new Promise(done => {
 				const tick = now => {
-					const t = Math.min(1, (now - t0) / ms), p = trajectory(from, to, t);
+					const t = ms ? Math.min(1, (now - t0) / ms) : 1, p = trajectory(from, to, t);
 					this.ptr.style.transform = `translate(${p.x}px,${p.y}px)`;
 					if (t < 1 && my === this.token) w.requestAnimationFrame(tick); else done();
 				};

@@ -8,12 +8,26 @@
  *   3. hide and show those edits according to the time filter,
  *   4. report which block the reader is on.
  *
+ * Claude's writing. One second colour (the accent) marks everything Claude wrote and nothing
+ * else; the marker of the passage in focus is neutral. Each kind of edit has a mark besides the
+ * colour, so that it reads on any page and without colour vision:
+ *
+ *   note, draw, scene, run   a rule and a ground, a label "Claude · 10:47"
+ *   rewrite                  the same, labelled "Claude rewrote"; "original" shows the author's text above it
+ *   gloss                    a dotted underline under the author's words (their colour is kept);
+ *                            the meaning opens beside them, on Claude's ground
+ *   hidden edits             a dotted tick in the left gutter of the passage that holds them
+ *
+ * The palette is chosen from the page as it is painted (measureTone()), not from its declared
+ * colour scheme.
+ *
  * Blocks. A block is a leaf of prose (p, li, dd, heading, blockquote) or an atomic unit (code
  * block, table, figure, formula). Its id is a hash of its tag and text, so it survives reloads
  * and edits elsewhere in the document.
  */
 import { isHidden } from '/lib/timefilter.js';
 import { weightsNear, FocusVote } from '/lib/vote.js';
+import { PALETTE, byline, rgba, luminance, toneOf } from '/lib/mark.js';
 
 const DOMPurify = window.DOMPurify;      // loaded by index.html before any module
 const ATOMIC = 'pre, table, figure, svg, math, .code, .eq';
@@ -29,42 +43,66 @@ export const dropPartialTag = s => s.replace(/<[^>]*$/, '').replace(/&[#\w]*$/, 
 const hash = s => { let h = 2166136261; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); } return (h >>> 0).toString(36); };
 const norm = s => s.replace(/\s+/g, ' ').trim();
 const escapeHtml = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-const hhmm = t => new Date(t).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+const fullTime = t => new Date(t).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+const vars = p => Object.entries(p).map(([k, v]) => `--mg-${k}:${v}`).join(';');
+const BLOCK_EDIT = '.mg-note, .mg-rewrite, .mg-draw, .mg-scene, .mg-run';
+const CONTROL = '.mg-gloss:not(.mg-off), .mg button, .mg-tick';      // what Claude's writing offers to press
+// Focus moved by a key the shell heard: the ring has to show. Left to itself the browser shows none when the last
+// element focused inside the document was focused with the mouse, because the key was not pressed in this frame.
+const KEYBOARD = { preventScroll: true, focusVisible: true };
 
+// The label of an edit (.mg-by) floats at the start of the edit, so it costs no line. It is set smaller than
+// the text; a zero-width space at the size of the text (.72 x 1.3889 = 1) gives the float the line box of the
+// first line, so label and text share a baseline in any face and at any line height.
 const STYLE = `
-:root{--mg-accent:light-dark(#6d28a8,#c9a0f7);--mg-ink:light-dark(#4f1f80,#dcc6fb);--mg-bg:light-dark(#f7f1fc,#1f1828);--mg-rule:light-dark(#dcc7ef,#4b3567)}
+:root{${vars(PALETTE.light)}}
+:root[data-mg-tone="dark"]{${vars(PALETTE.dark)}}
 .mg{color:var(--mg-ink)}
-.mg-note,.mg-draw,.mg-scene,.mg-run{position:relative;margin:10px 0 14px;padding:8px 30px 9px 14px;border-left:3px solid var(--mg-accent);background:var(--mg-bg);max-width:84ch;font-size:.96em;line-height:1.5;border-radius:0 4px 4px 0;clear:both}
+.mg-note,.mg-draw,.mg-scene,.mg-run,.mg.mg-rewrite{position:relative;border-left:3px solid var(--mg-accent);background:var(--mg-bg);max-width:84ch;border-radius:0 4px 4px 0}
+.mg-note,.mg-draw,.mg-scene,.mg-run{margin:10px 0 14px;padding:8px 30px 9px 14px;font-size:.96em;line-height:1.5;clear:both}
+.mg.mg-rewrite{padding:6px 30px 7px 14px}
 li>.mg-note,dd>.mg-note{margin:8px 0 6px}
 .mg-note p{margin:.35em 0}.mg-note p:first-child{margin-top:0}.mg-note p:last-child{margin-bottom:0}
 .mg-note ul,.mg-note ol{margin:.3em 0;padding-left:1.3em}.mg-note li{margin:.15em 0}
-.mg-note pre{margin:.5em 0;padding:8px 10px;background:light-dark(#efe4f8,#2a2036);border:0;overflow-x:auto;font-size:.92em}
+.mg-note pre{margin:.5em 0;padding:8px 10px;background:var(--mg-code);border:0;overflow-x:auto;font-size:.92em}
 .mg-note code,.mg-rewrite code{color:inherit}
 .mg-note table{border-collapse:collapse;margin:.4em 0;font-size:.95em}.mg-note td,.mg-note th{border:1px solid var(--mg-rule);padding:3px 8px;text-align:left}
 .mg-note dl{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:2px 12px;margin:.3em 0}.mg-note dt{font-weight:600}.mg-note dd{margin:0}
 .mg-note.mg-live::after{content:"";display:inline-block;width:.5em;height:1em;margin-left:2px;vertical-align:text-bottom;background:var(--mg-accent);animation:mg-blink 1s steps(2) infinite}
 .mg-ask{border-left-style:dashed}
-.mg-rewrite{box-shadow:-11px 0 0 -8px var(--mg-accent);position:relative}
-.mg-gloss{color:var(--mg-ink);border-bottom:1.5px dotted var(--mg-accent);cursor:help;position:relative}
-.mg-gloss[data-open]::after{content:" (" attr(data-def) ")";font-style:italic;border:0}
-.mg-gloss:hover::before,.mg-gloss:focus-visible::before{content:attr(data-def);position:absolute;left:0;top:100%;margin-top:4px;z-index:20;width:max-content;max-width:min(46ch,70vw);padding:6px 10px;background:var(--mg-bg);border:1px solid var(--mg-rule);border-left:3px solid var(--mg-accent);font-size:.9em;line-height:1.4;font-style:normal;font-weight:400;white-space:normal;box-shadow:0 4px 14px rgb(0 0 0 / .18)}
-.mg-gloss[data-open]:hover::before{display:none}
+.mg-by{float:left;margin:0 .8em 0 0;font:inherit;font-size:.72em;font-weight:700;font-style:normal;letter-spacing:.06em;text-transform:uppercase;white-space:nowrap;color:var(--mg-accent);user-select:none;-webkit-user-select:none}
+.mg-by::before{content:"\\200b";font-size:1.3889em;font-weight:400;letter-spacing:0}
+.mg-by:has(+.mg-body>:is(ul,ol,dl,pre,table):first-child),.mg-draw>.mg-by,.mg-scene>.mg-by{float:none;display:block;margin:0 0 .2em}
+.mg-run>.mg-by{float:none;margin:0}
+.mg-gloss{color:inherit;border-bottom:2px dotted var(--mg-accent);cursor:help;position:relative}
+.mg-gloss:not([data-open]):is(:hover,:focus-visible)::before{content:attr(data-def);position:absolute;left:0;top:100%;margin-top:5px;z-index:20;width:max-content;max-width:min(46ch,70vw);padding:6px 10px;color:var(--mg-ink);background:var(--mg-bg);border:1px solid var(--mg-rule);border-left:3px solid var(--mg-accent);font-size:.9em;line-height:1.4;font-style:normal;font-weight:400;white-space:normal;box-shadow:0 4px 14px rgb(0 0 0 / .18)}
+.mg-def{font-style:italic;font-weight:400;background:var(--mg-bg);border-radius:3px;padding:.1em .15em .1em 0;-webkit-box-decoration-break:clone;box-decoration-break:clone}
+.mg-gloss:not([data-open])+.mg-def{display:none}
 .mg-draw{padding:10px 30px 8px 14px}.mg-draw svg{display:block;max-width:100%;height:auto;color:var(--mg-ink)}
 .mg-run{display:flex;flex-wrap:wrap;gap:8px;align-items:center;font-size:.9em}.mg-run code{flex:1 1 30ch;overflow-wrap:anywhere}
-.mg-x,.mg-btn{font:inherit;font-size:12px;line-height:1;color:var(--mg-ink);background:none;border:1px solid var(--mg-rule);border-radius:4px;padding:3px 7px;cursor:pointer}
-.mg-x{position:absolute;top:5px;right:5px;border-color:transparent;opacity:0;padding:3px 5px}
-.mg:hover>.mg-x,.mg-x:focus-visible{opacity:.8}.mg-x:hover{opacity:1;border-color:var(--mg-rule)}
-.mg-rewrite>.mg-x{top:0;right:-4px}
-.mg-off,.mg-replaced,html.mg-hide-all .mg-note,html.mg-hide-all .mg-draw,html.mg-hide-all .mg-scene,html.mg-hide-all .mg-run,html.mg-hide-all .mg-rewrite{display:none !important}
-html.mg-hide-all .mg-replaced{display:revert !important}
-html.mg-hide-all .mg-gloss,.mg-gloss.mg-off{display:inline !important;color:inherit;border:0;cursor:auto}
-html.mg-hide-all .mg-gloss::before,html.mg-hide-all .mg-gloss::after,.mg-gloss.mg-off::before,.mg-gloss.mg-off::after{display:none}
-#mg-focus{position:absolute;width:3px;border-radius:2px;background:var(--mg-accent);opacity:.55;pointer-events:none;z-index:9;transition:top .18s ease,height .18s ease,left .18s ease,opacity .3s}
-#mg-focus[data-source="gaze"]{opacity:.35;width:4px}
+.mg-x,.mg-btn{font:inherit;font-size:max(.8em,13px);font-style:normal;font-weight:400;line-height:1;color:var(--mg-ink);background:none;border:1px solid var(--mg-accent);border-radius:4px;padding:3px 7px;cursor:pointer;user-select:none;-webkit-user-select:none}
+.mg-x::before{content:"\\2715"}
+.mg-x{position:absolute;top:3px;right:3px;display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;min-width:24px;min-height:24px;padding:0;font-size:14px;border-color:transparent;opacity:0}
+.mg:hover>.mg-x,.mg-cur>.mg-x,.mg:focus-visible>.mg-x,.mg-x:hover,.mg-x:focus-visible{opacity:1}
+.mg-x:hover,.mg-x:focus-visible{border-color:var(--mg-accent)}
+.mg-def>.mg-x{position:static;opacity:1;vertical-align:middle;margin:-6px 0 -5px 1px}
+.mg-orig-btn{float:right;box-sizing:border-box;min-height:24px;margin:.05em 0 0 .8em}
+.mg-orig-btn[aria-pressed="true"]{background:var(--mg-accent);color:var(--mg-bg)}
+.mg:focus-visible,.mg-x:focus-visible,.mg-btn:focus-visible,.mg-tick:focus-visible{outline:2px solid var(--mg-accent);outline-offset:2px}
+.mg-off:not(.mg-gloss),.mg-replaced:not(.mg-orig){display:none !important}
+.mg-replaced.mg-orig{text-decoration:line-through;text-decoration-color:var(--mg-accent);text-decoration-thickness:1px;opacity:.8}
+.mg-gloss.mg-off{border:0;cursor:auto}
+.mg-gloss.mg-off::before,.mg-gloss.mg-off+.mg-def{display:none}
+#mg-focus{position:absolute;width:2px;border-radius:1px;background:var(--mg-mark);opacity:.9;pointer-events:none;z-index:9;transition:top .18s ease,height .18s ease,left .18s ease,opacity .3s}
+#mg-focus[data-source="gaze"]{width:0;border-radius:0;background:none;border-left:2px dotted var(--mg-mark)}
+#mg-ticks{position:absolute;left:0;top:0;width:0;height:0;z-index:9}
+.mg-tick{position:absolute;width:24px;height:24px;margin:0;padding:0;border:0;border-radius:4px;background:none;cursor:pointer}
+.mg-tick::before{content:"";position:absolute;left:4px;top:5px;height:14px;border-left:3px dotted var(--mg-accent)}
+.mg-tick:hover{background:var(--mg-bg)}
 [data-mg]{scroll-margin-top:90px}
 .mg-flash{animation:mg-flash 1.6s ease-out 1}
 @keyframes mg-blink{50%{opacity:0}}
-@keyframes mg-flash{0%{background-color:var(--mg-bg);box-shadow:0 0 0 6px var(--mg-bg)}100%{background-color:transparent;box-shadow:0 0 0 6px transparent}}
+@keyframes mg-flash{0%{box-shadow:0 0 0 3px var(--mg-accent)}100%{box-shadow:0 0 0 3px transparent}}
 @media (prefers-reduced-motion:reduce){.mg-live::after,.mg-flash{animation:none}#mg-focus{transition:none}}
 `;
 
@@ -72,7 +110,9 @@ export class DocView {
 	/**
 	 * @iframe: the <iframe> element.
 	 * @hooks:  {onFocus(block, source), onSelection(text), onScroll(), onKey(event), onRemove(editId),
-	 *           onRun(command), onOpen(path), onPointerMove(x, y), onReady()}
+	 *           onRun(command), onOpen(path), onPointerMove(x, y), onReady(),
+	 *           onPeek(blockId): the reader opened the hidden edits of a passage,
+	 *           onTone(tone, ground): the page was measured as 'light' or 'dark', ground is [r, g, b]}
 	 */
 	constructor(iframe, hooks = {}) {
 		this.frame = iframe;
@@ -85,6 +125,10 @@ export class DocView {
 		this.vote = new FocusVote();      // steadies the block chosen by gaze
 		this.hover = null;
 		this.clicked = null;
+		this.peek = new Set();            // blocks whose edits show although the filter hides them
+		this.ticks = new Map();           // block id -> the tick that stands for its hidden edits
+		this.cur = null;                  // id of the edit under the focus marker
+		this.tone = null;                 // 'light' or 'dark': the page as it is painted
 	}
 
 	get win() { return this.frame.contentWindow; }
@@ -94,6 +138,7 @@ export class DocView {
 	async load(doc, edits = []) {
 		this.doc = doc;
 		this.blocks = []; this.byId.clear(); this.edits.clear(); this.focus = null; this.vote.reset(); this.voted = null;
+		this.peek.clear(); this.ticks.clear(); this.cur = null; this.tone = null;
 		await new Promise((resolve, reject) => {
 			this.frame.onload = resolve; this.frame.onerror = reject;
 			this.frame.src = `/docfile/${doc.id}/__doc__`;
@@ -102,6 +147,8 @@ export class DocView {
 		const d = this.dom;
 		const st = d.createElement('style'); st.id = 'mg-style'; st.textContent = STYLE + (this.hooks.extraStyle || ''); d.head.appendChild(st);
 		this.marker = d.createElement('div'); this.marker.id = 'mg-focus'; this.marker.style.opacity = 0; d.documentElement.appendChild(this.marker);
+		this.tickLayer = d.createElement('div'); this.tickLayer.id = 'mg-ticks'; d.documentElement.appendChild(this.tickLayer);      // outside the text flow, like the marker
+		this.measureTone();
 		for (const td of d.querySelectorAll('.stack td:not([data-l])')) {     // the page's own labelling script does not run in the sandbox
 			let i = 0, p = td; while ((p = p.previousElementSibling)) i += p.colSpan;
 			td.dataset.l = td.closest('table').rows[0]?.cells[i]?.textContent || '';
@@ -160,16 +207,64 @@ export class DocView {
 		return blocks;
 	}
 
+	/**
+	 * measureTone() - choose Claude's palette from the page as it is painted.
+	 *
+	 * Walks up from the content to the first opaque background and takes its relative luminance,
+	 * in whatever colour space the page wrote that colour.
+	 * A page that paints none stands on the browser's canvas, whose colour is read; a page that
+	 * paints a picture is judged by the colour of its text. The declared colour scheme is not
+	 * asked: many dark pages set a background and a colour and nothing else, and light-dark()
+	 * would then give them the palette for white paper.
+	 *
+	 * Return: {tone: 'light' | 'dark', ground: [r, g, b], L: relative luminance of the ground}.
+	 */
+	measureTone() {
+		const d = this.dom, w = this.win;
+		const root = d.querySelector('main') || d.querySelector('article') || d.body;
+		// The browser reports a colour in the colour space the page wrote it in. One that is not sRGB (oklch, lab,
+		// display-p3) is given back to the browser to mix in sRGB, which converts it.
+		const probe = d.createElement('div'); d.documentElement.appendChild(probe);
+		const ask = s => { probe.style.backgroundColor = ''; probe.style.backgroundColor = s; return rgba(w.getComputedStyle(probe).backgroundColor); };
+		const read = s => rgba(s) || ask(`color-mix(in srgb, ${s} 100%, transparent)`);
+		const bytes = c => c.slice(0, 3).map(v => Math.round(Math.min(255, Math.max(0, v))));
+		let ground = null, picture = false;
+		for (let e = root; e && !ground && !picture; e = e.parentElement) {
+			const cs = w.getComputedStyle(e), c = read(cs.backgroundColor);
+			if (c && c[3] > 0.5) ground = bytes(c);
+			else picture = cs.backgroundImage !== 'none';                   // a gradient or a picture: its colour cannot be read here
+		}
+		if (!ground && !picture) { const c = ask('Canvas'); ground = c && bytes(c); }      // nothing is painted: the browser's canvas, light or dark by the scheme the page allows
+		if (!ground) { const ink = read(w.getComputedStyle(root).color); ground = ink && toneOf(luminance(ink)) === 'light' ? [18, 18, 18] : [255, 255, 255]; }
+		probe.remove();
+		const L = luminance(ground), tone = toneOf(L);
+		d.documentElement.dataset.mgTone = tone;
+		const changed = tone !== this.tone;
+		this.tone = tone; this.ground = ground;
+		if (changed) this.hooks.onTone?.(tone, ground);
+		return { tone, ground, L };
+	}
+
+	/** calm() - true when the reader asked the system for less motion: scripted scrolls and flights then jump. */
+	calm() { return !!this.win?.matchMedia?.('(prefers-reduced-motion: reduce)').matches; }
+
 	blockList() { return this.blocks.map(({ id, tag, text, section }) => ({ id, tag, text: text.slice(0, 1200), section })); }
 	block(id) { return this.byId.get(id) || null; }
 
 	#wire() {
 		const d = this.dom, w = this.win;
+		// A control of Claude's that was clicked with the pointer gives the keyboard back, so that Space pages
+		// again and Enter does not press it a second time. Capture: scene controls stop the event on its way up.
+		d.addEventListener('click', e => { if (e.detail > 0) e.target.closest?.(CONTROL)?.blur(); }, true);
 		d.addEventListener('click', e => {
 			const t = e.target;
-			if (t.closest?.('.mg-x')) { e.preventDefault(); this.hooks.onRemove?.(t.closest('[data-edit]').dataset.edit); return; }
+			const tick = t.closest?.('.mg-tick');
+			if (tick) { e.preventDefault(); this.#peekAt(tick.dataset.block, e.detail === 0); return; }
+			const host = t.closest?.('[data-edit], [data-for]'), editId = host?.dataset.edit || host?.dataset.for;
+			if (t.closest?.('.mg-x')) { e.preventDefault(); this.hooks.onRemove?.(editId); return; }
+			if (t.closest?.('.mg-orig-btn')) { e.preventDefault(); this.showOriginal(editId); return; }
 			if (t.closest?.('.mg-btn[data-run]')) { e.preventDefault(); this.hooks.onRun?.(t.closest('[data-run]').dataset.run); return; }
-			const g = t.closest?.('.mg-gloss'); if (g && !g.classList.contains('mg-off')) g.toggleAttribute('data-open');
+			const g = t.closest?.('.mg-gloss'); if (g && !g.classList.contains('mg-off')) this.toggleGloss(g.dataset.edit);
 			const a = t.closest?.('a[href]');
 			if (a) {
 				const href = a.getAttribute('href');
@@ -183,7 +278,7 @@ export class DocView {
 				}
 			}
 			const b = this.#blockOf(t);
-			if (b) { this.clicked = { id: b.id, t: Date.now() }; this.setFocus(b.id, 'click'); }
+			if (b) { this.clicked = { id: b.id, t: Date.now() }; this.setFocus(b.id, 'click', editId ? { edit: editId } : {}); }
 		});
 		d.addEventListener('selectionchange', () => {
 			const s = w.getSelection(); const text = s && !s.isCollapsed ? norm(s.toString()) : '';
@@ -196,8 +291,20 @@ export class DocView {
 			raf = w.requestAnimationFrame(() => { raf = 0; const b = this.#blockOf(e.target); if (b) this.hover = { id: b.id, t: Date.now() }; this.hooks.onPointerMove?.(e.clientX, e.clientY); });
 		}, { passive: true });
 		w.addEventListener('scroll', () => { this.#placeMarker(); this.hooks.onScroll?.(); }, { passive: true });
-		w.addEventListener('resize', () => this.#placeMarker());
-		for (const type of ['keydown', 'keyup']) d.addEventListener(type, e => this.hooks.onKey?.(e));
+		w.addEventListener('resize', () => this.#placeMarks());
+		// Text that opens or closes (a definition, an original, a scene step) moves what follows: the marks follow.
+		new w.ResizeObserver(() => this.#placeMarks()).observe(d.body);
+		// The page may follow the desktop's colour scheme: measure it again when that changes.
+		w.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => this.measureTone());
+		for (const type of ['keydown', 'keyup']) d.addEventListener(type, e => {
+			// Enter and Space belong to the control that holds the keyboard: a gloss opens, a button is pressed.
+			const ctl = (e.key === 'Enter' || e.key === ' ') && !e.ctrlKey && !e.metaKey && !e.altKey && e.target.closest?.(CONTROL);
+			if (ctl && ctl.matches(':focus-visible')) {
+				if (ctl.matches('.mg-gloss')) { e.preventDefault(); if (type === 'keydown' && !e.repeat) this.toggleGloss(ctl.dataset.edit); }
+				return;
+			}
+			this.hooks.onKey?.(e);
+		});
 		for (const type of ['wheel', 'touchmove']) w.addEventListener(type, () => this.hooks.onManualScroll?.(), { passive: true });
 	}
 
@@ -260,22 +367,124 @@ export class DocView {
 		return norm((pre.innerText || '').split('\n')[i] || '');
 	}
 
-	/** setFocus() - mark the block the next question is about. */
+	/**
+	 * setFocus() - mark the block the next question is about.
+	 * @extra: {edit: id of one of Claude's edits on that block}: the marker then stands beside
+	 *         that edit (the reader clicked it, or came to it with nextEdit()).
+	 */
 	setFocus(id, source = 'click', extra = {}) {
 		const b = this.byId.get(id); if (!b) return;
 		const changed = this.focus?.id !== id;
 		this.focus = { id, source, t: Date.now(), ...extra };
 		this.marker.dataset.source = source;
 		this.#placeMarker();
+		this.#markCurrent();
 		if (changed) this.hooks.onFocus?.(b, source);
 	}
-	clearFocus() { this.focus = null; this.marker.style.opacity = 0; }
+	clearFocus() { this.focus = null; this.marker.style.opacity = 0; this.#markCurrent(); }
+
+	// An edit shows when the filter lets it and it is rendered: one inside a closed <details> is not. Such an
+	// element still reports a box, the one it would have; checkVisibility() tells.
+	#shown(rec) { return !!rec?.el?.isConnected && !rec.off && !rec.old && rec.el.checkVisibility(); }
 
 	#placeMarker() {
 		if (!this.focus) return;
 		const b = this.byId.get(this.focus.id); if (!b) return;
-		const r = this.#visibleEl(b).getBoundingClientRect(), w = this.win;
-		Object.assign(this.marker.style, { left: Math.max(2, r.left + w.scrollX - 12) + 'px', top: r.top + w.scrollY + 'px', height: r.height + 'px', opacity: '' });
+		const w = this.win, rec = this.edits.get(this.focus.edit);
+		const host = this.#visibleEl(b).getBoundingClientRect();
+		const r = this.#shown(rec) ? rec.el.getBoundingClientRect() : host;
+		// A gloss stands inside a line: the marker keeps to the gutter of its passage, beside the lines of the gloss.
+		const left = (rec?.def ? host : r).left;
+		Object.assign(this.marker.style, { left: Math.max(2, left + w.scrollX - 12) + 'px', top: r.top + w.scrollY + 'px', height: r.height + 'px', opacity: '' });
+	}
+	#placeMarks() { this.#placeMarker(); this.#placeTicks(); }
+
+	/**
+	 * editAtFocus() - the edit under the focus marker: the one the reader clicked or came to with
+	 * nextEdit(), else the newest edit that shows on the passage in focus. An answer that is still
+	 * being written counts as the newest, so that a "remove" key does not take the edit before it.
+	 *
+	 * Return: its id, or null. It is the edit whose remove control shows, and the one a "remove" key takes.
+	 */
+	editAtFocus() {
+		const f = this.focus; if (!f) return null;
+		if (f.edit && this.#shown(this.edits.get(f.edit))) return f.edit;
+		let best = null;
+		for (const r of this.edits.values()) if (r.target === f.id && (r.writing || this.#shown(r)) && (!best || r.edit.t >= best.edit.t)) best = r;
+		return best ? best.edit.id : null;
+	}
+	#markCurrent() {
+		const id = this.editAtFocus();
+		if (id === this.cur) return;
+		this.edits.get(this.cur)?.el?.classList.remove('mg-cur');
+		this.edits.get(id)?.el?.classList.add('mg-cur');
+		this.cur = id;
+	}
+
+	/** #stops() - where nextEdit() stops, in document order: every edit that shows, and every passage whose edits are hidden. */
+	#stops() {
+		const out = [];
+		for (const r of this.edits.values()) if (this.#shown(r) && this.byId.has(r.target)) out.push({ el: r.el, edit: r.edit.id, block: r.target });
+		for (const [id, tick] of this.ticks) { const b = this.byId.get(id); if (b && !tick.hidden) out.push({ el: this.#visibleEl(b), tick, block: id }); }
+		return out.sort((a, b) => (a.el === b.el ? (a.tick ? -1 : 1) : a.el.compareDocumentPosition(b.el) & 4 ? -1 : 1));
+	}
+
+	/**
+	 * nextEdit() - move the focus marker to the next edit by Claude in document order and bring it into view.
+	 * @dir: 1 for the next edit, -1 for the previous one.
+	 *
+	 * The keyboard goes with the marker: Enter opens a gloss, Tab reaches the buttons of a note
+	 * or a rewrite. A passage whose edits the filter hides is a stop too; the keyboard is then
+	 * on its tick and Enter shows them.
+	 *
+	 * Return: true if the marker moved, false when there is no further edit in that direction.
+	 */
+	nextEdit(dir = 1) {
+		const stops = this.#stops(), f = this.focus, step = dir < 0 ? -1 : 1;
+		const active = this.dom.activeElement;
+		let i = stops.findIndex(s => (s.edit ? s.edit === f?.edit : s.tick === active));
+		let s;
+		if (i >= 0) s = stops[i + step];
+		else if (f && this.byId.has(f.id)) {
+			const here = this.byId.get(f.id).el, at = el => here.compareDocumentPosition(el);
+			s = step > 0 ? stops.find(x => (x.tick && x.block === f.id) || at(x.el) & 4) : stops.findLast(x => at(x.el) & 2);
+		} else s = step > 0 ? stops[0] : stops.at(-1);
+		if (!s) return false;
+		this.clicked = { id: s.block, t: Date.now(), coming: true };           // holds the focus here as a click does, while the view scrolls to it
+		this.setFocus(s.block, 'key', s.edit ? { edit: s.edit } : {});
+		(s.tick || s.el).focus(KEYBOARD);
+		this.reveal(s.el);
+		return true;
+	}
+
+	/** toggleGloss() - open or close the meaning of a gloss. @open: true or false; left out, the other state. */
+	toggleGloss(id, open) {
+		const el = this.edits.get(id)?.el; if (!el?.classList.contains('mg-gloss')) return;
+		el.toggleAttribute('data-open', open);
+		el.setAttribute('aria-expanded', String(el.hasAttribute('data-open')));
+	}
+
+	/**
+	 * showOriginal() - show or hide the author's text above a rewrite.
+	 * @on: true or false; left out, the other state. The choice belongs to this edit and lasts
+	 *      until the document is left; it is not stored.
+	 */
+	showOriginal(id, on) {
+		const rec = this.edits.get(id); if (rec?.edit.tag !== 'rewrite') return;
+		rec.original = on ?? !rec.original;
+		this.refreshFilter();
+	}
+
+	/** #peekAt() - show the hidden edits of one passage until the filter changes. @keyboard: the tick was pressed by key. */
+	#peekAt(blockId, keyboard) {
+		this.peek.add(blockId);
+		this.refreshFilter();
+		const first = this.#stops().find(s => s.edit && s.block === blockId);
+		this.clicked = { id: blockId, t: Date.now() };
+		this.setFocus(blockId, keyboard ? 'key' : 'click', first ? { edit: first.edit } : {});
+		for (const r of this.edits.values()) if (r.target === blockId && this.#shown(r)) this.flash(r.edit.id);
+		if (first) { if (keyboard) first.el.focus(KEYBOARD); this.reveal(first.el); }      // the tick is gone: the keyboard moves to what it stood for
+		this.hooks.onPeek?.(blockId);
 	}
 
 	/**
@@ -299,12 +508,18 @@ export class DocView {
 			const v = this.voted;
 			if (v && this.byId.has(v.id)) return { block: this.byId.get(v.id), source: 'gaze', confidence: v.confidence, alternatives: v.others.map(id => this.byId.get(id)).filter(Boolean), line: this.lineAt(v.id, gaze.y) };
 		}
-		if (this.clicked && now - this.clicked.t < 120e3 && this.#onScreen(this.clicked.id)) return { block: this.byId.get(this.clicked.id), source: 'click', confidence: 0.95, alternatives: [] };
+		// A stop of nextEdit() holds the focus like a click, also for the moment the view takes to scroll to it.
+		const c = this.clicked;
+		if (c && now - c.t < 120e3 && (this.#onScreen(c.id) || (c.coming && now - c.t < 1500))) return { block: this.byId.get(c.id), source: 'click', confidence: 0.95, alternatives: [] };
 		if (this.hover && now - this.hover.t < 8e3 && this.#onScreen(this.hover.id)) return { block: this.byId.get(this.hover.id), source: 'pointer', confidence: 0.7, alternatives: [] };
 		const b = this.blockAtY(w.innerHeight * 0.38);
 		return b ? { block: b, source: 'reading line', confidence: 0.4, alternatives: [] } : null;
 	}
-	#onScreen(id) { const r = this.rectOf(id); return !!r && r.bottom > 0 && r.top < this.win.innerHeight; }
+	#onScreen(id) {
+		const h = this.win.innerHeight, on = r => !!r && r.bottom > 0 && r.top < h;
+		const rec = this.focus?.id === id ? this.edits.get(this.focus.edit) : null;      // the marked edit stands for its passage
+		return on(this.rectOf(id)) || (this.#shown(rec) && on(rec.el.getBoundingClientRect()));
+	}
 
 	/** context() - what Claude is told about a block: the block, its neighbours, its section, edits near it. */
 	context(id) {
@@ -333,57 +548,88 @@ export class DocView {
 		return s ? { block: s, before: false } : null;
 	}
 
-	#chrome(el, edit) {
+	/** #chrome() - what a block edit carries from its first letter: its id, its time, and the label that says who wrote it. */
+	#chrome(rec) {
+		const { el, edit } = rec, d = this.dom;
 		el.dataset.edit = edit.id; el.dataset.t = edit.t;
-		el.title = `Claude · ${hhmm(edit.t)}${edit.question ? ` · “${edit.question.slice(0, 90)}”` : ''}`;
-		if (edit.tag !== 'gloss') {
-			const x = this.dom.createElement('button'); x.className = 'mg-x'; x.type = 'button'; x.textContent = '✕'; x.setAttribute('aria-label', 'Remove this edit'); x.title = 'Remove this edit';
-			el.appendChild(x);
+		el.tabIndex = -1;                                                     // nextEdit() puts the keyboard here; Tab does not stop
+		if (edit.tag !== 'rewrite') el.setAttribute('role', 'note');          // a rewrite stays the paragraph, item or heading it replaces
+		const by = d.createElement('span'); by.className = 'mg-by'; by.textContent = byline(edit.tag, edit.t); by.title = this.#about(edit);
+		el.appendChild(by); rec.by = by;
+	}
+	#about(edit) { return `Claude · ${fullTime(edit.t)}${edit.question ? ` · “${edit.question.slice(0, 90)}”` : ''}`; }
+
+	/**
+	 * #controls() - the buttons of a finished edit: "original" on a rewrite, and the remove control.
+	 * @host: the element that receives the remove control.
+	 *
+	 * They are added when the edit is complete: an edit that is still being written is stopped, not removed.
+	 */
+	#controls(rec, host) {
+		const d = this.dom;
+		if (rec.edit.tag === 'rewrite') {
+			const o = d.createElement('button'); o.type = 'button'; o.className = 'mg-btn mg-orig-btn'; o.textContent = 'original';
+			o.title = 'Show the author’s text above this rewrite'; o.setAttribute('aria-pressed', 'false');
+			rec.by.after(o); rec.origBtn = o;
 		}
+		const x = d.createElement('button'); x.className = 'mg-x'; x.type = 'button'; x.setAttribute('aria-label', 'Remove this edit'); x.title = 'Remove this edit';      // its cross is drawn by the style sheet: the text of the page stays the text
+		host.appendChild(x);
 	}
 
-	#insertAfter(el, where) {
+	/**
+	 * #insertAfter() - place a block edit made at time @t: after its block, in the order the edits were written.
+	 * On a list item it goes inside the item, so that the list keeps its shape: see #rehome().
+	 */
+	#insertAfter(el, where, t) {
 		const { block, before } = where;
 		const host = block.el;
 		if (before) { host.before(el); return; }
-		if (host.matches('li, dd')) { host.appendChild(el); return; }
-		let ref = host;                                                       // stack after earlier edits on the same block
-		while (ref.nextElementSibling?.classList.contains('mg')) ref = ref.nextElementSibling;
+		const later = n => n.matches(BLOCK_EDIT) && +n.dataset.t > t;         // an edit that is brought back takes its old place among the others
+		if (host.matches('li, dd')) { const home = this.#visibleEl(block); home.insertBefore(el, [...home.children].find(later) || null); return; }
+		let ref = host;                                                       // stack after earlier edits on the same block; rewrites stay next to it
+		while (ref.nextElementSibling?.classList.contains('mg-rewrite')) ref = ref.nextElementSibling;
+		while (ref.nextElementSibling?.classList.contains('mg') && !later(ref.nextElementSibling)) ref = ref.nextElementSibling;
 		ref.after(el);
 	}
 
 	/**
 	 * begin() - start rendering an op while it streams.
-	 * @edit: {id, t, tag, attrs, anchor, question}; content arrives through update().
+	 * @edit: {id, t, tag, attrs, anchor, question, live}; content arrives through update().
+	 * @o:    {restored: the edit was removed and is put back}.
 	 *
 	 * Return: {update(content), commit(content) -> edit|null, cancel()}, or null if the op has
 	 * no place in the document (point, codelink).
 	 */
-	begin(edit) {
+	begin(edit, { restored = false } = {}) {
 		const d = this.dom;
 		const where = this.#resolve(edit.anchor);
 		if (!where && edit.tag !== 'gloss') return null;
 		let el = null, body = null;
 		const tag = edit.tag === 'rewrite' && !where.block.el.matches(TEXTUAL) ? 'note' : edit.tag;      // code and tables are explained, not replaced
-		const rec = { edit: { ...edit, tag }, el: null, target: where?.block.id };
+		const fresh = !!edit.live || restored;                                // written or put back while the reader watches
+		const rec = { edit: { ...edit, tag }, el: null, target: where?.block.id, off: false, old: false, open: fresh, writing: true };
+		// The answer to a question shows where it is written, whatever the filter hides at that moment.
+		if (fresh && where) this.peek.add(where.block.id);
 		if (tag === 'note' || tag === 'ask') {
 			el = d.createElement('aside'); el.className = 'mg mg-note mg-live' + (tag === 'ask' ? ' mg-ask' : '');
-			body = d.createElement('div'); el.appendChild(body);
-			this.#insertAfter(el, where);
+			body = d.createElement('div');
 		} else if (tag === 'rewrite') {
-			el = where.block.el.cloneNode(false); el.removeAttribute('data-mg'); el.removeAttribute('id'); el.classList.remove('mg-replaced', 'mg-flash'); el.classList.add('mg', 'mg-rewrite');
-			body = d.createElement('span'); el.appendChild(body);
-			let ref = where.block.el; while (ref.nextElementSibling?.classList.contains('mg-rewrite')) ref = ref.nextElementSibling;
-			ref.after(el);
+			el = where.block.el.cloneNode(false); el.removeAttribute('data-mg'); el.removeAttribute('id'); el.classList.remove('mg-replaced', 'mg-orig', 'mg-flash'); el.classList.add('mg', 'mg-rewrite');
+			body = d.createElement('span');
 		} else if (tag === 'draw' || tag === 'scene') {
 			el = d.createElement(tag === 'draw' ? 'figure' : 'div'); el.className = `mg mg-${tag}`;
-			body = d.createElement('div'); body.textContent = tag === 'draw' ? 'drawing …' : 'preparing explainer …'; body.style.opacity = .6; el.appendChild(body);
-			this.#insertAfter(el, where);
+			body = d.createElement('div'); body.textContent = tag === 'draw' ? 'drawing …' : 'preparing explainer …';
 		} else if (tag === 'run') {
-			el = d.createElement('div'); el.className = 'mg mg-run'; body = d.createElement('code'); el.appendChild(body);
-			this.#insertAfter(el, where);
+			el = d.createElement('div'); el.className = 'mg mg-run'; body = d.createElement('code');
 		} else if (tag !== 'gloss') return null;
-		if (el) { rec.el = el; this.#chrome(el, rec.edit); }
+		if (el) {
+			rec.el = el; this.#chrome(rec);
+			body.classList.add('mg-body'); el.appendChild(body);
+			if (tag === 'rewrite') {
+				let ref = where.block.el; while (ref.nextElementSibling?.classList.contains('mg-rewrite') && !(+ref.nextElementSibling.dataset.t > edit.t)) ref = ref.nextElementSibling;
+				ref.after(el);
+			} else this.#insertAfter(el, where, edit.t);
+		}
 		this.edits.set(edit.id, rec);
 		let pending = null, raf = 0;
 		const paint = () => {
@@ -400,6 +646,8 @@ export class DocView {
 				rec.edit.content = content;
 				const ok = this.#finish(rec, body, where);
 				if (!ok) { el?.remove(); this.edits.delete(edit.id); return null; }
+				rec.writing = false;
+				if (el) this.#controls(rec, el);
 				this.refreshFilter();
 				return rec.edit;
 			},
@@ -419,23 +667,31 @@ export class DocView {
 		if (edit.tag === 'draw') {
 			const svg = cleanSvg(content.slice(content.indexOf('<svg')));
 			if (!/<svg[\s>]/.test(svg)) return false;
-			body.style.opacity = ''; body.innerHTML = svg;
+			body.innerHTML = svg;
 			const s = body.querySelector('svg'); if (s && !s.getAttribute('viewBox') && s.getAttribute('width')) s.setAttribute('viewBox', `0 0 ${parseFloat(s.getAttribute('width'))} ${parseFloat(s.getAttribute('height')) || 300}`);
 			s?.removeAttribute('width'); s?.removeAttribute('height'); s?.setAttribute('role', 'img');
 			return !!s;
 		}
-		if (edit.tag === 'scene') { body.style.opacity = ''; body.textContent = ''; return this.hooks.mountScene ? this.hooks.mountScene(body, content, edit) : false; }
+		if (edit.tag === 'scene') { body.textContent = ''; return this.hooks.mountScene ? this.hooks.mountScene(body, content, edit) : false; }
 		if (edit.tag === 'run') {
 			body.textContent = content;
-			const b = d.createElement('button'); b.className = 'mg-btn'; b.type = 'button'; b.dataset.run = content; b.textContent = 'Put in terminal'; el.insertBefore(b, el.querySelector('.mg-x'));
+			const b = d.createElement('button'); b.className = 'mg-btn'; b.type = 'button'; b.dataset.run = content; b.textContent = 'Put in terminal'; el.appendChild(b);
 			return !!content;
 		}
 		if (edit.tag === 'gloss') {
-			const blk = where?.block || this.byId.get(edit.anchor?.block); if (!blk) return false;
+			const blk = where?.block || this.byId.get(edit.anchor?.block), meaning = norm(content.replace(/<[^>]+>/g, ''));
+			if (!blk || !meaning) return false;
 			const span = this.#wrapPhrase(this.#visibleEl(blk), edit.attrs?.phrase || '') || this.#wrapPhrase(blk.el, edit.attrs?.phrase || '');
 			if (!span) return false;
-			span.className = 'mg mg-gloss'; span.tabIndex = 0; span.dataset.def = norm(content.replace(/<[^>]+>/g, ''));
-			rec.el = span; this.#chrome(span, edit);
+			// The author's words become a button that keeps their colour; the meaning is Claude's and stands after them.
+			const def = d.createElement('span'); def.className = 'mg mg-def'; def.id = 'mg-def-' + edit.id; def.dataset.for = edit.id; def.title = this.#about(edit);
+			def.textContent = ` (${meaning})`;
+			span.className = 'mg mg-gloss'; span.dataset.edit = edit.id; span.dataset.t = edit.t; span.dataset.def = meaning;
+			span.setAttribute('aria-controls', def.id);
+			span.toggleAttribute('data-open', rec.open);                          // a new gloss shows its answer; a stored one waits closed
+			span.after(def);
+			rec.el = span; rec.def = def; rec.target = blk.id;
+			this.#controls(rec, def);
 			return true;
 		}
 		return false;
@@ -447,7 +703,7 @@ export class DocView {
 		for (const exact of [true, false]) {
 			walker.currentNode = root;
 			for (let n = walker.nextNode(); n; n = walker.nextNode()) {
-				if (n.parentElement.closest('.mg-gloss, .mg-x, script, style')) continue;
+				if (n.parentElement.closest('.mg-gloss, .mg-def, .mg-by, button, script, style')) continue;
 				const hay = exact ? n.data : n.data.toLowerCase();
 				const i = hay.indexOf(exact ? phrase : phrase.toLowerCase());
 				if (i < 0) continue;
@@ -460,10 +716,13 @@ export class DocView {
 		return null;
 	}
 
-	/** apply() - render a complete edit (stored, or just finished). Return: true if it was placed. */
-	apply(edit, { quiet = false } = {}) {
+	/**
+	 * apply() - render a complete edit (stored, or just finished). Return: true if it was placed.
+	 * @o: {quiet: do not flash it, restored: it was removed and is put back, so it shows and a gloss is open}.
+	 */
+	apply(edit, { quiet = false, restored = false } = {}) {
 		if (this.edits.has(edit.id)) return true;
-		const h = this.begin(edit);
+		const h = this.begin(edit, { restored });
 		if (!h) return false;
 		const done = h.commit(edit.content);
 		if (done && !quiet) this.flash(edit.id);
@@ -472,16 +731,31 @@ export class DocView {
 
 	flash(editId) { const el = this.edits.get(editId)?.el; if (el) { el.classList.remove('mg-flash'); void el.offsetWidth; el.classList.add('mg-flash'); } }
 
-	/** remove() - take an edit out of the document. */
+	/**
+	 * remove() - take an edit out of the document.
+	 * An edit that is still being written stays: its answer would go on into nothing and be stored all the same.
+	 *
+	 * Return: the edit as it was, so that it can be put back, or null.
+	 */
 	remove(editId) {
-		const rec = this.edits.get(editId); if (!rec) return;
-		if (rec.edit.tag === 'gloss' && rec.el) rec.el.replaceWith(...rec.el.childNodes); else rec.el?.remove();
+		const rec = this.edits.get(editId); if (!rec || rec.writing) return null;
+		if (rec.def) { const p = rec.el.parentNode; rec.def.remove(); rec.el.replaceWith(...rec.el.childNodes); p?.normalize(); }      // the author's words, whole again
+		else rec.el?.remove();
 		this.edits.delete(editId);
+		if (this.focus?.edit === editId) delete this.focus.edit;
 		this.refreshFilter();
+		return rec.edit;
 	}
 
-	/** setFilter() - set which edits are shown (see lib/timefilter.js). */
-	setFilter(filter) { this.filter = filter; this.refreshFilter(); }
+	/**
+	 * setFilter() - set which edits are shown (see lib/timefilter.js).
+	 * A passage the reader opened through its tick stays open until the filter changes.
+	 */
+	setFilter(filter) {
+		const f = this.filter;
+		if (f.mode !== filter.mode || f.amount !== filter.amount || f.unit !== filter.unit) this.peek.clear();
+		this.filter = filter; this.refreshFilter();
+	}
 
 	/** refreshFilter() - apply the filter to every edit. Return: {total, hidden}. */
 	refreshFilter(now = Date.now()) {
@@ -489,19 +763,80 @@ export class DocView {
 		d.documentElement.classList.toggle('mg-hide-all', this.filter.mode === 'none');
 		let hidden = 0;
 		const shownRewrite = new Map();                                       // block id -> latest visible rewrite
+		const lost = new Map();                                               // block id -> how many of its edits the filter hides
 		for (const rec of this.edits.values()) {
-			const off = isHidden(rec.edit.t, this.filter, now);
-			if (off) hidden++;
-			rec.el?.classList.toggle('mg-off', off && this.filter.mode !== 'none');
-			if (rec.edit.tag === 'rewrite' && rec.el && !off) { const cur = shownRewrite.get(rec.target); if (!cur || cur.edit.t <= rec.edit.t) shownRewrite.set(rec.target, rec); }
+			rec.off = isHidden(rec.edit.t, this.filter, now) && !this.peek.has(rec.target);
+			rec.old = false;
+			if (rec.off) { hidden++; if (rec.el && this.byId.has(rec.target)) lost.set(rec.target, (lost.get(rec.target) || 0) + 1); }
+			if (rec.edit.tag === 'rewrite' && rec.el && !rec.off) { const cur = shownRewrite.get(rec.target); if (!cur || cur.edit.t <= rec.edit.t) shownRewrite.set(rec.target, rec); }
 		}
 		for (const rec of this.edits.values()) {
-			if (rec.edit.tag !== 'rewrite' || !rec.el) continue;
-			if (!rec.el.classList.contains('mg-off') && shownRewrite.get(rec.target) !== rec) rec.el.classList.add('mg-off');      // an older rewrite of the same block
+			if (rec.edit.tag === 'rewrite' && rec.el && !rec.off && shownRewrite.get(rec.target) !== rec) rec.old = true;      // an older rewrite of the same block
+			this.#show(rec, now);
 		}
-		for (const b of this.blocks) b.el.classList.toggle('mg-replaced', shownRewrite.has(b.id));
+		for (const b of this.blocks) { const r = shownRewrite.get(b.id); b.el.classList.toggle('mg-replaced', !!r); b.el.classList.toggle('mg-orig', !!r?.original); }
+		this.#rehome(shownRewrite);
+		this.#setTicks(lost);
+		this.#markCurrent();
 		this.#placeMarker();
 		return { total: this.edits.size, hidden };
+	}
+
+	/**
+	 * #rehome() - keep the block edits of a list item where the reader sees them.
+	 * @shownRewrite: block id -> the rewrite that stands for that block now.
+	 *
+	 * A note on a list item stands inside the item. A rewrite of the item hides the item and all
+	 * that is in it, so while one shows, the notes stand inside the rewrite; they go back when it
+	 * is hidden or removed.
+	 */
+	#rehome(shownRewrite) {
+		for (const rec of this.edits.values()) {
+			const b = this.byId.get(rec.target), from = rec.el?.parentElement;
+			if (!from || !b?.el.matches('li, dd') || rec.edit.tag === 'rewrite' || !rec.el.matches(BLOCK_EDIT)) continue;
+			const home = shownRewrite.get(b.id)?.el || b.el;
+			if (from !== home && (from === b.el || from.classList.contains('mg-rewrite'))) home.insertBefore(rec.el, [...home.children].find(n => n.matches(BLOCK_EDIT) && +n.dataset.t > rec.edit.t) || null);
+		}
+	}
+
+	/** #show() - bring one edit's element in line with its state: hidden or not, its label, its buttons. */
+	#show(rec, now) {
+		const el = rec.el; if (!el) return;
+		const off = rec.off || rec.old;
+		el.classList.toggle('mg-off', off);
+		if (rec.by) { const text = byline(rec.edit.tag, rec.edit.t, now); if (rec.by.textContent !== text) rec.by.textContent = text; }      // "10:47" becomes "19 Dec" after midnight
+		rec.origBtn?.setAttribute('aria-pressed', String(!!rec.original));
+		if (!rec.def) return;
+		// A hidden gloss is the author's plain words again: not a button, not a stop for Tab.
+		if (off) for (const a of ['role', 'tabindex', 'aria-expanded']) el.removeAttribute(a);
+		else { el.setAttribute('role', 'button'); el.tabIndex = 0; el.setAttribute('aria-expanded', String(el.hasAttribute('data-open'))); }
+	}
+
+	/**
+	 * #setTicks() - one tick per passage that holds hidden edits, in the left gutter, outside the text flow.
+	 * @lost: block id -> number of its edits the filter hides.
+	 */
+	#setTicks(lost) {
+		let added = false;
+		for (const [id, tick] of this.ticks) if (!lost.has(id)) { tick.remove(); this.ticks.delete(id); }
+		for (const [id, n] of lost) {
+			let tick = this.ticks.get(id);
+			if (!tick) { tick = this.dom.createElement('button'); tick.type = 'button'; tick.className = 'mg-tick'; tick.dataset.block = id; this.ticks.set(id, tick); added = true; }
+			const text = `${n} edit${n > 1 ? 's' : ''} by Claude hidden`;
+			if (tick.title !== text) { tick.title = text; tick.setAttribute('aria-label', text); }
+		}
+		// Tab walks the ticks in the order of the passages. Re-attaching one drops the keyboard from it, so only when the set grew.
+		if (added) this.tickLayer.replaceChildren(...[...this.ticks].sort((a, b) => this.byId.get(a[0]).index - this.byId.get(b[0]).index).map(([, tick]) => tick));
+		this.#placeTicks();
+	}
+	#placeTicks() {
+		if (!this.ticks.size) return;
+		const w = this.win, at = [];
+		for (const [id, tick] of this.ticks) { const el = this.#visibleEl(this.byId.get(id)); at.push([tick, el.getBoundingClientRect(), el.checkVisibility()]); }      // read every box before moving any tick
+		for (const [tick, r, rendered] of at) {
+			tick.hidden = !rendered;                                            // the passage is folded away (a closed <details>)
+			Object.assign(tick.style, { left: Math.max(0, r.left + w.scrollX - 30) + 'px', top: r.top + w.scrollY + Math.min(r.height, 28) / 2 - 12 + 'px' });
+		}
 	}
 
 	editTimes() { return [...this.edits.values()].map(r => r.edit.t); }
@@ -520,7 +855,7 @@ export class DocView {
 		if (r.top - dy < top) dy = r.top - top;
 		if (Math.abs(dy) < 1) return 0;
 		this.hooks.onAutoScroll?.();
-		this.win.scrollBy({ top: dy, behavior: smooth ? 'smooth' : 'auto' });
+		this.win.scrollBy({ top: dy, behavior: smooth && !this.calm() ? 'smooth' : 'auto' });
 		return dy;
 	}
 }

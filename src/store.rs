@@ -12,7 +12,8 @@
 //!        source, removed}
 //!   t        creation time, ms since the epoch; the reader filters on it
 //!   anchor   block id plus neighbours, so an edit survives small changes to the document
-//!   removed  true once the reader deletes it (kept in the file, never shown)
+//!   removed  true once the reader deletes it. The record stays in the file and is not shown;
+//!            {removed: false} brings it back as it was (see patch_edit()).
 use crate::util::{self, dirs, html_escape, now_ms, read_json, short_id, squash, write_atomic};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -231,13 +232,24 @@ pub fn save_edit(id: &str, mut edit: Value) -> Result<Value, String> {
     Ok(edit)
 }
 
-/// patch_edit() - change fields of one edit (for example {removed: true}).
+/// patch_edit() - change fields of one edit.
+/// @id:      document id.
+/// @edit_id: the edit.
+/// @patch:   fields to set. {removed: true} removes the edit from view; the record is kept.
+///           {removed: false} restores it: the mark is dropped, so the record reads exactly as
+///           it did before the removal, with its own time and anchor.
+///
+/// Return: the edit after the change, or None when the document has no such edit or the file
+/// cannot be written.
 pub fn patch_edit(id: &str, edit_id: &str, patch: &Value) -> Option<Value> {
     let _g = edit_lock().lock().unwrap();
     let mut all = list_edits(id);
     let e = all.iter_mut().find(|e| e["id"] == edit_id)?;
     if let (Some(a), Some(b)) = (e.as_object_mut(), patch.as_object()) {
-        for (k, v) in b { if k != "id" { a.insert(k.clone(), v.clone()); } }
+        for (k, v) in b {
+            if k == "id" { continue; }
+            if k == "removed" && v != &Value::Bool(true) { a.remove(k); } else { a.insert(k.clone(), v.clone()); }
+        }
     }
     let out = e.clone();
     write_atomic(&edits_file(id), serde_json::to_vec(&all).unwrap().as_slice()).ok()?;
@@ -275,6 +287,32 @@ mod tests {
         assert_eq!(find_ci("abc", "abcd", 0), None);
         let t = strip_html("<head><title>x</title></head><nav>skip</nav><h1>Head</h1><p>a &lt; b <b>bold</b></p><script>var x = '<p>no</p>';</script><ul><li>one</li><li>two</li></ul><table><tr><td>1</td><td>2</td></tr></table>");
         assert_eq!(t, "Head\na < b bold\none\ntwo\n1 2\n");
+    }
+
+    #[test]
+    fn a_removed_edit_is_kept_and_comes_back_as_it_was() {
+        let doc = "0123456789ab";
+        let first = json!({ "id": "e1", "t": 1_700_000_000_000u64, "tag": "note", "anchor": { "block": "b1", "prev": "b0", "next": "b2", "section": "1. Neuron" }, "attrs": {}, "content": "<p>first</p>", "question": "why" });
+        let second = json!({ "id": "e2", "t": 1_700_000_060_000u64, "tag": "gloss", "anchor": { "block": "b1" }, "attrs": { "phrase": "weighted sum" }, "content": "a sum with weights" });
+        assert_eq!(save_edit(doc, first.clone()).unwrap(), first);
+        save_edit(doc, second.clone()).unwrap();
+
+        let gone = patch_edit(doc, "e1", &json!({ "removed": true })).unwrap();
+        assert_eq!(gone["removed"], true);
+        assert_eq!(gone["t"], first["t"], "removal does not touch the time");
+        assert_eq!(list_edits(doc).len(), 2, "the removed record stays in the file");
+        assert_eq!(list_edits(doc).iter().filter(|e| e["removed"] != true).count(), 1, "and is not among the edits that are shown");
+
+        let back = patch_edit(doc, "e1", &json!({ "removed": false })).unwrap();
+        assert_eq!(back, first, "restored: the record is what it was before the removal");
+        assert_eq!(list_edits(doc), vec![first.clone(), second.clone()], "in its old place in the file, oldest first");
+
+        // a patch cannot rename an edit, and an unknown edit is reported
+        assert_eq!(patch_edit(doc, "e2", &json!({ "id": "other", "content": "changed" })).unwrap()["id"], "e2");
+        assert_eq!(list_edits(doc)[1]["content"], "changed");
+        assert!(patch_edit(doc, "nope", &json!({ "removed": false })).is_none());
+        // restoring an edit that was never removed changes nothing
+        assert_eq!(patch_edit(doc, "e1", &json!({ "removed": false })).unwrap(), first);
     }
 
     #[test]

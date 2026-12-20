@@ -175,6 +175,6 @@ export class Reader {
 		await sleep(80);
 	}
 
-	edits() { return this.doc(() => [...document.querySelectorAll('[data-edit]')].map(el => ({ id: el.dataset.edit, cls: el.className, text: el.textContent.replace(/✕/g, '').trim().slice(0, 200), shown: el.getClientRects().length > 0, prev: el.previousElementSibling?.dataset.mg || null }))); }
+	edits() { return this.doc(() => [...document.querySelectorAll('[data-edit]')].map(el => ({ id: el.dataset.edit, cls: el.className, text: (el.querySelector(':scope > .mg-body') || el).textContent.replace(/✕/g, '').trim().slice(0, 200), shown: el.getClientRects().length > 0, prev: el.previousElementSibling?.dataset.mg || null }))); }
 	shot(name) { return this.page.screenshot({ path: path.join(OUT, name + '.png') }); }
 }

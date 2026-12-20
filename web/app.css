@@ -182,8 +182,11 @@ dialog label.row{display:flex;gap:8px;align-items:center;color:var(--ink)}
 dialog select{font:14px var(--sans);color:var(--ink);padding:6px;border:1px solid var(--edge);border-radius:5px;background:var(--panel)}
 .dlg-end{margin:14px 0 0;font:13px var(--mono)}
 
-#toast{position:fixed;left:50%;top:44px;transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:7px 14px;border-radius:7px;font:13px var(--mono);opacity:0;pointer-events:none;transition:opacity .25s;z-index:50;max-width:80vw}
-#toast.on{opacity:1}
+#toast{position:fixed;left:50%;top:44px;transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:7px 14px;border-radius:7px;font:13px var(--mono);opacity:0;visibility:hidden;pointer-events:none;transition:opacity .25s,visibility 0s .25s;z-index:50;max-width:80vw}
+#toast.on{opacity:1;visibility:visible;transition:opacity .25s}
+#toast.act{pointer-events:auto}
+#toast button{margin-left:8px;padding:2px 9px;background:none;color:inherit;border:1px solid currentColor;border-radius:5px;font:inherit;font-weight:600}
+#toast button:focus-visible{outline-color:currentColor}
 
 /* calibration overlay */
 #calib{position:fixed;inset:0;background:var(--bg);z-index:40;display:grid;place-items:center}
