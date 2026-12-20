@@ -1529,7 +1529,8 @@ whether two lines are equal.
   no command.
 - `GET /api/sys/window?title=<document.title>` gives a page the place of its own window, from
   the same two questions. It answers for a window of Margin with that title and for no other
-  program's window; of several, for the one focused last. It needs the token, as every route.
+  program's window; of several, and without `title`, for the one focused last. It needs the
+  token, as every route.
   It answers 404 when no compositor answers or no window of Margin has that title.
 
       GET /api/sys/window?title=Sample%3A%20a%20small%20network%20%C2%B7%20Margin
