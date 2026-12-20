@@ -989,12 +989,13 @@ pub fn route(ctx: &Arc<Ctx>, req: &Request, doc: &Doc, rest: &[&str]) -> Result<
             log_line(&doc.id, &json!({ "t": now_ms(), "turn": hint.rsplit_once('-').map(|(t, _)| t).unwrap_or(hint), "hint": hint, "outcome": outcome }));
             Response::json(200, &json!({ "ok": true, "known": known }))
         }
-        // GET /coach/log?n=50: the last turns, oldest first, and the state of the ceilings.
+        // GET /coach/log?n=50: the last turns, oldest first, and the state of the ceilings. "policy" passes on
+        // coach.policy of config.json as it is: the page's own waits and budgets (web/lib/coach.js), which the server does not use.
         ("GET", ["log"]) => {
             let n = req.query("n").and_then(|n| n.parse::<usize>().ok()).unwrap_or(50).clamp(1, 500);
             let cfg = Cfg::load();
             let (used, running) = { let mut st = state().lock().unwrap(); let now = Instant::now(); st.starts.retain(|t| now.duration_since(*t) < Duration::from_secs(3600)); (st.starts.len(), st.docs.get(&doc.id).and_then(|d| d.run.as_ref()).map(|r| r.turn.clone())) };
-            Response::json(200, &json!({ "turns": log_tail(&doc.id, n), "state": { "enabled": cfg.enabled, "model": cfg.model, "maxPerHour": cfg.max_per_hour, "minGapSeconds": cfg.min_gap.as_secs_f64(), "timeoutSeconds": cfg.timeout.as_secs_f64(), "usedThisHour": used, "running": running, "settingSources": if claude::sources_dropped() { Value::Null } else { config()["claude"]["settingSources"].clone() } } }))
+            Response::json(200, &json!({ "turns": log_tail(&doc.id, n), "state": { "enabled": cfg.enabled, "model": cfg.model, "maxPerHour": cfg.max_per_hour, "minGapSeconds": cfg.min_gap.as_secs_f64(), "timeoutSeconds": cfg.timeout.as_secs_f64(), "usedThisHour": used, "running": running, "settingSources": if claude::sources_dropped() { Value::Null } else { config()["claude"]["settingSources"].clone() }, "policy": config()["coach"]["policy"].clone() } }))
         }
         _ => Response::error(404, "no such route"),
     })
