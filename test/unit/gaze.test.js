@@ -1,14 +1,19 @@
 /**
- * gaze.test.js - eye tracking on simulated eyes.
+ * gaze.test.js - the blink gesture and the scroll controller on a flat synthetic face.
  *
  * A synthetic face (test/lib/simeye.js) looks where a simulated reader looks: at calibration
  * dots, then along lines of text, with noise, head sway, glances and blinks. The tests measure
- * what a person would feel: is the estimate close, does the page move smoothly, does it stay
- * still when it should, does the triple blink fire only when meant.
+ * what a person would feel: does the page move smoothly, does it stay still when it should,
+ * does the triple blink fire only when meant.
+ *
+ * The face here is flat and never changes distance, and the gaze model is the one from before
+ * the fan model (test/lib/oldmodel.js): these tests are about the controller, not about
+ * accuracy. Accuracy under head movement is in gaze-fan.test.js, on the physical simulator.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { features, OneEuro, Calibration, BlinkDetector, ScrollController, solve, NF } from '../../web/gaze/core.js';
+import { OneEuro, BlinkDetector, ScrollController, solve } from '../../web/gaze/core.js';
+import { features, Calibration, NF } from '../lib/oldmodel.js';
 import { makeSimEye } from '../lib/simeye.js';
 
 const W = 1280, H = 800;

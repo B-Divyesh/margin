@@ -1,20 +1,31 @@
 /**
  * gaze/index.js - eye tracking in the reader: camera, calibration, focus, scrolling, blink gesture.
  *
- *   camera 320x240 ──▶ face landmarks ──▶ core.features() ──▶ Calibration ──▶ point on the page
- *    (or a test source)       │                                                │
- *                             └──▶ BlinkDetector ── 3 blinks ──▶ pause/resume   ├──▶ app.gaze (focus for questions)
- *                                                                              └──▶ ScrollController ──▶ scrollBy()
+ *   camera 640x480 ──▶ face landmarks ──▶ fan.record() ──▶ learn.Gaze ──▶ point on the SCREEN ──▶ point in the window
+ *    (or a test source)       │              │   ▲                                               │
+ *                             │              │   └─ clicks: anchors (the reader looks where they click)
+ *                             │              └──▶ taps (recorder), ring (the last 1.5 s of records)  ├──▶ app.gaze (focus for questions)
+ *                             └──▶ BlinkDetector ── 3 blinks ──▶ pause/resume                        └──▶ ScrollController ──▶ scrollBy()
  *
  * States: off ─(Eyes)─▶ starting ─▶ on ◀─(3 blinks)─▶ paused ;  any ─(Eyes)─▶ off (camera released).
- * Frames never leave the page and are never stored: each is reduced to 10 numbers and dropped.
+ * Frames never leave the page and are never stored: each is reduced to a feature record and dropped.
  */
-import { features, OneEuro, Calibration, BlinkDetector, ScrollController } from './core.js';
+import { OneEuro, BlinkDetector, ScrollController } from './core.js';
+import { record } from './fan.js';
+import { Gaze, LEARN } from './learn.js';
+import { geometry, toScreen, toPage, sameScreen } from './geometry.js';
+import { runCalibration } from './screen.js';
 
 const BASE = '/vendor/mediapipe';
-const RATE = { read: 100, boost: 50, idle: 250 };           // ms between processed frames: reading (10/s), during a blink gesture (20/s), no face (4/s)
-const CAL_KEY = 'gazecal', CAL_MAX_AGE = 14 * 864e5;
-const GRID = [[0.5, 0.5], [0.08, 0.1], [0.92, 0.1], [0.92, 0.9], [0.08, 0.9], [0.5, 0.1], [0.92, 0.5], [0.5, 0.9], [0.08, 0.5]];
+const RATE = { read: 100, boost: 50, idle: 250 };           // ms between processed frames: reading (10/s), calibration and blink gesture (20/s), no face (4/s)
+const CAL_KEY = 'gazecal2', OLD_KEY = 'gazecal', CAL_MAX_AGE = 14 * 864e5;
+const CAPTURE = { low: [320, 240], medium: [640, 480], high: [1280, 720] };
+// MediaPipe low-passes the landmarks itself when frames come at video rate (a 3 degree eye movement shows 34 % in the
+// first frame). It derives the rate from the timestamps: frames stamped 100 s apart are not smoothed, and face
+// tracking from frame to frame is kept. scripts/gaze-step.mjs measures both.
+export const STAMP_MS = 100000;
+// The dot and the focus use a smoothed estimate. Tuned on the physical simulator's noise (test/unit/gaze-fan.test.js).
+export const SMOOTH = { minCutoff: 0.35, beta: 0.0004 };
 
 function hardwareGl() {
 	try {
@@ -24,36 +35,49 @@ function hardwareGl() {
 	} catch { return false; }
 }
 
-/** CameraSource - the webcam at low resolution, read through MediaPipe FaceLandmarker. */
+/** CameraSource - the webcam, read through MediaPipe FaceLandmarker. */
 class CameraSource {
-	constructor(prefer) { this.prefer = prefer; }
+	constructor(prefer, capture) { this.prefer = prefer; this.capture = CAPTURE[capture] ? capture : 'medium'; }
 	async start() {
-		this.stream = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 320 }, height: { ideal: 240 }, frameRate: { ideal: 20 }, facingMode: 'user' }, audio: false });
+		const [w, h] = CAPTURE[this.capture];
+		this.stream = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: w }, height: { ideal: h }, frameRate: { ideal: 30 }, facingMode: 'user' }, audio: false });
 		const v = this.video = document.createElement('video'); v.muted = true; v.playsInline = true; v.srcObject = this.stream;
 		await v.play();
 		const { FilesetResolver, FaceLandmarker } = await import(`${BASE}/vision_bundle.mjs`);
 		const files = await FilesetResolver.forVisionTasks(`${BASE}/wasm`);
+		// The transformation matrix and the blendshapes are off: the estimator does not read them. detail() switches them on for a test recording.
 		const make = delegate => FaceLandmarker.createFromOptions(files, { baseOptions: { modelAssetPath: `${BASE}/face_landmarker.task`, delegate }, runningMode: 'VIDEO', numFaces: 1, outputFaceBlendshapes: false, outputFacialTransformationMatrixes: false });
 		// With real graphics hardware the GPU path costs less processor time (measured here: +24 % of a core
 		// against +34 %). With a software renderer it is ten times slower, so the CPU path is used.
 		const prefer = this.prefer === 'CPU' || this.prefer === 'GPU' ? this.prefer : hardwareGl() ? 'GPU' : 'CPU';
 		try { this.model = await make(prefer); this.delegate = prefer; } catch { this.model = await make('CPU'); this.delegate = 'CPU'; }
-		this.aspect = (v.videoWidth || 4) / (v.videoHeight || 3); this.size = [v.videoWidth, v.videoHeight];
-		this.canvas = document.createElement('canvas'); this.canvas.width = v.videoWidth || 320; this.canvas.height = v.videoHeight || 240;
+		// What the camera gave, which may differ from what was asked for.
+		const st = this.stream.getVideoTracks()[0]?.getSettings?.() || {};
+		this.size = [v.videoWidth || w, v.videoHeight || h]; this.aspect = this.size[0] / this.size[1]; this.fps = st.frameRate || null;
+		this.canvas = document.createElement('canvas'); this.canvas.width = this.size[0]; this.canvas.height = this.size[1];
 		this.cx = this.canvas.getContext('2d', { willReadFrequently: true });
-		this.ms = 0; this.frames = 0; this.lastT = -1;
+		this.ms = 0; this.frames = 0; this.lastT = -1; this.n = 0; this.meta = null; this.seen = -1;
+		if (v.requestVideoFrameCallback) { const on = (now, meta) => { this.meta = meta; if (this.video === v) v.requestVideoFrameCallback(on); }; v.requestVideoFrameCallback(on); }
 	}
-	/** read() - landmarks of the newest frame, null when no face is in it, undefined when the frame is not new. */
+	/** detail() - also produce the facial transformation matrix and the blendshapes (for a test recording). */
+	async detail(on) { await this.model.setOptions({ outputFaceBlendshapes: !!on, outputFacialTransformationMatrixes: !!on }); this.detailed = !!on; }
+	/**
+	 * read() - landmarks of the newest frame, null when no face is in it, undefined when the frame is not new.
+	 * The result carries t, when the camera took the frame (page clock), and mt, the camera's media time.
+	 */
 	read(now) {
-		const v = this.video; if (!v || v.readyState < 2 || v.currentTime === this.lastT) return undefined;
-		this.lastT = v.currentTime;
+		const v = this.video, m = this.meta; if (!v || v.readyState < 2) return undefined;
+		if (m ? m.presentedFrames === this.seen : v.currentTime === this.lastT) return undefined;
+		this.lastT = v.currentTime; if (m) this.seen = m.presentedFrames;
 		const t0 = performance.now();
 		// The CPU path is given pixels, not the <video>: handed the element it finds no face (measured: 0 of 12 frames against 12 of 12).
 		let input = v;
 		if (this.delegate === 'CPU') { this.cx.drawImage(v, 0, 0, this.canvas.width, this.canvas.height); input = this.cx.getImageData(0, 0, this.canvas.width, this.canvas.height); }
-		const res = this.model.detectForVideo(input, now);
+		const res = this.model.detectForVideo(input, ++this.n * STAMP_MS);
 		const ms = performance.now() - t0; this.ms += (ms - this.ms) * (this.frames++ ? 0.1 : 1);
-		return res.faceLandmarks?.[0] ? { lm: res.faceLandmarks[0], aspect: this.aspect } : null;
+		if (!res.faceLandmarks?.[0]) return null;
+		const taken = m ? (m.captureTime || m.presentationTime) : 0, t = taken && Math.abs(taken - now) < 1000 ? taken : now;
+		return { lm: res.faceLandmarks[0], aspect: this.aspect, size: this.size, t, mt: m ? m.mediaTime * 1000 : null, matrix: res.facialTransformationMatrixes?.[0] || null, blend: res.faceBlendshapes?.[0]?.categories || null };
 	}
 	stop() { this.stream?.getTracks().forEach(t => t.stop()); this.model?.close?.(); this.video = this.model = this.stream = null; }
 }
@@ -61,62 +85,113 @@ class CameraSource {
 export async function init(app) {
 	const $ = id => document.getElementById(id);
 	const btn = $('eyes'), calBtn = $('eyes-cal'), dot = $('gaze-dot');
+	let TITLE = btn.title;
 	const G = {
-		state: 'off', source: null, makeSource: () => new CameraSource(app.settings.eyesDelegate), cal: null, err: null,
-		fx: new OneEuro({ minCutoff: 0.7, beta: 0.002 }), fy: new OneEuro({ minCutoff: 0.7, beta: 0.002 }),
-		blink: new BlinkDetector(), scroll: new ScrollController(),
+		state: 'off', source: null, makeSource: () => new CameraSource(app.settings.eyesDelegate, app.settings.eyesCapture), gaze: null, geo: null,
+		fx: new OneEuro(SMOOTH), fy: new OneEuro(SMOOTH), blink: new BlinkDetector(), scroll: new ScrollController(),
 		last: null, lastFrame: 0, lastFace: 0, boost: false, expectY: null, raf: 0, calibrating: null,
-		stats: { frames: 0, faces: 0, blinks: 0, triples: 0, scrolled: 0 },
+		ring: [],                 // frame records of the last 1.5 s, newest last
+		taps: [],                 // functions called with every frame record (the recorder)
+		conf: 1, low: false, why: '', lowSince: 0, offered: false, busy: 0,
+		stats: { frames: 0, faces: 0, blinks: 0, triples: 0, scrolled: 0, anchors: 0, ignored: 0, refits: 0 },
+		get err() { return G.gaze?.err || null; },
 	};
 	const view = app.view;
 
+	const label = () => {
+		const s = G.state;
+		btn.textContent = s === 'paused' ? 'Eyes: paused' : s === 'starting' ? 'Eyes…' : s !== 'on' ? 'Eyes' : G.busy > performance.now() ? 'Eyes: recalibrating…' : !G.low ? 'Eyes' : G.why === 'face' || G.why === 'eyes' ? 'Eyes: low light' : 'Eyes: unsure';
+		const i = G.gaze?.ready ? G.gaze.info() : null;
+		const why = { pose: 'your head is outside the postures seen in calibration', anchors: 'recent clicks were far from the estimate', screen: 'many estimates fall outside the screen', face: 'the face is small or dark in the camera picture', eyes: 'the eyes are nearly closed' }[G.why];
+		btn.title = TITLE + (i ? `\n${learned(i)}` : '') + (s === 'on' && G.low && why ? `\nUnsure now: ${why}. The marker follows the pointer until this passes.` : '');
+	};
+	const learned = i => `Learned from ${i.looks} look${i.looks === 1 ? '' : 's'} at ${i.distances} distance${i.distances === 1 ? '' : 's'}; ${i.refits ? `last refit ${new Date(i.refitT).toLocaleString()}` : 'no refit yet'}.`;
 	const setState = s => {
 		G.state = s;
 		btn.setAttribute('aria-pressed', String(s === 'on' || s === 'paused' || s === 'starting'));
-		btn.textContent = s === 'paused' ? 'Eyes: paused' : s === 'starting' ? 'Eyes…' : 'Eyes';
 		btn.dataset.state = s; calBtn.hidden = !(s === 'on' || s === 'paused');
-		if (s !== 'on') { app.gaze = null; dot.hidden = true; G.scroll.reset(); G.fx.reset(); G.fy.reset(); app.refreshFocus?.(); }
+		if (s !== 'on') { app.gaze = null; dot.hidden = true; G.scroll.reset(); G.fx.reset(); G.fy.reset(); G.low = false; G.conf = 1; app.refreshFocus?.(); }
+		label();
 	};
 
+	// ------------------------------------------------------------------------------ where the window is
+	let geoFn = async () => {
+		if (geoFn.missing) return null;
+		const r = await app.api('/api/sys/window');
+		if (r.status === 404) { geoFn.missing = true; return null; }               // no such route in this build: use the browser's numbers from now on
+		return r.ok ? r.json() : null;
+	};
+	let geoBusy = null;
+	/** refreshGeo() - ask where the window is. The estimator keeps working in screen coordinates; only the offset changes. */
+	const refreshGeo = () => (geoBusy ||= (async () => {
+		let win = null; try { win = await geoFn(); } catch { /* keep the browser's numbers */ }
+		const g = geometry(win, window), was = G.geo;
+		G.geo = g;
+		if (was && (was.ox !== g.ox || was.oy !== g.oy || was.k !== g.k)) { G.fx.reset(); G.fy.reset(); G.scroll.reset(); }
+		if (G.gaze) { G.gaze.setCamera(g.cam); G.gaze.screen = { w: g.sw, h: g.sh }; }
+		geoBusy = null; return g;
+	})());
+
 	// ------------------------------------------------------------------------------ calibration store
-	const saveCal = () => app.store.set(CAL_KEY, { w: innerWidth, h: innerHeight, t: Date.now(), err: G.err, samples: G.cal.samples.map(s => ({ f: s.f.map(v => +v.toFixed(5)), x: Math.round(s.x), y: Math.round(s.y), k: s.k })) });
+	const newGaze = () => new Gaze({ cam: G.geo.cam, screen: { w: G.geo.sw, h: G.geo.sh } });
+	let saveTimer = 0;
+	const saveCal = () => { clearTimeout(saveTimer); if (G.gaze?.ready) app.store.set(CAL_KEY, { t: Date.now(), screen: { w: G.geo.sw, h: G.geo.sh }, camera: G.source?.size || null, model: G.gaze.toJSON() }); };
+	const saveSoon = () => { clearTimeout(saveTimer); saveTimer = setTimeout(saveCal, 2000); };
+	/** loadCal() - the stored calibration, when it is of this format, fresh, and of this screen. Return '' or why not. */
 	const loadCal = () => {
 		const c = app.store.get(CAL_KEY, null);
-		if (!c || Date.now() - c.t > CAL_MAX_AGE || Math.abs(c.w - innerWidth) > innerWidth * 0.05 || Math.abs(c.h - innerHeight) > innerHeight * 0.05) return false;
-		const cal = new Calibration(c.samples); if (!cal.fit()) return false;
-		G.cal = cal; G.err = c.err; return true;
+		if (!c) return app.store.get(OLD_KEY, null) ? 'The calibration saved by an earlier version cannot be used: it did not record head movement.' : 'none';
+		if (Date.now() - c.t > CAL_MAX_AGE) return 'The stored calibration is more than two weeks old.';
+		if (!sameScreen(G.geo, c.screen)) return 'The stored calibration was made on another screen.';
+		const g = Gaze.from(c.model, { cam: G.geo.cam, screen: { w: G.geo.sw, h: G.geo.sh } });
+		if (!g) return 'The stored calibration could not be read.';
+		G.gaze = g; return '';
 	};
 
 	// ------------------------------------------------------------------------------ the loop
 	function frame(now) {
-		const due = G.boost ? RATE.boost : now - G.lastFace > 3000 ? RATE.idle : RATE.read;
+		const due = G.boost || G.calibrating ? RATE.boost : now - G.lastFace > 3000 ? RATE.idle : RATE.read;
 		if (now - G.lastFrame < due - 4) return;
 		const res = G.source.read(now);
 		if (res === undefined) return;
 		G.lastFrame = now; G.stats.frames++;
-		const f = res && features(res.lm, res.aspect);
-		if (!f) { G.last = null; G.boost = false; return; }
+		const rec = res && record(res, now);
+		if (!rec) { G.last = null; G.boost = false; return; }
 		G.lastFace = now; G.stats.faces++;
-		const b = G.blink.push(f.ear, now); G.boost = b.boost;
+		const b = G.blink.push(rec.e.ear, rec.t); G.boost = b.boost;
+		rec.closed = b.closed; rec.open = G.blink.base ? rec.e.ear / G.blink.base : null; rec.geo = G.geo;
 		if (b.blink) G.stats.blinks++;
+		G.last = rec; G.ring.push(rec); while (G.ring.length && G.ring[0].t < rec.t - 1500) G.ring.shift();
+		for (const tap of G.taps) tap(rec);
 		if (b.triple && !G.calibrating) { G.stats.triples++; toggle(); return; }
-		G.last = { f: f.f, ear: f.ear, t: now, closed: b.closed };
-		if (G.calibrating) { G.calibrating.onFrame(G.last); return; }
-		if (G.state !== 'on' || !G.cal?.model || b.closed) return;
-		const p = G.cal.predict(f.f), x = G.fx.filter(p.x, now), y = G.fy.filter(p.y, now);
+		if (G.calibrating) { G.calibrating.onFrame?.(rec); return; }
+		if (G.state !== 'on' || !G.gaze?.ready || b.closed) return;
+		const est = G.gaze.estimate(rec); if (!est) return;
+		// Confidence is followed with a short memory and two thresholds, so the state does not flicker.
+		G.conf += (est.conf - G.conf) * 0.2;
+		const low = G.low ? G.conf < 0.6 : G.conf < 0.5;
+		if (low !== G.low || (low && est.why !== G.why)) { G.low = low; G.why = est.why; G.lowSince = now; label(); }
+		if (low && !G.offered && now - G.lowSince > 4000 && est.why !== 'face' && est.why !== 'eyes') { G.offered = true; app.toast('Eye tracking is unsure in this posture. Calibrate offers a 10 second top-up.', 7000); }
+		const g = G.geo, p = toPage(g, est.x, est.y), x = G.fx.filter(p.x, now), y = G.fy.filter(p.y, now);
 		const r = $('doc').getBoundingClientRect(), bar = $('askbar').getBoundingClientRect();
-		const inDoc = x >= r.left - 40 && x <= r.right + 40 && y >= r.top - 20 && y <= r.bottom + 20 && !(y > bar.top && x > bar.left && x < bar.right);
+		const inView = x >= r.left - 40 && x <= r.right + 40 && y >= r.top - 20 && y <= r.bottom + 20 && !(y > bar.top && x > bar.left && x < bar.right);
 		const h = view.win.innerHeight, yd = Math.max(0, Math.min(h, y - r.top));
-		app.gaze = { x: x - r.left, y: yd, t: Date.now(), sigma: Math.max(28, Math.min(160, G.err?.y ?? 60)), inDoc };
-		if (app.settings.gazeDot) { dot.hidden = false; dot.style.transform = `translate(${Math.max(0, Math.min(r.width, x - r.left))}px,${yd}px)`; } else dot.hidden = true;
-		if (inDoc && !blocked()) G.scroll.sample(Math.max(0, Math.min(h, p.y - r.top)), now, h);      // unsmoothed: the controller takes its own median
+		const sigma = Math.max(28, Math.min(240, est.sigma.y / g.k / Math.max(0.25, Math.min(1, G.conf * 2))));       // wider when unsure
+		// What the rest of the page reads. inDoc is false while unsure, so the focus falls back to the pointer;
+		// conf, low, why, raw (unsmoothed, window pixels) and Z are there for the scroll rules.
+		app.gaze = { x: x - r.left, y: yd, t: Date.now(), sigma, inDoc: inView && !low, inView, conf: G.conf, low, why: est.why, raw: { x: p.x, y: p.y }, Z: est.Z };
+		if (app.settings.gazeDot) { dot.hidden = false; dot.style.opacity = low ? '.3' : ''; dot.style.transform = `translate(${Math.max(0, Math.min(r.width, x - r.left))}px,${yd}px)`; } else dot.hidden = true;
+		// Scrolling from where the gaze rests needs a trusted estimate. Unsmoothed: the controller takes its own median.
+		if (inView && !low && !blocked()) G.scroll.sample(Math.max(0, Math.min(h, p.y - r.top)), now, h, { sigma, conf: G.conf });
 		app.refreshFocus?.();
 	}
 	const blocked = () => app.settings.eyeScroll !== 'on' || !app.doc || app.pointer?.busy || document.activeElement === $('ask-input') || app.talking?.() || !!view.win.getSelection?.()?.toString();
+	let geoAt = 0;
 	function tick() {
 		G.raf = requestAnimationFrame(tick);
 		if (document.hidden || G.state === 'off' || G.state === 'starting') return;
 		const now = performance.now();
+		if (now - geoAt > 4000) { geoAt = now; refreshGeo(); }                    // a tile swap moves the window without resizing it
 		try { frame(now); } catch (e) { console.error('gaze frame', e); }
 		if (G.state !== 'on' || G.calibrating || !app.doc) return;
 		const w = view.win, h = w.innerHeight, max = view.dom.documentElement.scrollHeight - h;
@@ -126,6 +201,30 @@ export async function init(app) {
 		G.expectY = w.scrollY;
 	}
 
+	// ------------------------------------------------------------------------------ learning in use
+	/**
+	 * onPress() - a click or tap: the reader was looking there a moment before. The frames 500 to 100 ms
+	 * before it become an anchor (learn.js): the offset moves a little at once, and the store may
+	 * trigger a background refit. @ox, @oy: where the event's document sits in the page.
+	 */
+	function onPress(e, ox = 0, oy = 0, control = false) {
+		if (G.state !== 'on' || G.calibrating || !G.gaze?.ready || !e.isTrusted || e.button > 0) return;
+		if (control && !e.target.closest?.('button, a, input, select, textarea, summary, label, [role=tab], [role=button]')) return;
+		const t = e.timeStamp || performance.now(), s = toScreen(G.geo, e.clientX + ox, e.clientY + oy);
+		const r = G.gaze.anchor(G.ring.filter(q => q.t >= t - LEARN.fromMs && q.t <= t - LEARN.toMs), s.x, s.y, Date.now());
+		if (!r.used) { if (r.why === 'far') G.stats.ignored++; return; }
+		G.stats.anchors++; saveSoon(); label();
+		if (G.gaze.refitDue()) setTimeout(() => {
+			if (!G.gaze?.refitDue()) return;
+			G.busy = performance.now() + 1200; label(); setTimeout(label, 1300);
+			const out = G.gaze.refit(Date.now());
+			if (out?.adopted) { G.stats.refits++; saveCal(); }
+		}, 0);
+	}
+	addEventListener('pointerdown', e => onPress(e, 0, 0, true), true);
+	const hookDoc = () => { try { const r = () => $('doc').getBoundingClientRect(); view.dom?.addEventListener('pointerdown', e => onPress(e, r().left, r().top), true); } catch { /* no document yet */ } };
+	$('doc').addEventListener('load', hookDoc); if (view.dom?.body) hookDoc();
+
 	// ------------------------------------------------------------------------------ on, off, pause
 	async function start() {
 		if (G.state !== 'off') return;
@@ -133,19 +232,23 @@ export async function init(app) {
 		try {
 			G.source = G.makeSource();
 			await G.source.start();
+			await refreshGeo();
 		} catch (e) {
 			G.source = null; setState('off');
 			const why = e?.name === 'NotAllowedError' ? 'Camera permission was denied.' : e?.name === 'NotFoundError' ? 'No camera was found.' : /fetch|404|import/i.test(String(e)) ? 'The eye-tracking files are not installed (run `npm run vendor`).' : `Eye tracking could not start: ${e?.message || e}`;
 			app.toast(why, 6000); return;
 		}
-		G.blink.reset(); G.lastFace = performance.now(); G.expectY = null;
+		G.blink.reset(); G.lastFace = performance.now(); G.expectY = null; G.ring = []; G.offered = false; G.gaze = null;
 		setState('on'); app.store.set('eyes', true);
 		cancelAnimationFrame(G.raf); G.raf = requestAnimationFrame(tick);
-		if (!loadCal()) calibrate();
-		else app.toast(`Eye tracking on (about ±${Math.round(G.err?.y ?? 0)} px). Blink three times quickly to pause.`, 4200);
+		const why = loadCal();
+		if (why) calibrate({ note: why === 'none' ? '' : why });
+		else app.toast(`Eye tracking on (about ±${Math.round((G.err?.y ?? 0) / G.geo.k)} px). Blink three times quickly to pause.`, 4200);
+		label();
 	}
 	function stop() {
 		cancelAnimationFrame(G.raf); G.calibrating?.cancel(); G.source?.stop(); G.source = null;
+		if (saveTimer) saveCal();
 		setState('off'); app.store.set('eyes', false);
 	}
 	function toggle() {
@@ -155,58 +258,70 @@ export async function init(app) {
 
 	// ------------------------------------------------------------------------------ calibration
 	/**
-	 * calibrate() - show nine dots in turn; while the reader looks at each, collect feature vectors.
-	 * Each dot: move 450 ms, settle 550 ms, then sample until 14 frames with open eyes are in (4 s at most).
+	 * calibrate() - show the calibration screen (screen.js). A calibration adds to what is stored; "Start over" clears it.
+	 * The session works on a copy of the estimator, which replaces the one in use only when it ends well.
+	 * Return: Promise of true when a calibration was made.
 	 */
-	function calibrate() {
+	function calibrate(o = {}) {
 		if (G.calibrating || !G.source) return Promise.resolve(false);
-		return new Promise(done => {
-			const el = document.createElement('div'); el.id = 'calib';
-			el.innerHTML = '<div class="msg"><b>Calibrate eye tracking</b>Look at each dot until it moves on. Sit as you do when reading and keep your head roughly still. Nine dots, about 20 seconds.<br><button class="primary" id="calib-go">Start</button> <button class="ghost" id="calib-no">Cancel</button></div><div class="dot" hidden></div>';
-			document.body.appendChild(el);
-			const msg = el.querySelector('.msg'), d = el.querySelector('.dot'), cal = new Calibration();
-			let k = -1, got = 0, phase = 'intro', t0 = 0, timer = 0;
-			const finish = ok => { clearTimeout(timer); G.calibrating = null; el.remove(); removeEventListener('keydown', onKey, true); done(ok); };
-			const next = () => {
-				k++; got = 0;
-				if (k >= GRID.length) return end();
-				phase = 'move'; d.hidden = false; d.classList.remove('sampling');
-				d.style.left = GRID[k][0] * innerWidth + 'px'; d.style.top = GRID[k][1] * innerHeight + 'px'; d.dataset.k = k;
-				timer = setTimeout(() => { phase = 'sample'; t0 = performance.now(); d.classList.add('sampling'); timer = setTimeout(next, 4000); }, 1000);
-			};
-			const end = () => {
-				phase = 'done'; d.hidden = true; msg.hidden = false;
-				const targets = new Set(cal.samples.map(s => s.k)).size;
-				if (targets < 6 || !cal.fit()) { msg.innerHTML = '<b>Calibration did not work</b>Your eyes were not visible for most dots. Check the light on your face and that the camera sees you, then try again.<br><button class="primary" id="calib-go">Try again</button> <button class="ghost" id="calib-no">Close</button>'; k = -1; cal.samples.length = 0; phase = 'intro'; return; }
-				G.cal = cal; G.err = cal.error() || { x: 0, y: 0 }; saveCal(); G.scroll.reset(); G.fx.reset(); G.fy.reset();
-				const lines = Math.max(1, Math.round(G.err.y / 28)), rough = G.err.y > 90;
-				msg.innerHTML = `<b>${rough ? 'Calibrated, but roughly' : 'Calibrated'}</b>Measured accuracy: about ±${Math.round(G.err.y)} px up and down (${lines} line${lines > 1 ? 's' : ''} of text), ±${Math.round(G.err.x)} px sideways.${rough ? ' Scrolling will be approximate. More light on your face and a steadier head give a better result.' : ''}<br>Blink three times quickly to pause or resume.<br><button class="primary" id="calib-ok">Start reading</button>`;
-				timer = setTimeout(() => finish(true), 6000);
-			};
-			const onKey = e => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); finish(false); } else if ((e.key === 'Enter' || e.key === ' ') && phase === 'intro') { e.preventDefault(); e.stopPropagation(); msg.hidden = true; next(); } else if (phase === 'done' && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); e.stopPropagation(); finish(true); } else if (e.key === ' ') { e.preventDefault(); e.stopPropagation(); } };
-			addEventListener('keydown', onKey, true);
-			el.addEventListener('click', e => { const id = e.target.id; if (id === 'calib-go') { msg.hidden = true; next(); } else if (id === 'calib-no') finish(false); else if (id === 'calib-ok') finish(true); });
-			G.calibrating = {
-				cancel: () => finish(false),
-				onFrame: s => {
-					if (phase !== 'sample' || s.closed || performance.now() - t0 < 100) return;
-					cal.add(s.f, GRID[k][0] * innerWidth, GRID[k][1] * innerHeight, k);
-					if (++got >= 14) { clearTimeout(timer); next(); }
-				},
-			};
+		const run = runCalibration({
+			gaze: () => (G.gaze?.ready && Gaze.from(G.gaze.toJSON(), { cam: G.geo.cam, screen: { w: G.geo.sw, h: G.geo.sh } })) || newGaze(),
+			fresh: newGaze, geo: () => G.geo, aspect: () => G.source?.aspect || 4 / 3, stored: !!G.gaze?.ready, note: o.note || '', topUp: !!o.topUp,
+			hook: fn => { if (G.calibrating) G.calibrating.onFrame = fn; },
 		});
+		G.calibrating = { cancel: () => run.cancel(), onFrame: null };
+		return run.then(out => {
+			G.calibrating = null;
+			if (!out.ok) return false;
+			G.gaze = out.gaze; saveCal(); G.scroll.reset(); G.fx.reset(); G.fy.reset(); G.conf = 1; G.low = false; G.offered = false; G.lastCal = out.result; label();
+			return true;
+		});
+	}
+
+	// ------------------------------------------------------------------------------ settings
+	// The eye settings live here, not in index.html: this module adds its own lines to the Settings dialog.
+	{
+		const anchor = $('set-account');
+		const box = document.createElement('div'); box.id = 'set-eyes';
+		box.innerHTML = '<label>Camera detail for eye tracking<select id="set-capture"><option value="low">Low, 320×240 (least processor time)</option><option value="medium">Medium, 640×480</option><option value="high">High, 1280×720</option></select></label><p class="muted" id="set-eyes-info"></p>';
+		anchor.parentNode.insertBefore(box, anchor);
+		const show = () => { $('set-capture').value = CAPTURE[app.settings.eyesCapture] ? app.settings.eyesCapture : 'medium'; const i = G.gaze?.ready ? G.gaze.info() : null; $('set-eyes-info').textContent = i ? `Eye tracking: ${i.frames} calibration frames from ${i.sessions} session${i.sessions === 1 ? '' : 's'}. ${learned(i)}` : 'Eye tracking: not calibrated.'; };
+		$('settings').addEventListener('click', show); show();
 	}
 
 	// Typing a question takes the eyes off the text: remember the passage they were on when the box was entered.
 	$('ask-input').addEventListener('focus', () => { if (G.state !== 'on') return; const f = view.pickFocus(app.gaze); if (f?.source === 'gaze') { view.clicked = { id: f.block.id, t: Date.now() }; view.setFocus(f.block.id, 'gaze'); } });
 	btn.addEventListener('click', () => (G.state === 'off' ? start() : stop()));
-	calBtn.addEventListener('click', () => { if (G.state === 'paused') toggle(); calibrate(); });
-	addEventListener('resize', () => { if (G.state === 'on' && G.cal && !G.calibrating) { const c = app.store.get(CAL_KEY, null); if (c && (Math.abs(c.w - innerWidth) > c.w * 0.05 || Math.abs(c.h - innerHeight) > c.h * 0.05)) app.toast('The window changed size. Calibrate again for accurate eye tracking.', 5000); } });
+	calBtn.addEventListener('click', () => { if (G.state === 'paused') toggle(); calibrate({ topUp: G.low }); });
+	let sizeToast = false, resizeTimer = 0;
+	addEventListener('resize', () => {
+		if (G.state === 'off') return;
+		clearTimeout(resizeTimer); resizeTimer = setTimeout(async () => {
+			const g = await refreshGeo();
+			// Without a position from the system the page cannot tell where the window went. Say so once.
+			if (g.source === 'assumed' && G.gaze?.ready && !sizeToast) { sizeToast = true; app.toast('Margin cannot see where its window is on this desktop. If eye tracking is off after moving the window, calibrate again.', 6000); }
+		}, 150);
+	});
+	addEventListener('focus', () => { if (G.state !== 'off') refreshGeo(); });
 
-	app.eyes = { G, start, stop, toggle, calibrate, useSource: make => { G.makeSource = make; }, get state() { return G.state; } };
+	app.eyes = {
+		G, start, stop, toggle, calibrate,
+		useSource: make => { G.makeSource = make; },
+		/** useGeometry() - replace the function that says where the window is: () -> {x, y, w, h, screen: {w, h, mmW, mmH}} or null. */
+		useGeometry: fn => { geoFn = fn; return refreshGeo(); },
+		refreshGeo,
+		get state() { return G.state; },
+	};
 	return {
 		onManualScroll: () => { if (G.state === 'on') G.scroll.manual(performance.now()); },
-		onSettings: s => { if (!s.gazeDot) dot.hidden = true; },
-		onStatus: st => { if (!st.eyes) { btn.title = 'Eye tracking files are not installed. Run `npm run vendor` in the Margin source directory.'; } },
+		onSettings: s => {
+			if (!s.gazeDot) dot.hidden = true;
+			const cap = $('set-capture')?.value;
+			if (cap && cap !== (s.eyesCapture || 'medium')) {                        // a new camera mode needs the camera opened again; the calibration is kept (its features do not depend on the picture size)
+				s.eyesCapture = cap; app.store.set('settings', s);
+				if (G.state !== 'off' && G.source instanceof CameraSource) { stop(); start(); }
+			}
+		},
+		onStatus: st => { if (!st.eyes) { TITLE = 'Eye tracking files are not installed. Run `npm run vendor` in the Margin source directory.'; label(); } },
 	};
 }

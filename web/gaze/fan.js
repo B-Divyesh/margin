@@ -219,12 +219,12 @@ export class Fan {
  * the dot's median in h, v or ear (a half blink, a glance at the next dot).
  * Return: the frames kept. The caller shows the dot again when fewer than 8 are left.
  */
-export function cleanDot(frames) {
+export function cleanDot(frames, k = 3) {
 	if (frames.length < 5) return frames;
 	let keep = frames;
 	for (const [f, floor] of [['h', 0.002], ['v', 0.0015], ['ear', 0.005]]) {
 		const med = median(frames.map(s => s.e[f])), mad = Math.max(median(frames.map(s => Math.abs(s.e[f] - med))), floor);
-		keep = keep.filter(s => Math.abs(s.e[f] - med) <= 3 * mad);
+		keep = keep.filter(s => Math.abs(s.e[f] - med) <= k * mad);
 	}
 	return keep;
 }

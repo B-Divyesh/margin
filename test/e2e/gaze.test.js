@@ -1,55 +1,25 @@
 /**
  * gaze.test.js - eye tracking in the real page.
  *
- * Part 1 drives the whole pipeline with a synthetic face (test/lib/simeye.js) in place of the
- * camera: the simulated reader looks at the calibration dots, reads real lines of the real
- * document, glances away, blinks. The page is scrolled by the program, never by the test.
+ * Part 1 drives the whole pipeline with a simulated reader in place of the camera: a physical
+ * model of a head and two eyes in front of a screen (test/lib/sim3d.js: 13.3 inch panel, camera
+ * above it, 640x480 picture, landmark noise). The reader looks at the calibration dots, moves the
+ * head when asked, reads real lines of the real document, clicks, leans, glances away, blinks.
+ * The page is scrolled by the program, never by the test. All accuracy here is simulation.
  * Part 2 runs the real camera path on a video of a still face: model loading under the page's
- * security policy, landmarks, frame rate and cost per frame.
+ * security policy, landmarks, frame rate, cost per frame, and the library's own smoothing.
  */
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import path from 'node:path';
 import { startServer, startBrowser, Reader, FIXTURES, sleep } from './harness.js';
-import { simEyeSource, faceVideo } from './fixtures.js';
+import { faceVideo } from './fixtures.js';
+import { installSim } from '../lib/simreader.js';
 
 let server, browser, r;
 const P = 'main p[data-mg]';
 const state = () => r.ev(() => window.__margin.eyes.state);
-
-/** Install the simulated reader. window.__sim.mode decides where it looks. */
-async function installSim(page, noise = 0.0006) {
-	await page.evaluate(`(() => { ${simEyeSource()}
-		const eye = makeSimEye(11, { screenW: innerWidth, screenH: innerHeight, noise: ${noise} });
-		const sim = window.__sim = { eye, mode: { type: 'calib' }, target: null, since: 0, stopped: 0, started: 0, trace: [] };
-		const frameEl = document.getElementById('doc');
-		sim.lookAt = now => {
-			const m = sim.mode, top = frameEl.getBoundingClientRect().top, left = frameEl.getBoundingClientRect().left, w = frameEl.contentWindow;
-			if (m.type === 'away') return null;
-			if (m.type === 'calib') {                         // follow the calibration dot, reacting 250 ms late
-				const d = document.querySelector('#calib .dot:not([hidden])');
-				const p = d ? { x: parseFloat(d.style.left), y: parseFloat(d.style.top) } : { x: innerWidth / 2, y: innerHeight / 2 };
-				if (!sim.target || sim.target.x !== p.x || sim.target.y !== p.y) { sim.prev = sim.cur || p; sim.target = p; sim.since = now; }
-				sim.cur = now - sim.since > 250 ? sim.target : sim.prev;
-				return sim.cur;
-			}
-			if (m.type === 'point') return { x: m.x, y: m.y };
-			if (m.type === 'text') return { x: left + m.x, y: top + m.docY - w.scrollY };                  // a place in the text: it moves when the page scrolls
-			if (m.type === 'read') {                                                                      // read on, line after line
-				const n = Math.floor((now - m.t0) / m.msPerLine), prog = ((now - m.t0) % m.msPerLine) / m.msPerLine;
-				m.docY = m.startY + n * m.lineH;
-				return { x: left + 300 + prog * 600, y: top + m.docY - w.scrollY };
-			}
-		};
-		sim.source = { start: async () => { sim.started++; }, stop: () => { sim.stopped++; },
-			read: now => { const p = sim.lookAt(now); if (!p) return null; return { lm: eye.frame(p.x + eye.gauss() * 6, p.y + eye.gauss() * 4, now), aspect: 4 / 3 }; } };
-		sim.blinks = (n, gap = 300, ms = 140) => { const t = performance.now() + 120; for (let i = 0; i < n; i++) eye.blink(t + i * gap, ms); };
-		window.__margin.eyes.useSource(() => sim.source);
-		// record the page position on every frame
-		const tick = () => { const w = frameEl.contentWindow; if (w) sim.trace.push({ t: performance.now(), y: w.scrollY, lineY: sim.mode.docY != null ? sim.mode.docY - w.scrollY : null, h: w.innerHeight }); requestAnimationFrame(tick); };
-		tick();
-	})()`);
-}
 const mode = m => r.ev(m => { const s = window.__sim; if (m.type === 'read') m.t0 = performance.now(); s.mode = m; }, m);
 const trace = from => r.ev(from => window.__sim.trace.filter(p => p.t >= from), from);
 const now = () => r.ev(() => performance.now());
@@ -64,25 +34,36 @@ before(async () => {
 });
 after(async () => { await browser?.close(); await server?.stop(); });
 
-test('turning Eyes on calibrates with nine dots and reports a measured accuracy', async () => {
+test('turning Eyes on calibrates in three steps (dots, head movement, check) and reports a measured accuracy', async () => {
 	assert.equal(await state(), 'off');
 	await r.page.click('#eyes');
 	await r.page.waitForSelector('#calib #calib-go');
-	assert.match(await r.ev(() => document.querySelector('#calib .msg').textContent), /Look at each dot/);
+	assert.match(await r.ev(() => document.querySelector('#calib .msg').textContent), /Three steps, about 45 seconds/);
 	const t0 = Date.now();
 	await r.page.click('#calib-go');
-	await r.page.waitForSelector('#calib-ok', { timeout: 60e3 });
+	await r.page.waitForSelector('#calib[data-phase="move"] .prompt', { timeout: 40e3 });
+	const tMove = (Date.now() - t0) / 1000, prompts = new Set();
+	while (await r.ev(() => document.querySelector('#calib')?.dataset.phase === 'move')) { prompts.add(await r.ev(() => document.querySelector('#calib .prompt').textContent)); await sleep(200); }
+	const bars = await r.ev(() => [...document.querySelectorAll('#calib .bar')].map(b => [b.dataset.bar, parseInt(b.firstChild.style.width, 10)]));
+	await r.page.waitForSelector('#calib-ok', { timeout: 40e3 });
 	const secs = (Date.now() - t0) / 1000;
 	const text = await r.ev(() => document.querySelector('#calib .msg').textContent);
-	const m = /about ±(\d+) px up and down .* ±(\d+) px sideways/.exec(text);
+	const m = /about ±(\d+) px up and down \((\d+) lines? of text, (\d+) % of the window height\) and ±(\d+) px sideways/.exec(text);
 	assert.ok(m, text);
-	console.log(`  [sim eye] calibration took ${secs.toFixed(1)} s; the page reports ±${m[1]} px vertical, ±${m[2]} px horizontal`);
-	assert.ok(secs > 12 && secs < 30, `nine dots in ${secs} s`);
-	assert.ok(+m[1] < 60 && +m[2] < 80);
+	console.log(`  [sim 3-D] calibration took ${secs.toFixed(1)} s (nine dots ${tMove.toFixed(1)} s); coverage bars ${bars.map(b => `${b[0]} ${b[1]} %`).join(', ')}; the page reports ±${m[1]} px vertical (${m[2]} lines, ${m[3]} % of the height), ±${m[4]} px horizontal`);
+	assert.ok(secs > 30 && secs < 60, `three steps in ${secs} s`);
+	assert.ok(prompts.size >= 6, `the reader was asked for ${[...prompts].join(' / ')}`);
+	assert.ok(bars.filter(b => b[1] >= 90).length >= 3, `coverage bars filled: ${JSON.stringify(bars)}`);
+	assert.ok(+m[1] < 170 && +m[4] < 190, text);
+	assert.match(text, /Head movement seen: distance ×0\.\d+ to ×1\.\d+/);
+	assert.match(text, /every click on a word or a button corrects it/);
 	await r.page.click('#calib-ok');
 	assert.equal(await state(), 'on');
 	assert.equal(await r.ev(() => document.getElementById('eyes').getAttribute('aria-pressed')), 'true');
 	assert.equal(await r.ev(() => document.getElementById('eyes-cal').hidden), false);
+	const st = await r.ev(() => { const c = JSON.parse(localStorage.getItem('margin.gazecal2')); return { n: c.model.samples.length, bytes: localStorage.getItem('margin.gazecal2').length, screen: c.screen, v: c.model.v }; });
+	console.log(`  [sim 3-D] stored: ${st.n} frames, ${st.bytes} bytes, screen ${st.screen.w}x${st.screen.h}`);
+	assert.ok(st.n > 200 && st.v === 2 && st.screen.w === 1920);
 });
 
 test('the estimate lands on the passage the reader looks at, and a typed question is about that passage', async () => {

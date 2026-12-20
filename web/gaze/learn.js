@@ -30,7 +30,7 @@ export const LEARN = {
 	turnStep: 8,           // head-turn cells: degrees
 	refitMin: 12, refitEvery: 4, refitGain: 0.9,   // rule 2: anchors needed; new anchors between attempts; adopt at 10 % less error
 	weight: 3,             // an anchor frame weighs this many calibration frames
-	sigmaPow: 1.4,         // the error grows with distance as Z to this power (fitted in simulation)
+	sigmaPow: 1.2,         // the error grows with distance as Z to this power (fitted in simulation)
 	maxFrames: 1500,       // calibration frames kept; the oldest session goes first
 };
 
@@ -114,7 +114,7 @@ export class Gaze {
 	 */
 	confidence(rec, Z) {
 		const f = { pose: 1, anchors: 1, screen: 1, face: 1, eyes: 1 }, env = this.env, hd = head(rec.e);
-		if (env) f.pose = soft(Math.log(Z), env.z[0], env.z[1], 0.10, 0.60) * soft(hd.turn, env.turn[0], env.turn[1], 3, 8) * soft(hd.nod, env.nod[0], env.nod[1], 3, 8);
+		if (env) f.pose = soft(Math.log(Z), env.z[0], env.z[1], 0.10, 0.60) * soft(hd.turn, env.turn[0], env.turn[1], 2, 7) * soft(hd.nod, env.nod[0], env.nod[1], 2, 7);
 		if (this.ratios.length >= 3) f.anchors = clamp((2.5 - median(this.ratios.slice(-5))) / 1.5, 0, 1);
 		if (this.outside.length >= 20) f.screen = clamp(1 - (this.outside.reduce((a, o) => a + o.out, 0) / this.outside.length - 0.05) / 0.20, 0, 1);
 		if (rec.size && rec.e.face > 1e-4) { const px = rec.e.face * rec.size[1], ok = Gate.minFace(rec.size); f.face = clamp((px - 0.75 * ok) / (0.25 * ok), 0, 1); }

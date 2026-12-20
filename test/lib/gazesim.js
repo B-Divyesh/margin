@@ -155,3 +155,58 @@ export function score(est, frames, acc) {
 export const camPrior = sc => ({ x: sc.wPx / 2, y: -sc.camAboveCm * sc.hPx / sc.hCm });
 /** fanFor() - a Fan with the camera prior of a simulated screen. */
 export const fanFor = (sc = SCREEN, o = {}) => new Fan({ cam: camPrior(sc), ...o });
+
+// ---------------------------------------------------------------------------------- the page's own calibration
+import { CalSession } from '../../web/gaze/calib.js';
+import { Gaze } from '../../web/gaze/learn.js';
+
+// What the simulated reader does for each prompt of the head-movement phase: a change of seat, scaled by how boldly this reader moves.
+const PROMPT_SEAT = { in: { dist: -11 }, back: { dist: 13 }, left: { dx: -6 }, right: { dx: 6 }, turnL: { yaw: -10 }, turnR: { yaw: 10 }, up: { pitch: -9 }, down: { pitch: 9 } };
+const FREE = [{ dist: -6 }, { dist: 6 }, { dx: -3 }, { dx: 3 }, { yaw: -7 }, { yaw: 7 }, { pitch: -6 }, { pitch: 6 }];     // top-up: "move your head a little in every direction"
+const KEYS = ['dist', 'dx', 'dy', 'yaw', 'pitch', 'roll'];
+const full = seat => { const o = {}; for (const k of KEYS) o[k] = seat?.[k] ?? (k === 'dist' ? 60 : 0); return o; };
+
+/**
+ * sitting() - a simulated reader goes through the page's calibration (web/gaze/calib.js): looks at
+ * each dot a reaction time after it appears, and moves the head as the prompts ask, at a human speed.
+ * @o.mode: 'full' | 'topup'.  @o.skip: skip the head-movement phase.  @o.gaze: an estimator to extend.
+ * @o.seat: the posture sat in.  @o.amp: boldness of the head movement (default: 0.75 to 1.2, by sitting).
+ * @o.win: the window on the screen {x, y, w, h} in pixels (default: the whole screen).
+ * @o.ctx: continue an existing sitting (the clock runs on).  @o.cal: overrides for the session.
+ * Return: {gaze, result, seconds, ctx}.
+ */
+export function sitting(person, simOpts = {}, seed = 1, o = {}) {
+	const ctx = o.ctx || makeCtx(person, simOpts, seed), sc = ctx.sim.cfg.screen, { W, H } = ctx;
+	const win = o.win || { x: 0, y: 0, w: W, h: H }, seat0 = full(o.seat);
+	const gaze = o.gaze || new Gaze({ cam: camPrior(sc), screen: { w: W, h: H } });
+	const ses = new CalSession(gaze, { mode: o.mode || 'full', place: (fx, fy) => ({ x: win.x + fx * win.w, y: win.y + fy * win.h }), aspect: ctx.sim.aspect, ...o.cal });
+	const keep = ctx.frameMs; ctx.frameMs = 50;                                      // the page reads 20 frames a second while calibrating
+	if (!o.ctx) for (let i = 0; i < 24; i++) frame(ctx, W / 2, H / 2, seat0);          // the camera has been on for a moment
+	const amp = o.amp ?? (0.75 + 0.45 * ctx.rng.u()), react = 250 + 100 * ctx.rng.u();
+	let eye = { ...ctx.last }, target = null, tTarget = 0, off = { x: 0, y: 0 }, seat = { ...seat0 }, goal = { ...seat0 }, from = { ...seat0 }, tGoal = 0, durGoal = 1, prompt = null, tPrompt = 0, acted = null, free = -1;
+	const t0 = ctx.t; ses.begin(ctx.t);
+	if (o.skip === 'pause') ses.skip();
+	while (ses.phase !== 'done' && ses.phase !== 'failed' && ctx.t - t0 < 180e3) {
+		const v = ses.view, t = ctx.t;
+		if (o.skip && v.phase === 'pause') ses.skip();
+		// eyes: go to a new dot one reaction time after it appears
+		if (v.dot && (!target || target.x !== v.dot.x || target.y !== v.dot.y)) { target = { x: v.dot.x, y: v.dot.y }; tTarget = t; }
+		if (target && t - tTarget >= react && (eye.x !== target.x || eye.y !== target.y)) { eye = { ...target }; off = fixOffset(ctx, seat); }
+		// head: act on a prompt 400 ms after it appears, at 13 cm/s and 14 degrees/s at most
+		let want = null;
+		if (v.phase === 'move' && ses.o.mode === 'topup') { const i = Math.floor((t - ses.tPhase) / 750) % FREE.length; if (i !== free) { free = i; prompt = 'free' + i; tPrompt = t - 400; } want = FREE[free]; }
+		else if (v.prompt !== prompt) { prompt = v.prompt; tPrompt = t; }
+		if (v.phase === 'move' && ses.o.mode !== 'topup') want = prompt ? PROMPT_SEAT[prompt] : null;
+		if (prompt !== acted && t - tPrompt >= 400) {
+			acted = prompt; from = { ...seat }; goal = { ...seat0 };
+			if (want) for (const k in want) goal[k] = seat0[k] + want[k] * amp;
+			durGoal = Math.max(400, ...KEYS.map(k => Math.abs(goal[k] - from[k]) / (k === 'dist' || k === 'dx' || k === 'dy' ? 13 : 14) * 1000)); tGoal = t;
+		}
+		const u = smooth((t - tGoal) / durGoal); for (const k of KEYS) seat[k] = from[k] + (goal[k] - from[k]) * u;
+		ctx.ou = ctx.ou.map(q => q * 0.8 + (v.phase === 'move' ? 9 : 3.6) * ctx.rng.g());
+		const rec = frame(ctx, eye.x + off.x + ctx.ou[0], eye.y + off.y + ctx.ou[1], seat);
+		ses.frame(rec); ses.tick(ctx.t);
+	}
+	ctx.frameMs = keep;
+	return { gaze, ses, result: ses.result, seconds: (ctx.t - t0) / 1000, ctx };
+}
