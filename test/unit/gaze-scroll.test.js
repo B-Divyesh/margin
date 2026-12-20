@@ -142,6 +142,22 @@ test('an estimate that falls above the pane still counts as looking up', () => {
 	assert.ok(sum < -100, `moved ${sum} px`);
 });
 
+test('a look up made while a glide is under way brings the page back', () => {
+	// With an estimate compressed to 0.6 the jump is shorter than the rule's jump distance and this does not hold: README 6.6.6.
+	for (const g of [1, 0.85]) {
+		// the page scrolls in page pixels; the estimate sees g of every distance from the middle
+		const sc = new IntentScroller(); let t = 0, line = 0.42 * H, eyeOnLine = true; const moves = [], est = y => 0.5 * H + g * (y - 0.5 * H);
+		const feed = (ms, perSec = 0) => { for (const end = t + ms; t < end; t += 16.7) { if (eyeOnLine) line += perSec * 0.0167; if (Math.round(t / 16.7) % 6 === 0) sc.sample(est(eyeOnLine ? line : 0.08 * H) + 8 * Math.sin(t), t, H, 30); const dy = sc.step(t, H, { up: 1e5, down: 1e5 }); line -= dy; if (dy) moves.push({ t, dy }); } };
+		feed(5000);
+		while (!sc.glide && t < 60000) feed(100, 28 / 1.5);                // reading down at 1.5 s a line until a glide starts
+		assert.ok(sc.glide?.dir > 0, `a follow glide started (compression ${g})`);
+		const t0 = t; eyeOnLine = false; feed(7000);                       // the eyes go to the top at once and stay there
+		const sum = d => moves.filter(m => m.t >= t0 && Math.sign(m.dy) === d).reduce((a, m) => a + Math.abs(m.dy), 0);
+		assert.ok(sum(1) > 30, `the glide under way finished: ${sum(1)} px (compression ${g})`);
+		assert.ok(sum(-1) >= 100, `then the page came back: ${sum(-1)} px (compression ${g})`);
+	}
+});
+
 test('physical simulator, assumed noise: reading is followed without a step back, a typed question moves nothing', () => {
 	let n = 0, back = 0, hand = 0, moved = 0;
 	for (let q = 0; q < 6; q++) {

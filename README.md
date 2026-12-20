@@ -567,7 +567,7 @@ zones of the screen, continuous speed), "new" the rules above; both see the same
        5.1 Reading for 2 minutes, measured from 30 s
        noise  s/line | old: starts/min back         line hand/min | new: starts/min back         line hand/min
        1.00        3 |             6.3    1   52 (23-83)      0.0 |             2.9    1   47 (14-81)      0.0
-       1.00      0.7 |             1.7    1   68 (38-89)      0.8 |             5.0    0   69 (25-90)      4.5
+       1.00      0.7 |             1.7    1   68 (38-89)      0.8 |             5.2    0   68 (20-90)      4.3
        0.33        3 |             0.8    0   55 (40-67)      0.0 |             4.2    0   43 (21-62)      0.0
        0.33      0.7 |             0.7    0   62 (47-76)      0.0 |            15.7    0   47 (26-66)      0.0
        5.2 The other cases at noise 1 (a stale calibration is simulated by eyes that point at a compressed place)
@@ -590,12 +590,23 @@ Reading of these tables:
   line sits near 45 % of the height instead of 55 to 60 %.
 - At the noise the physical simulator assumes (part 5) a reader at 3 s a line is followed
   without a scroll by hand. A reader who skims at 0.7 s a line (40 px/s) has to scroll by hand
-  4.5 times a minute, against 0.8 with the old rules: the thresholds that keep the page from
+  4.3 times a minute, against 0.8 with the old rules: the thresholds that keep the page from
   hunting make it late. Looking up works in 12 of 16 sittings, and in 5 of 16 when the
   estimate is also compressed to 0.6.
 - Not solved: a look at the question line with still hands still moved the page in some runs
   with a compressed estimate (128 px median), a 56 s stare at noise 120 px caused one glide
   (168 px), and a reader who stops low on the page gets one last glide.
+- Not solved, compressed estimate: with the estimate compressed to 0.6, a look from the reading
+  line itself to the top of a 760 px pane is a move of about 100 px in the estimate (level
+  241 px against home 343 px in the browser test), under Jup = 114 px. Straight after a glide
+  the page then does not come back (3 of 3 runs of that test variant); the reader looks down
+  and up again, or scrolls by hand. From three lines below the reading line it comes back
+  (3 of 3 runs, 137 to 146 px after 1.7 to 1.8 s). The thresholds are fractions of the pane and
+  do not shrink with the estimate; scaling them by the measured shift of the level per page
+  pixel scrolled would, and is not done.
+- A look up made while a glide is under way counts when the eyes jump by 0.20 h or more in the
+  estimate. Accepting shorter jumps gave 8 wrong upward glides in 24 minutes of simulated
+  reading at the assumed noise, against 1.
 
 Differences from the research rule (`research-scroll-intent`), each made on evidence from the
 physical simulator:
@@ -606,6 +617,7 @@ physical simulator:
 | jump = 0.20 h | jump = max(0.20 h, 2.5 × stated error) | single noisy estimates were taken for jumps and the level starved |
 | after a scroll by hand, follow again after 1.5 s; learn home after 4 s of rest | nothing moves until home is learned, about 3 s | following at once pulled back the text the hand had just placed |
 | pointer over the question line holds | holds for 5 s after the pointer last moved | a pointer left there after the click into the box held scrolling for ever |
+| no turn back within 4 s unless the eyes jumped | an upward jump made while a glide ran counts as a jump, measured from where the eye was on the screen | a look up during a glide was held back for 4 s and the glide's own pixels were counted against it |
 | low confidence: relative cue allowed | everything holds | as stated in 6.4 and in the interface |
 
 ### 6.7 Triple blink
@@ -713,14 +725,15 @@ The whole pipeline in the real page, the simulated reader as the camera (program
       in 44 of 44 samples (44 from the eyes); the page moved 398 px for 411 px read, 0 backward steps, line between 36 % and 55 %
     a typed question: 0 px scrolled by gaze while reaching, typing and watching (reasons shown: typing, rearm);
       back in the text the page followed again (118 px, noise ÷3)
-    [noise ÷3, estimate compressed to 0.6] a look at the top of the pane: the page came down 79 px, starting 1.6 s after the eyes went up
+    [noise ÷3, estimate compressed to 0.6] a look at the top of the pane from three lines below the reading line:
+      the page came down 137 px, starting 1.8 s after the eyes went up
     window 1000 x 700 at (100, 300): the reader looks at 129 px, the estimate says 91 px (stated ±99 px)
     back at 1280 x 800 at (600, 240): the reader looks at 129 px, the estimate says 217 px (stated ±100 px)
     recorded at double speed: 1336 frames, 0.40 MB; evaluator, fitted at one posture and scored at the others:
       old model 997 px, fan model 177 px, model A 215 px; triple blinks found in the blink step: 3
 
 Lines marked "noise ÷3" ran at a third of the landmark noise the simulator assumes; the others
-at the assumed noise. The lines above come from two runs of the file.
+at the assumed noise. The lines above come from three runs of the file.
 
 ### 6.9 Which passage is in focus
 
@@ -1206,7 +1219,7 @@ The background map call (section 7.3) took 11.8, 9.8 and 10.8 s with the real se
     cargo test                            # 39 tests: HTTP parser, reply parser, store, speech text,
                                           #   terminal, document triage, index, links, credential hiding,
                                           #   recording storage
-    node --test test/unit/                # 76 tests: time filter, placement, scenes, gaze (simulator, model, learning,
+    node --test test/unit/                # 77 tests: time filter, placement, scenes, gaze (simulator, model, learning,
                                           #   scroll rules, test recording and evaluator), focus vote, highlighter
     node --test --test-concurrency=1 test/e2e/     # 67 browser and launcher tests
     MARGIN_E2E_LIVE=1 node --test test/e2e/live.test.js    # 4 tests against the real services
@@ -1233,8 +1246,9 @@ directories.
   assumed noise level (section 6.8). Webcam gaze estimation is accurate to a paragraph, not to
   a line.
 - Scrolling by gaze, at the noise the simulator assumes (section 6.6.6): a reader at 3 s a line
-  is followed; a reader who skims at 0.7 s a line scrolls by hand 4.5 times a minute; looking
-  up works in 12 of 16 simulated sittings, and in 5 of 16 with an estimate compressed to 0.6.
+  is followed; a reader who skims at 0.7 s a line scrolls by hand 4.3 times a minute; looking
+  up works in 12 of 16 simulated sittings, and in 5 of 16 with an estimate compressed to 0.6;
+  from the reading line itself it does not work with such an estimate at any noise.
   A look at the question line with still hands and a compressed estimate can still move the page.
 - The test recording keeps 478 landmarks as float32 per frame: about 16 MB for three minutes.
 - The model-time limit of the camera test (45 ms a frame on graphics hardware) fails when the

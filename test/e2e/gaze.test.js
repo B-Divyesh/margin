@@ -369,20 +369,25 @@ test('looking up scrolls up, also when the estimate is compressed', async () => 
 	const y = await r.doc(() => scrollY + innerHeight * 0.45);
 	await mode({ type: 'text', x: 400, docY: y });
 	await sleep(4500);
+	// Three lines down from the reading line, short of the place where the page would follow: the look up starts from
+	// rest, a few lines into the lower half. A look up from the reading line itself is too short a move in an estimate
+	// compressed this much (README 6.6.6, "Not solved").
 	await mode({ type: 'read', startY: y, lineH: 28, msPerLine: 1500 });
-	await sleep(7000);
+	await sleep(4500);
 	const top = await r.ev(() => { const b = document.getElementById('doc').getBoundingClientRect(); return { x: b.left + 400, y: b.top + 0.08 * b.height }; });
 	const s0 = await scrolled(), y0 = await r.doc(() => scrollY), t0 = await now();
 	await mode({ type: 'point', x: top.x, y: top.y });
 	// A glide that was under way when the eyes went up finishes first (glides are never cut short); then the page must come back.
 	let low = s0, cur = s0; for (let i = 0; i < 20 && cur > low - 60; i++) { await sleep(500); cur = await scrolled(); low = Math.max(low, cur); }
 	const tr = await trace(t0), y1 = await r.doc(() => scrollY), top0 = Math.max(...tr.map(p => p.y)), iUp = tr.findIndex((p, i) => i && p.y < tr[i - 1].y);
+	const st = await r.ev(() => { const g = window.__margin.eyes.G.sc.gate, sc = g.sc, h = window.__margin.view.win.innerHeight, th = sc.thresholds(h); return `level ${Math.round(sc.level)} px, went up the text by ${Math.round(sc.base - sc.level - sc.S)} px (needs ${Math.round(th.Jup)}), top edge ${Math.round(th.edge)} px, home ${Math.round(th.home)} px, hold "${g.why}", estimates taken as ${JSON.stringify(g.stat)}`; });
+	console.log(`  [sim 3-D] the rule's state at the end of the look: ${st}`);
 	let down = 0; for (let i = Math.max(1, iUp); i < tr.length; i++) if (tr[i].y > tr[i - 1].y) down++;
 	console.log(`  [sim 3-D, noise ÷3, estimate compressed to 0.6] a look at the top of the pane: the page came down ${low - cur} px, starting ${iUp > 0 ? ((tr[iUp].t - t0) / 1000).toFixed(1) : '-'} s after the eyes went up (${top0} -> ${y1}; a glide under way added ${top0 - y0} px first); ${down} steps the other way afterwards`);
+	await r.ev(() => { window.__sim.distort = null; });                 // before the checks: a failure here must not compress the tests that follow
 	assert.ok(low - cur >= 60, `the page came down ${low - cur} px`);
 	assert.ok(y1 <= top0 - 60, `scroll position ${top0} -> ${y1}`);
 	assert.equal(down, 0, 'once it comes down, no step the other way');
-	await r.ev(() => { window.__sim.distort = null; });
 });
 
 test('a tile change (the window gets another size and place) keeps the calibration', async () => {
