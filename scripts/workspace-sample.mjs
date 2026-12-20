@@ -29,5 +29,13 @@ await r.ev(id => window.__margin.view.setFocus(id, 'click'), blk); await sleep(1
 await r.page.click('.ed-alts button'); await sleep(500);
 await r.ask('why is the total zero');
 const turn = server.mockLog().filter(l => l.turn).pop().turn;
-console.log(turn.slice(turn.indexOf('<workspace>'), turn.indexOf('</workspace>') + 12).replaceAll(dir, '/home/me/src'));
+console.log(turn.slice(turn.indexOf('<workspace>'), turn.indexOf('</workspace>') + 12).replaceAll(dir, '~/src'));
+// The same with unsaved text in the editor: the lines come from the editor, and the caret line is named.
+const b = await r.ev(() => { const q = document.querySelector('.ed-body').getBoundingClientRect(); return { x: q.left + 200, y: q.bottom - 30 }; });
+await r.page.mouse.click(b.x, b.y); await r.page.keyboard.type('TAX = 0.2', { delay: 4 }); await sleep(300);
+const n = await r.turnsDone();
+await r.page.click('#ask-input'); await r.page.keyboard.type('and with tax', { delay: 4 }); await r.page.keyboard.press('Enter');
+await r.page.waitForFunction(n => (window.__margin.turnsDone || 0) > n, { timeout: 15e3 }, n);
+const t2 = server.mockLog().filter(l => l.turn).pop().turn;
+console.log('\n' + t2.slice(t2.indexOf('the editor shows'), t2.indexOf('the terminal shows')).trimEnd());
 await browser.close(); await server.stop(); fs.rmSync(dir, { recursive: true, force: true });

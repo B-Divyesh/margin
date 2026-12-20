@@ -16,6 +16,7 @@
  *   command             <run>
  *   unclear             <ask>
  *   raw                 plain text without tags (tests the fallback)
+ *   what went wrong     <note> and <run> (the question the Terminal tab asks about a failed command)
  *   fail                an error result
  *   slow                a note streamed over about 6 s (tests Stop)
  *   open                <open>: the first file of <workspace-state>, or file=NAME from the question;
@@ -69,6 +70,7 @@ function reply(text) {
 	const id = focus?.[1] || 'b0', body = focus?.[3] || '';
 	const near = [...(/<nearby>([\s\S]*?)<\/nearby>/.exec(text)?.[1] || '').matchAll(/^\[([^\]]+)\]/gm)].map(m => m[1]);
 	const words = body.replace(/ …$/, '').split(/\s+/);
+	if (q.includes('what went wrong')) return { text: `<note after="${id}"><p>The directory does not exist. <b>List the parent</b> to see what is there.</p></note><run>ls /</run>` };
 	if (q.includes('fail')) return { error: 'mock failure' };
 	if (q.includes('raw')) return { text: 'This reply has no tags at all.' };
 	if (q.includes('rewrite') || q.includes('simpl')) return { text: `<rewrite block="${id}">Plain version: <b>${words.slice(0, 6).join(' ')}</b> and so on, in simpler words.</rewrite>` };

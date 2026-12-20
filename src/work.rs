@@ -26,7 +26,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const CODE_EXT: &[&str] = &["rs", "py", "js", "mjs", "ts", "tsx", "jsx", "go", "c", "h", "cc", "cpp", "hpp", "java", "kt", "rb", "sh", "lua", "swift", "zig", "cs", "php"];
 const TEXT_EXT: &[&str] = &["toml", "json", "yaml", "yml", "md", "txt", "html", "css", "sql", "ini", "cfg", "conf", "proto", "mk"];
@@ -142,7 +142,12 @@ const KINDS: &[(&str, &[(&str, f64)])] = &[
 /// It scores by the files named and needs two code files, or one named three times; see
 /// coach::folder_points() and coach::refused(). A document that names no project takes the
 /// folder of its directory (coach::inherited_root()).
-pub fn analyse(doc: &Doc) -> Space {
+pub fn analyse(doc: &Doc) -> Space { analyse_with(doc, &read_json(&store::doc_dir(&doc.id).join("work.json")).unwrap_or(Value::Null)) }
+
+/// analyse_with() - analyse(), with the reader's own correction applied on top of the guess.
+/// @fix: {kind, project} as stored by PUT /api/doc/:id/work. `kind` replaces the kind found.
+///       `project` is the root of the project to use, or "none" for the scratch directory.
+pub fn analyse_with(doc: &Doc, fix: &Value) -> Space {
     let text = store::doc_text(doc, 300_000);
     let low = text.to_lowercase();
     let name_low = doc.name.to_lowercase();
@@ -153,6 +158,8 @@ pub fn analyse(doc: &Doc) -> Space {
     scores.sort_by(|a, b| b.1.total_cmp(&a.1));
     let total: f64 = scores.iter().map(|s| s.1).sum();
     let (kind, confidence) = if scores[0].1 < 6.0 || scores[0].1 < 1.5 * scores[1].1 { ("other", 0.0) } else { (scores[0].0, scores[0].1 / total.max(1e-9)) };
+    let kind_fix = fix["kind"].as_str().filter(|k| ["spec", "learning", "reference", "ops", "other"].contains(k));
+    let kind = kind_fix.unwrap_or(kind);
 
     let refs = path_refs(&text);
     let mut cands: Vec<PathBuf> = Vec::new();
@@ -171,6 +178,7 @@ pub fn analyse(doc: &Doc) -> Space {
         up = p.parent();
     }
     let mut best: Option<(f64, PathBuf, Vec<String>, Vec<Value>)> = None;
+    let mut seen: Vec<Value> = Vec::new();          // every candidate that scored: the reader may pick another one
     for (i, root) in cands.into_iter().enumerate() {
         let folder = i >= repos;
         let (mut pts, mut why, mut found) = (0.0, Vec::new(), Vec::new());
@@ -182,16 +190,28 @@ pub fn analyse(doc: &Doc) -> Space {
         if remote.contains('/') && low.contains(&format!("github.com/{}", remote.to_lowercase())) { pts += 6.0; why.push(format!("the text links to github.com/{remote}")); }
         let dir_name = root.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
         if dir_name.len() >= 4 && low.split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_').any(|w| w == dir_name) { pts += 2.0; why.push(format!("the text names \"{dir_name}\"")); }
+        if pts > 0.0 && seen.len() < 8 { seen.push(json!({ "root": root, "name": root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), "score": pts })); }
         if (pts >= 3.0 || folder) && best.as_ref().is_none_or(|b| pts > b.0) { best = Some((pts, root, why, found)); }
     }
-    let best = best.or_else(|| crate::coach::inherited_root(doc).map(|(root, why)| (0.0, root, vec![why], Vec::new())));
+    let mut best = best.or_else(|| crate::coach::inherited_root(doc).map(|(root, why)| (0.0, root, vec![why], Vec::new())));
+    match fix["project"].as_str() {
+        Some("none") => best = None,
+        Some(p) if Path::new(p).is_dir() => {
+            let root = PathBuf::from(p);
+            let found: Vec<Value> = refs.iter().filter(|(f, _)| root.join(f).is_file()).take(10).map(|(f, line)| json!({ "path": f, "line": line })).collect();
+            if !seen.iter().any(|c| c["root"] == p) { seen.push(json!({ "root": root, "name": root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), "score": 0 })); }
+            best = Some((0.0, root, vec!["you chose this project".to_string()], found));
+        }
+        _ => {}
+    }
 
     let score_list: Vec<Value> = scores.iter().map(|(k, v)| json!([k, (v * 10.0).round() / 10.0])).collect();
     // A scratch file in the language the document's code is written in, and the command that runs it.
     let lang = [("python", ["import ", "def ", "numpy", "torch"]), ("javascript", ["const ", "function ", "=> ", "console.log"]), ("rust", ["fn ", "let mut ", "impl ", "cargo "])].iter()
         .map(|(l, ws)| (*l, ws.iter().map(|w| count(&low, w)).sum::<usize>())).filter(|x| x.1 >= 3).max_by_key(|x| x.1).map(|x| x.0).unwrap_or("shell");
     let scratch_of = |lang: &str| match lang { "python" => ("scratch.py", "python"), "javascript" => ("scratch.js", "node"), "rust" => ("scratch.rs", "rustc"), _ => ("scratch.sh", "sh") };
-    let mut reasons = vec![if kind == "other" { "no kind stands out".to_string() } else { format!("reads as {kind} ({:.0} % of keyword weight)", confidence * 100.0) }];
+    let mut reasons = vec![if kind_fix.is_some() { format!("you set the kind to {}", if kind == "other" { "document" } else { kind }) } else if kind == "other" { "no kind stands out".to_string() } else { format!("reads as {kind} ({:.0} % of keyword weight)", confidence * 100.0) }];
+    let kind_by = if kind_fix.is_some() { "reader" } else { "words" };
     match best {
         Some((pts, root, why, found)) => {
             crate::coach::remember_root(&doc.dir, &root);
@@ -205,17 +225,19 @@ pub fn analyse(doc: &Doc) -> Space {
             // The scratch file of a project lives outside it, under the name "@scratch/…": trying something must not litter the project.
             let outside = scratch_dir(&doc.id).join(file);
             let cmd = if lang == "rust" { format!("rustc {0} -o {1} && {1}", outside.display(), outside.with_extension("").display()) } else { format!("{run} {}", outside.display()) };
-            let analysis = json!({ "kind": kind, "confidence": confidence, "scores": score_list, "mode": "project", "reasons": reasons, "score": pts, "refs": found,
-                "lang": lang, "scratch": format!("{SCRATCH}{file}"), "commands": [{ "label": "run the scratch file", "cmd": cmd }],
+            // "show" is the short form a chip displays: the scratch directory written as in the editor's path box.
+            let show = if lang == "rust" { format!("rustc {SCRATCH}{file} && run") } else { format!("{run} {SCRATCH}{file}") };
+            let analysis = json!({ "kind": kind, "kindBy": kind_by, "confidence": confidence, "scores": score_list, "mode": "project", "reasons": reasons, "score": pts, "refs": found, "candidates": seen,
+                "lang": lang, "scratch": format!("{SCRATCH}{file}"), "commands": [{ "label": "run the scratch file", "cmd": cmd, "show": show, "scratch": true }],
                 "project": { "name": root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), "root": root, "remote": remote_of(&root), "branch": branch, "head": head, "git": root.join(".git").exists() } });
             Space { kind: Mutex::new(kind.into()), mode: "project".into(), root, analysis, term: Mutex::new(None), mapping: AtomicBool::new(false) }
         }
         None => {
             let root = scratch_dir(&doc.id);
             let (file, run) = scratch_of(lang);
-            reasons.push("no project matches: a scratch directory is used".to_string());
+            reasons.push(if fix["project"] == "none" { "you chose no project: a scratch directory is used".to_string() } else { "no project matches: a scratch directory is used".to_string() });
             let run = if lang == "rust" { "rustc scratch.rs && ./scratch".to_string() } else { format!("{run} {file}") };
-            let analysis = json!({ "kind": kind, "confidence": confidence, "scores": score_list, "mode": "learning", "reasons": reasons, "refs": [], "lang": lang, "scratch": file, "commands": [{ "label": "run", "cmd": run }], "project": Value::Null });
+            let analysis = json!({ "kind": kind, "kindBy": kind_by, "confidence": confidence, "scores": score_list, "mode": "learning", "reasons": reasons, "refs": [], "candidates": seen, "lang": lang, "scratch": file, "commands": [{ "label": "run the scratch file", "cmd": run, "scratch": true }], "project": Value::Null });
             Space { kind: Mutex::new(kind.into()), mode: "learning".into(), root, analysis, term: Mutex::new(None), mapping: AtomicBool::new(false) }
         }
     }
@@ -492,6 +514,126 @@ fn merged_commands(root: &Path, from_bundle: &Value) -> Vec<Value> {
     out
 }
 
+/// all_commands() - what the Terminal tab offers: the project's commands, then the command that runs the scratch file.
+/// The analysis carries the scratch command; a folder project declares nothing else, and must not come back empty.
+fn all_commands(s: &Space, from_bundle: &Value) -> Vec<Value> {
+    let mut out = if s.mode == "project" { merged_commands(&s.root, from_bundle) } else { Vec::new() };
+    for c in s.analysis["commands"].as_array().into_iter().flatten() { if !out.iter().any(|o| o["cmd"] == c["cmd"]) { out.push(c.clone()); } }
+    out
+}
+
+/// program_exists() - true if @name is an executable file, looked up in PATH unless it holds a slash.
+fn program_exists(name: &str) -> bool {
+    if name.is_empty() { return false; }
+    if name.contains('/') { return Path::new(name).is_file(); }
+    std::env::var("PATH").unwrap_or_default().split(':').any(|d| !d.is_empty() && Path::new(d).join(name).is_file())
+}
+
+/// within() - whether a path lies under a directory, also when the file does not exist (yet, or any more).
+/// @base: the project root or the scratch directory.
+/// @path: the file asked for.
+///
+/// inside() resolves both paths and so refuses a file that is not there: a file removed by another
+/// program could then neither be reported as gone nor written again. Here the nearest directory that
+/// exists is resolved instead, and what follows it may not climb ("..") or be a link to nowhere.
+///
+/// Return: true when reading or writing @path stays under @base.
+fn within(base: &Path, path: &Path) -> bool {
+    if inside(base, path) { return true; }
+    if fs::symlink_metadata(path).is_ok() { return false; }          // it exists and resolves elsewhere, or is a link to nowhere
+    let mut at = path;
+    loop {
+        if at.file_name().is_none() { return false; }                // ends in "..", or the root was reached
+        let Some(parent) = at.parent() else { return false };
+        if fs::symlink_metadata(parent).is_ok() { return inside(base, parent); }
+        at = parent;
+    }
+}
+
+/// editor_excerpt() - the lines the editor shows, as Claude is told them.
+/// @work: q.work of the ask body: {file, top, bottom, caret, unsaved, text, total}. With `text` the lines
+///        come from the editor's buffer (unsaved text included): at most 80 lines of 200 characters,
+///        the first of them being line `top` of `total`. Without it the file is read from disk.
+/// Credentials are hidden in both cases (redact()).
+pub fn editor_excerpt(root: &Path, file: &str, work: &Value) -> String {
+    let mut out = String::new();
+    let names = holds_settings(file);
+    let put = |n: usize, l: &str, out: &mut String| out.push_str(&format!("{:>5}  {}\n", n, redact(&l.chars().take(200).collect::<String>(), names).trim_end()));          // indentation is kept: it is part of the code
+    let caret = work["caret"].as_u64().filter(|c| *c >= 1);
+    if let Some(text) = work["text"].as_str() {
+        let lines: Vec<&str> = text.split('\n').take(80).collect();
+        let top = work["top"].as_u64().unwrap_or(1).clamp(1, 1_000_000) as usize;
+        let total = (work["total"].as_u64().unwrap_or(0) as usize).max(top + lines.len() - 1);
+        out.push_str(&format!("the editor shows {file}{}, lines {top}-{} of {total}:\n", if work["unsaved"] == true { " (unsaved changes)" } else { "" }, top + lines.len() - 1));
+        for (i, l) in lines.iter().enumerate() { put(top + i, l, &mut out); }
+        if let Some(c) = caret.filter(|c| *c as usize <= total) { out.push_str(&format!("the caret is on line {c}\n")); }
+        return out;
+    }
+    let path = root.join(file);
+    if !inside(root, &path) { return out; }
+    let Ok(src) = fs::read_to_string(&path) else { return out };
+    let lines: Vec<&str> = src.lines().collect();
+    let top = (work["top"].as_u64().unwrap_or(1).max(1) as usize).min(lines.len().max(1));
+    let bottom = (work["bottom"].as_u64().unwrap_or(top as u64 + 40) as usize).clamp(top, (top + 80).min(lines.len().max(top)));
+    out.push_str(&format!("the editor shows {file}, lines {top}-{bottom} of {}:\n", lines.len()));
+    for (i, l) in lines.iter().enumerate().skip(top - 1).take(bottom + 1 - top) { put(i + 1, l, &mut out); }
+    if let Some(c) = caret.filter(|c| *c as usize <= lines.len()) { out.push_str(&format!("the caret is on line {c}\n")); }
+    out
+}
+
+const PLUGIN_TIME: Duration = Duration::from_secs(2);
+const PLUGIN_OUT: usize = 64 * 1024;
+
+/// listed_command() - the command the reader wrote for a plugin: config.json, plugins.<plugin>.commands.<name>.
+/// It is a string (split at white space) or a list of strings (program and arguments as they are).
+/// Return: None when no such command is listed. Nothing from the page takes part in it.
+pub fn listed_command(cfg: &Value, plugin: &str, name: &str) -> Option<Vec<String>> {
+    let ok = |s: &str| !s.is_empty() && s.len() <= 40 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    if !ok(plugin) || !ok(name) { return None; }
+    let argv: Vec<String> = match &cfg["plugins"][plugin]["commands"][name] {
+        Value::String(s) => s.split_whitespace().map(String::from).collect(),
+        Value::Array(a) => a.iter().map(|x| x.as_str().map(String::from)).collect::<Option<Vec<_>>>()?,
+        _ => return None,
+    };
+    (!argv.is_empty() && !argv[0].is_empty()).then_some(argv)
+}
+
+/// run_listed() - run a listed plugin command: no input, 2 seconds, the first 64 kB of its output.
+/// The command runs in the home directory, in a process group of its own, which is killed when the time is up.
+/// Return: {ok, code, stdout, truncated, timedOut}.
+pub fn run_listed(argv: &[String]) -> Result<Value, String> {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    let mut child = std::process::Command::new(&argv[0]).args(&argv[1..]).current_dir(home()).process_group(0)
+        .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().map_err(|e| format!("{}: {e}", argv[0]))?;
+    let mut pipe = child.stdout.take().ok_or("no output pipe")?;
+    let kept = Arc::new(Mutex::new((Vec::<u8>::new(), false)));
+    let (kept2, (tx, rx)) = (kept.clone(), std::sync::mpsc::channel::<()>());
+    // Read to the end even past the limit, so that a command that writes more is not left blocked on a full pipe.
+    std::thread::spawn(move || {
+        let mut chunk = [0u8; 8192];
+        while let Ok(n) = pipe.read(&mut chunk) {
+            if n == 0 { break; }
+            let mut k = kept2.lock().unwrap();
+            let room = PLUGIN_OUT.saturating_sub(k.0.len());
+            k.0.extend_from_slice(&chunk[..n.min(room)]);
+            if n > room { k.1 = true; }
+        }
+        let _ = tx.send(());
+    });
+    let start = Instant::now();
+    let (code, timed_out) = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break (st.code().unwrap_or(-1), false),
+            Ok(None) if start.elapsed() < PLUGIN_TIME => std::thread::sleep(Duration::from_millis(10)),
+            _ => { unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL); } let _ = child.wait(); break (-1, true); }
+        }
+    };
+    let _ = rx.recv_timeout(Duration::from_millis(300));          // a grandchild may still hold the pipe: do not wait for it
+    let k = kept.lock().unwrap();
+    Ok(json!({ "ok": code == 0 && !timed_out, "code": code, "stdout": String::from_utf8_lossy(&k.0), "truncated": k.1, "timedOut": timed_out }))
+}
+
 /// fresh() - bring a stored link's line range up to date with the file; false if its lines are gone.
 fn fresh(root: &Path, l: &mut Value) -> bool {
     let (Some(file), Some(start)) = (l["file"].as_str(), l["start"].as_u64()) else { return true };          // a step without code
@@ -510,7 +652,7 @@ impl Work {
         if let Some(s) = self.spaces.lock().unwrap().get(&doc.id) { return s.clone(); }
         let s = Arc::new(analyse(doc));
         // Claude's reading of the document, if one was made earlier, replaces the keyword guess.
-        if let Some(k) = read_json(&store::doc_dir(&doc.id).join("map.json")).and_then(|m| m["kind"].as_str().filter(|k| *k != "other").map(String::from)) { *s.kind.lock().unwrap() = k; }
+        if s.analysis["kindBy"] != "reader" { if let Some(k) = read_json(&store::doc_dir(&doc.id).join("map.json")).and_then(|m| m["kind"].as_str().filter(|k| *k != "other").map(String::from)) { *s.kind.lock().unwrap() = k; } }
         self.spaces.lock().unwrap().entry(doc.id.clone()).or_insert(s).clone()
     }
     fn known(&self, id: &str) -> Option<Arc<Space>> { self.spaces.lock().unwrap().get(id).cloned() }
@@ -534,16 +676,18 @@ impl Work {
         if s.mode == "project" {
             let mut b = read_json(&bundle_file(&s.root)).unwrap_or(Value::Null);
             if let Some(steps) = b["flow"]["steps"].as_array_mut() { for st in steps.iter_mut() { fresh(&s.root, st); } }
-            v["commands"] = json!(merged_commands(&s.root, &b["commands"]));
+            v["commands"] = json!(all_commands(&s, &b["commands"]));
             v["bundle"] = b;
         }
+        v["screen"] = json!(program_exists(cfg_str("screen", "command").split_whitespace().next().unwrap_or("")));          // whether the page offers screen sharing at all
         v["map"] = read_json(&store::doc_dir(&doc.id).join("map.json")).map(|m| json!({ "links": m["links"].as_array().map(Vec::len).unwrap_or(0), "head": m["head"] })).unwrap_or(Value::Null);
         v["editor"] = json!(editor_cmd());
         v
     }
 
     /// context() - what Claude is told about the workspace with a question.
-    /// @q: the ask body; q.work = {file, top, bottom} names what the editor shows.
+    /// @q: the ask body; q.work = {file, top, bottom, caret, unsaved, text, total, term} names what the editor
+    ///     shows (see editor_excerpt()). `term: false` leaves the terminal out; no `file` leaves the editor out.
     pub fn context(&self, _ctx: &Arc<Ctx>, doc: &Doc, q: &Value) -> String {
         let mut out = String::new();
         // the workspace pane is closed (q.work is absent): say nothing about it
@@ -552,16 +696,10 @@ impl Work {
             if s.mode == "project" { out.push_str(&format!("project: {} at {} (document kind: {kind})\n", s.analysis["project"]["name"].as_str().unwrap_or(""), s.root.display())); }
             else { out.push_str(&format!("no project: scratch directory {} (document kind: {kind})\n", s.root.display())); }
             if let Some(file) = q["work"]["file"].as_str().filter(|f| !f.is_empty()) {
-                let path = s.root.join(file);
-                if inside(&s.root, &path) { if let Ok(src) = fs::read_to_string(&path) {
-                    let lines: Vec<&str> = src.lines().collect();
-                    let top = (q["work"]["top"].as_u64().unwrap_or(1).max(1) as usize).min(lines.len().max(1));
-                    let bottom = (q["work"]["bottom"].as_u64().unwrap_or(top as u64 + 40) as usize).clamp(top, (top + 80).min(lines.len().max(top)));
-                    out.push_str(&format!("the editor shows {file}, lines {top}-{bottom} of {}:\n", lines.len()));
-                    for (i, l) in lines.iter().enumerate().skip(top - 1).take(bottom + 1 - top) { out.push_str(&format!("{:>5}  {}\n", i + 1, redact(&l.chars().take(200).collect::<String>(), holds_settings(file)).trim_end())); }          // indentation is kept: it is part of the code
-                } }
+                let (root, rel) = match file.strip_prefix(SCRATCH) { Some(r) => (scratch_dir(&doc.id), r), None => (s.root.clone(), file) };
+                out.push_str(&editor_excerpt(&root, rel, &q["work"]).replacen(rel, file, 1));
             }
-            if let Some(t) = s.term.lock().unwrap().as_ref() { let tail = redact(&t.text_tail(40), true); if !tail.is_empty() { out.push_str(&format!("the terminal shows (last lines):\n{}\n", tail.chars().take(4000).collect::<String>())); } }
+            if let Some(t) = s.term.lock().unwrap().as_ref().filter(|_| q["work"]["term"] != false) { let tail = redact(&t.text_tail(40), true); if !tail.is_empty() { out.push_str(&format!("the terminal shows (last lines):\n{}\n", tail.chars().take(4000).collect::<String>())); } }
             let m = sys(self);
             let gpu = m["gpu"].as_array().filter(|g| !g.is_empty()).map(|g| g.iter().map(|x| format!("{} {}% {} of {} MB", x["name"].as_str().unwrap_or(""), x["util"], x["memUsedMB"], x["memTotalMB"])).collect::<Vec<_>>().join("; ")).unwrap_or_else(|| "none that reports load".into());
             out.push_str(&format!("machine: cpu {}% of {} cores; memory {} of {} MB; gpu: {}\n", m["cpu"], m["cores"], m["memUsedMB"], m["memTotalMB"], gpu));
@@ -609,14 +747,14 @@ impl Work {
         let (_, head) = head_of(&s.root);
         let flow = json!({ "title": clip(v["flow"]["title"].as_str().unwrap_or(""), 80), "steps": steps });
         let kind = v["kind"].as_str().filter(|k| ["learning", "spec", "reference", "ops"].contains(k)).unwrap_or("other");
-        if kind != "other" { *s.kind.lock().unwrap() = kind.to_string(); }
+        if kind != "other" && s.analysis["kindBy"] != "reader" { *s.kind.lock().unwrap() = kind.to_string(); }
         let map = json!({ "links": links, "flow": flow, "summary": clip(v["summary"].as_str().unwrap_or(""), 400), "kind": kind, "head": head, "made": now_ms() });
         write_atomic(&store::doc_dir(&doc.id).join("map.json"), map.to_string().as_bytes()).map_err(|e| e.to_string())?;
         let bundle = json!({ "name": s.analysis["project"]["name"], "root": s.root, "head": head, "summary": map["summary"], "flow": flow, "commands": commands, "updated": now_ms() });
         mkdirs(&dirs().data.join("bundles"));
         write_atomic(&bundle_file(&s.root), bundle.to_string().as_bytes()).map_err(|e| e.to_string())?;
         let _ = ctx;
-        Ok(json!({ "map": map, "bundle": bundle, "commands": merged_commands(&s.root, &bundle["commands"]) }))
+        Ok(json!({ "map": map, "bundle": bundle, "commands": all_commands(s, &bundle["commands"]) }))
     }
 }
 
@@ -642,6 +780,11 @@ pub fn route(ctx: &Arc<Ctx>, req: &Request, segs: &[&str]) -> Option<Result<Resp
                 names.sort();
                 return ok(json!({ "plugins": names }));
             }
+            // A plugin's channel to another program: only a command the reader listed in config.json, with nothing from the page in it.
+            ("POST", ["api", "plugin", plugin, "run", name]) => {
+                let Some(argv) = listed_command(&config(), plugin, name) else { return fail(403, "this command is not listed in config.json under plugins.<plugin>.commands") };
+                return run_listed(&argv).map(|v| Response::json(200, &v)).map_err(|e| Response::error(500, &e));
+            }
             ("GET", ["plugins", name]) if name.ends_with(".js") && !name.contains(['/', '\\']) && !name.starts_with('.') => {
                 let dir = dirs().config.join("plugins");
                 let path = dir.join(name);
@@ -657,13 +800,31 @@ pub fn route(ctx: &Arc<Ctx>, req: &Request, segs: &[&str]) -> Option<Result<Resp
         let file_arg = |p: &str| -> Result<PathBuf, Response> {
             let (base, rel) = match p.strip_prefix(SCRATCH) { Some(r) => (scratch_dir(&doc.id), r), None => (s.root.clone(), p) };
             let path = base.join(rel.trim_start_matches('/'));
-            if rel.is_empty() || !inside(&base, &path) { return Err(Response::error(403, "outside the workspace")); }
+            if rel.is_empty() || !within(&base, &path) { return Err(Response::error(403, "outside the workspace")); }
             Ok(path)
         };
         // The scratch file exists from the first look at the workspace.
         let scratch = || { let name = s.analysis["scratch"].as_str().unwrap_or("scratch.sh"); let d = scratch_dir(&doc.id); mkdirs(&d); let f = d.join(name.strip_prefix(SCRATCH).unwrap_or(name)); if !f.exists() { let _ = fs::write(&f, ""); } name.to_string() };
         match (m, rest) {
             ("GET", ["work"]) => ok(ctx.work.summary(ctx, &doc)),
+            // The reader corrects what Margin assumed: {kind} and/or {project: root | "none"}; null takes a correction back.
+            ("PUT", ["work"]) => {
+                let q = req.json()?;
+                let file = store::doc_dir(&doc.id).join("work.json");
+                let mut fix = read_json(&file).filter(Value::is_object).unwrap_or_else(|| json!({}));
+                if let Some(k) = q.get("kind") { match k.as_str() { Some(k) if ["spec", "learning", "reference", "ops", "other"].contains(&k) => fix["kind"] = json!(k), None if k.is_null() => { fix.as_object_mut().unwrap().remove("kind"); } _ => return fail(400, "kind must be spec, learning, reference, ops or other") } }
+                if let Some(p) = q.get("project") { match p.as_str() {
+                    Some("none") => fix["project"] = json!("none"),
+                    // only a project Margin itself found for this document, or a directory under a configured root
+                    Some(p) if s.analysis["candidates"].as_array().is_some_and(|c| c.iter().any(|c| c["root"] == p)) || config()["projectRoots"].as_array().is_some_and(|r| r.iter().filter_map(Value::as_str).any(|r| inside(&expand(r), Path::new(p)))) => fix["project"] = json!(p),
+                    None if p.is_null() => { fix.as_object_mut().unwrap().remove("project"); }
+                    _ => return fail(400, "project must be one of the candidates, a directory under projectRoots, or \"none\""),
+                } }
+                write_atomic(&file, fix.to_string().as_bytes()).map_err(|e| Response::error(500, &e.to_string()))?;
+                // The workspace is analysed again; its shell belonged to the old directory.
+                if let Some(old) = ctx.work.spaces.lock().unwrap().remove(&doc.id) { if let Some(t) = old.term.lock().unwrap().take() { t.close(); } }
+                ok(ctx.work.summary(ctx, &doc))
+            }
             ("GET", ["work", "tree"]) => {
                 let name = scratch();
                 let mut files = ctx.work.index(&s.root).files.clone(); files.truncate(2000);
@@ -673,6 +834,9 @@ pub fn route(ctx: &Arc<Ctx>, req: &Request, segs: &[&str]) -> Option<Result<Resp
             ("GET", ["work", "file"]) => {
                 let rel = req.query("path").unwrap_or("");
                 let path = file_arg(rel)?;
+                // stat=1: only whether the file is there and when it changed (asked every 2 s while the Code tab shows it)
+                if req.query("stat").is_some() { let t = mtime_ms(&path); return if t == 0 { fail(404, "no such file") } else { ok(json!({ "path": rel, "mtime": t })) }; }
+                if s.analysis["scratch"] == rel { scratch(); }
                 let meta = fs::metadata(&path).map_err(|_| Response::error(404, "no such file"))?;
                 if !meta.is_file() || meta.len() > 1_500_000 { return fail(413, "not a text file of reasonable size"); }
                 let text = String::from_utf8(fs::read(&path).map_err(|e| Response::error(500, &e.to_string()))?).map_err(|_| Response::error(415, "not a text file"))?;
@@ -683,7 +847,8 @@ pub fn route(ctx: &Arc<Ctx>, req: &Request, segs: &[&str]) -> Option<Result<Resp
                 let rel = q["path"].as_str().unwrap_or("");
                 let path = file_arg(rel)?;
                 let Some(text) = q["text"].as_str() else { return fail(400, "text required") };
-                if path.exists() && q["mtime"].as_u64().is_some_and(|t| t != mtime_ms(&path)) { return fail(409, "the file changed on disk since it was opened"); }
+                // force: the reader chose "Keep mine" after being told the file changed
+                if q["force"] != true && path.exists() && q["mtime"].as_u64().is_some_and(|t| t != mtime_ms(&path)) { return fail(409, "the file changed on disk since it was opened"); }
                 if let Some(d) = path.parent() { mkdirs(d); }
                 fs::write(&path, text).map_err(|e| Response::error(500, &e.to_string()))?;
                 ok(json!({ "ok": true, "mtime": mtime_ms(&path) }))
@@ -969,6 +1134,89 @@ mod tests {
         assert_eq!(k, "other", "weak evidence states no kind: {}", a["scores"]);
         let (k, _, _) = doc("README.md", "# tool\n\n## Installation\n\nRun make. Usage: tool [file].\n");
         assert_eq!(k, "reference");
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn the_editor_buffer_is_what_claude_is_told() {
+        let d = std::env::temp_dir().join(format!("margin-buf-{}", random_hex(6)));
+        mkdirs(&d.join("shop"));
+        fs::write(d.join("shop/a.py"), "on disk 1\non disk 2\non disk 3\n").unwrap();
+        // saved: the file is read from disk, the caret line is named
+        assert_eq!(editor_excerpt(&d, "shop/a.py", &json!({ "file": "shop/a.py", "top": 2, "bottom": 3, "caret": 3 })), "the editor shows shop/a.py, lines 2-3 of 3:\n    2  on disk 2\n    3  on disk 3\nthe caret is on line 3\n");
+        // unsaved: the buffer's lines are used and said to be unsaved; the disk is not read
+        let got = editor_excerpt(&d, "shop/a.py", &json!({ "file": "shop/a.py", "top": 4, "bottom": 6, "caret": 5, "unsaved": true, "total": 9, "text": "    typed = 1\nkey = 'sk-abcdefghijklmnopqrstuv'\n\tlast" }));
+        assert_eq!(got, "the editor shows shop/a.py (unsaved changes), lines 4-6 of 9:\n    4      typed = 1\n    5  key = '[hidden]'\n    6  \tlast\nthe caret is on line 5\n", "numbered from `top`, indentation kept, a key hidden");
+        // limits: 80 lines of 200 characters
+        let long = (0..200).map(|i| format!("{i} {}", "x".repeat(400))).collect::<Vec<_>>().join("\n");
+        let got = editor_excerpt(&d, "shop/a.py", &json!({ "top": 1, "unsaved": true, "text": long }));
+        assert_eq!(got.lines().count(), 81, "a heading and 80 lines");
+        assert!(got.lines().all(|l| l.chars().count() <= 207), "each line is cut at 200 characters");
+        // a settings file: values after key names are hidden in buffer text too
+        assert!(editor_excerpt(&d, ".env", &json!({ "top": 1, "unsaved": true, "text": "API_KEY=abc123" })).contains("API_KEY= [hidden]"));
+        assert_eq!(editor_excerpt(&d, "../outside.py", &json!({ "top": 1 })), "", "a file outside the root is not read");
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_missing_file_is_judged_by_the_directory_it_would_be_in() {
+        let d = std::env::temp_dir().join(format!("margin-within-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("proj/src")).unwrap(); fs::create_dir_all(d.join("other")).unwrap();
+        fs::write(d.join("proj/src/a.py"), "x").unwrap();
+        let base = d.join("proj");
+        assert!(within(&base, &base.join("src/a.py")), "a file that exists");
+        assert!(within(&base, &base.join("src/gone.py")), "a file removed by another program");
+        assert!(within(&base, &base.join("new/dir/b.py")), "a file in a directory still to be made");
+        assert!(!within(&base, &base.join("../other/b.py")), "climbing out");
+        assert!(!within(&base, &base.join("src/../../other/new.py")), "climbing out through a directory that exists");
+        assert!(!within(&base, &base.join("nowhere/../../other/new.py")), "climbing out through one that does not");
+        std::os::unix::fs::symlink(d.join("other/target.txt"), base.join("dangling")).unwrap();
+        assert!(!within(&base, &base.join("dangling")), "a link to a file outside that does not exist yet");
+        std::os::unix::fs::symlink(d.join("other"), base.join("out")).unwrap();
+        assert!(!within(&base, &base.join("out/new.py")), "a new file behind a link that leaves the project");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_plugin_runs_only_what_the_reader_listed() {
+        let cfg = json!({ "plugins": { "blender": { "commands": { "state": "printf scene:%s Cube", "argv": ["printf", "%s", "a b"], "slow": "sleep 5", "big": ["sh", "-c", "head -c 200000 /dev/zero | tr '\\0' x"], "bad": 7 } } } });
+        assert_eq!(listed_command(&cfg, "blender", "state"), Some(vec!["printf".to_string(), "scene:%s".to_string(), "Cube".to_string()]));
+        for (plugin, name) in [("blender", "nope"), ("other", "state"), ("blender", "bad"), ("blender", "state; rm -rf x"), ("../blender", "state"), ("", "state")] { assert_eq!(listed_command(&cfg, plugin, name), None, "{plugin}/{name}"); }
+        let r = run_listed(&listed_command(&cfg, "blender", "state").unwrap()).unwrap();
+        assert_eq!((r["ok"].as_bool(), r["stdout"].as_str(), r["timedOut"].as_bool()), (Some(true), Some("scene:Cube"), Some(false)));
+        assert_eq!(run_listed(&listed_command(&cfg, "blender", "argv").unwrap()).unwrap()["stdout"], "a b", "a list is passed as it is: no shell, no splitting");
+        let t = Instant::now();
+        let r = run_listed(&listed_command(&cfg, "blender", "slow").unwrap()).unwrap();
+        assert_eq!((r["ok"].as_bool(), r["timedOut"].as_bool()), (Some(false), Some(true)));
+        assert!(t.elapsed() >= Duration::from_millis(1900) && t.elapsed() < Duration::from_millis(3500), "stopped after 2 s, took {:?}", t.elapsed());
+        let r = run_listed(&listed_command(&cfg, "blender", "big").unwrap()).unwrap();
+        assert_eq!((r["stdout"].as_str().unwrap().len(), r["truncated"].as_bool()), (PLUGIN_OUT, Some(true)), "output is cut at 64 kB");
+        assert!(run_listed(&["/no/such/program".to_string()]).is_err());
+    }
+
+    #[test]
+    fn the_readers_correction_replaces_the_guess() {
+        let d = std::env::temp_dir().join(format!("margin-fix-{}", random_hex(6)));
+        mkdirs(&d.join("course/docs")); mkdirs(&d.join("other"));
+        for f in ["01_mlp.py", "02_gpt.py"] { fs::write(d.join("course").join(f), "x = 1\n").unwrap(); }
+        let dir = d.join("course/docs");
+        fs::write(dir.join("lesson.md"), "# Lessons\n\nRun `python 01_mlp.py`, then 02_gpt.py.\n").unwrap();
+        let doc = Doc { id: short_id("fix-lesson"), path: dir.join("lesson.md"), dir, name: "lesson.md".to_string(), kind: "md", title: "lesson".to_string() };
+        let s = analyse_with(&doc, &Value::Null);
+        assert_eq!((s.mode.as_str(), s.analysis["kindBy"].as_str()), ("project", Some("words")));
+        assert_eq!(s.analysis["candidates"][0]["name"], "course");
+        let cmds = all_commands(&s, &Value::Null);
+        assert_eq!(cmds.len(), 1, "a folder project declares no commands: the scratch command is still offered");
+        assert_eq!(cmds[0]["show"], "python @scratch/scratch.py"); assert!(cmds[0]["cmd"].as_str().unwrap().ends_with("/scratch.py"));
+        let s = analyse_with(&doc, &json!({ "kind": "spec", "project": "none" }));
+        assert_eq!((s.kind.lock().unwrap().as_str(), s.mode.as_str(), s.analysis["kindBy"].as_str()), ("spec", "learning", Some("reader")));
+        assert!(s.analysis["reasons"].to_string().contains("you set the kind to spec") && s.analysis["reasons"].to_string().contains("you chose no project"));
+        let s = analyse_with(&doc, &json!({ "project": d.join("other") }));
+        assert_eq!((s.mode.as_str(), s.root.clone()), ("project", d.join("other")));
+        assert!(s.analysis["reasons"].to_string().contains("you chose this project"));
+        let s = analyse_with(&doc, &json!({ "kind": "nonsense", "project": "/no/such/dir" }));
+        assert_eq!((s.mode.as_str(), s.root.clone()), ("project", d.join("course")), "a correction that makes no sense is ignored");
         fs::remove_dir_all(&d).unwrap();
     }
 

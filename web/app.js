@@ -189,13 +189,49 @@ matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => setT
  * ask() - send a question about the current focus.
  * @question: text.  @o: {spoken, deep, focus} - focus overrides pickFocus().
  */
-export /** askExtras() - what extensions add to a question. Their `extra` lists ({name, text}) are joined; other keys are merged. */
-function askExtras() {
-	const out = {}, extra = [];
-	for (const x of app.extensions) { let r; try { r = x.onAsk?.(); } catch (e) { console.warn('plugin onAsk failed', e); } if (!r) continue; if (Array.isArray(r.extra)) extra.push(...r.extra); delete r.extra; Object.assign(out, r); }
-	if (extra.length) out.extra = extra;
+export /**
+ * askExtras() - what extensions add to a question, and the chips in the ask line that say so.
+ * @send: false only redraws the chips (nothing is being sent).
+ *
+ * An extension's onAsk(off, send) returns keys that are merged into the ask body, and may add
+ *   extra: [{name, text}]                    text Claude is told with the question; one chip per name
+ *   chips: [{key, label, title, on, set}]    attachments of its own. With `set(on)` the chip is a switch the
+ *          extension keeps. Without it the x leaves the attachment out of the next question only: the
+ *          extension finds its key in @off (a Set) and leaves that part out of what it returns.
+ */
+function askExtras(send = true) {
+	const out = {}, extra = [], chips = [];
+	for (const x of app.extensions) { let r; try { r = x.onAsk?.(askOff, send); } catch (e) { console.warn('plugin onAsk failed', e); } if (!r) continue; if (Array.isArray(r.extra)) extra.push(...r.extra); if (Array.isArray(r.chips)) chips.push(...r.chips); delete r.extra; delete r.chips; Object.assign(out, r); }
+	for (const e of extra) chips.push({ key: 'extra:' + e.name, label: String(e.name), title: String(e.text || '').slice(0, 400) });
+	const sent = extra.filter(e => !askOff.has('extra:' + e.name));
+	if (sent.length) out.extra = sent;
+	if (send) askOff.clear();                 // an x counts for one question
+	drawExtras(chips);
 	return out;
 }
+const askOff = new Set();                     // keys of the attachments left out of the next question
+let extrasSig = '', extrasTimer = 0;
+function drawExtras(chips) {
+	let box = $('ask-extras');
+	if (!box) { box = document.createElement('span'); box.id = 'ask-extras'; $('focus-chip').after(box); }
+	const isOn = c => c.on ?? !askOff.has(c.key);
+	const sig = JSON.stringify(chips.map(c => [c.key, c.label, c.title, isOn(c)]));
+	if (sig === extrasSig) return;
+	extrasSig = sig; box.textContent = '';
+	for (const c of chips) {
+		const on = isOn(c), chip = document.createElement('span'), lab = document.createElement('button');
+		const flip = v => { if (c.set) c.set(v); else if (v) askOff.delete(c.key); else askOff.add(c.key); askExtras(false); };
+		chip.className = 'ask-x' + (on ? '' : ' off'); chip.dataset.key = c.key;
+		lab.type = 'button'; lab.className = 'lab'; lab.textContent = (on ? '+ ' : '') + c.label;
+		lab.title = on ? `Goes to Claude with your question: ${c.title || c.label}` : `Not sent. Click to send ${c.title || c.label} with your question.`;
+		lab.addEventListener('click', () => { if (!on) flip(true); });
+		chip.appendChild(lab);
+		if (on) { const x = document.createElement('button'); x.type = 'button'; x.className = 'x'; x.textContent = '×'; x.title = c.set ? `Stop sending ${c.label}` : `Leave ${c.label} out of the next question`; x.setAttribute('aria-label', x.title); x.addEventListener('click', () => flip(false)); chip.appendChild(x); }
+		box.appendChild(chip);
+	}
+}
+// Extensions call this when what they would send has changed (another file, a scroll, a terminal opened).
+app.refreshExtras = () => { clearTimeout(extrasTimer); extrasTimer = setTimeout(() => { if (app.doc) askExtras(false); }, 120); };
 async function ask(question, o = {}) {
 	question = String(question || '').trim();
 	if (!question || !app.doc) return;
@@ -204,7 +240,7 @@ async function ask(question, o = {}) {
 	const ctx = view.context(f.block.id);
 	const sel = view.win.getSelection();
 	const turn = rid('t');
-	app.turns.set(turn, { question, focusId: f.block.id, ops: new Map(), made: [], t0: performance.now(), spoken: !!o.spoken });
+	app.turns.set(turn, { question, focusId: f.block.id, ops: new Map(), made: [], t0: performance.now(), spoken: !!o.spoken, origin: o.origin || '' });
 	pointer.stop(); voice.stopSpeaking();
 	status(o.spoken ? `“${question.slice(0, 80)}”` : 'asking …');
 	$('ask-stop').hidden = false; $('ask-send').disabled = true;
@@ -219,11 +255,13 @@ async function ask(question, o = {}) {
 			...askExtras(),          // e.g. what the workspace shows
 		});
 	} catch (err) { endTurn(turn, { ok: false, error: String(err.message) }); }
+	app.refreshExtras();
 }
 
 function onClaude(ev) {
 	const turn = app.turns.get(ev.turn); if (!turn) return;
 	if (ev.type === 'status') { status(ev.text === 'looking' ? `looking at ${ev.detail ? ev.detail.split('/').pop() : 'the document'} …` : ev.text === 'writing' ? 'writing …' : ev.text === 'thinking' ? 'thinking …' : 'asking …'); return; }
+	if (turn.origin) { for (const x of app.extensions) x.onTurn?.(ev, turn); return; }          // asked from a pane (o.origin): the pane shows the answer, the document is not written to
 	if (ev.type === 'start') {
 		const want = ev.attrs.after || ev.attrs.block;
 		const anchorId = view.block(want) ? want : turn.focusId;
@@ -254,7 +292,7 @@ function onClaude(ev) {
 function endTurn(id, r) {
 	const turn = app.turns.get(id); if (!turn) return;
 	for (const op of turn.ops.values()) if (op.handle && !turn.made.includes(op.edit.id) && !view.edits.get(op.edit.id)?.edit.content) op.handle.cancel();
-	if (r.ok && !turn.made.length && r.stray && ![...turn.ops.values()].length) {      // Claude ignored the format: show its text as a note
+	if (r.ok && !turn.origin && !turn.made.length && r.stray && ![...turn.ops.values()].length) {      // Claude ignored the format: show its text as a note
 		const edit = { id: rid('e'), t: Date.now(), turn: id, tag: 'note', attrs: {}, anchor: view.anchorFor(turn.focusId), question: turn.question, content: r.stray };
 		if (view.apply(edit)) { turn.made.push(edit.id); postJson(`/api/doc/${app.doc.id}/edits`, edit).catch(() => {}); voice.speak({ html: r.stray }); }
 	}
@@ -262,7 +300,7 @@ function endTurn(id, r) {
 	turn.result = r; turn.ms = performance.now() - turn.t0;
 	app.turnsDone = (app.turnsDone || 0) + 1;
 	if (!r.ok) status(r.error === 'stopped' ? 'stopped' : `Claude: ${r.error || 'no answer'}`, 'bad');
-	else if (!turn.made.length && !pointer.busy) status('No edit was made. Try asking more specifically.', 'bad');
+	else if (!turn.made.length && !pointer.busy && !turn.origin) status('No edit was made. Try asking more specifically.', 'bad');
 	else { status(''); if (turn.made.length) view.flash(turn.made[0]); }
 	refreshCounts();
 	app.lastTurn = id;
@@ -781,22 +819,95 @@ $('audio').addEventListener('click', () => {
 
 // side pane: extensions register tabs with app.addPane()
 const panes = new Map();
-app.addPane = ({ id, title, mount, onShow, onHide }) => {
-	const tab = document.createElement('button'); tab.role = 'tab'; tab.textContent = title; tab.dataset.id = id; tab.setAttribute('aria-selected', 'false');
-	const el = document.createElement('div'); el.className = 'pane'; el.id = 'pane-' + id;
+const paneCall = (p, name, ...a) => { try { return p[name]?.(...a); } catch (e) { console.warn(`pane ${p.id}: ${name} failed`, e); } };
+/**
+ * addPane() - add a tab to the side pane.
+ * @o: {id, title, mount(host), onShow(how), onHide(), focus(), when(doc), empty, pad}
+ *     when   the tab is offered only for documents for which it returns true (asked when a document opens)
+ *     empty  text shown, centred and muted, while the pane holds nothing
+ *     pad    false for a pane that lays out its whole area itself; otherwise it gets padding and scrolls
+ *     focus  puts keyboard focus on the pane's main control; by default its first control gets it
+ *
+ * Return: {el, show(how), badge(n), setTitle(text), setEmpty(text)}. badge(3) writes a count after the
+ * title, badge(true) a ring, badge(null) removes it; showing the tab removes it too. setEmpty(text)
+ * shows the text in place of the content until setEmpty(null).
+ */
+app.addPane = ({ id, title, mount, onShow, onHide, focus, when, empty, pad = true }) => {
+	const tab = document.createElement('button'), label = document.createElement('span'), el = document.createElement('div');
+	tab.role = 'tab'; tab.dataset.id = id; tab.tabIndex = -1; tab.setAttribute('aria-selected', 'false'); tab.setAttribute('aria-controls', 'pane-' + id);
+	label.className = 'tab-title'; label.textContent = title; tab.appendChild(label);
+	el.className = 'pane' + (pad ? ' pane-body' : ''); el.id = 'pane-' + id; el.setAttribute('role', 'tabpanel');
+	if (empty) el.dataset.empty = empty;
 	$('side-tabs').appendChild(tab); $('side-body').appendChild(el);
-	panes.set(id, { id, tab, el, mount, onShow, onHide, mounted: false });
-	tab.addEventListener('click', () => app.showPane(id));
+	const p = { id, tab, el, mount, onShow, onHide, focus, when, empty, mounted: false };
+	panes.set(id, p);
+	tab.addEventListener('click', () => app.showPane(id, { click: true }));
+	// Left and Right move along the tab row, as in any tab list; only the tab in use is a Tab stop.
+	tab.addEventListener('keydown', e => {
+		if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+		const open = [...panes.values()].filter(q => !q.tab.hidden), to = open[(open.indexOf(p) + (e.key === 'ArrowRight' ? 1 : open.length - 1)) % open.length];
+		e.preventDefault(); app.showPane(to.id); to.tab.focus();
+	});
+	return {
+		el,
+		show: how => app.showPane(id, how),
+		badge: n => { tab.querySelector('.badge')?.remove(); if (!n || (app.sideOpen && app.pane === id)) return; const b = document.createElement('span'); b.className = 'badge'; if (n !== true) b.textContent = String(n).slice(0, 4); tab.appendChild(b); },
+		setTitle: text => { label.textContent = text; },
+		setEmpty: text => { el.classList.toggle('is-empty', text != null); if (text != null) el.dataset.empty = text; else if (p.empty) el.dataset.empty = p.empty; else delete el.dataset.empty; },
+	};
 };
-app.showPane = id => {
-	const p = panes.get(id); if (!p) return;
-	app.pane = id;                              // set first: setSide() opens a pane only when none is chosen
+/**
+ * showPane() - bring a tab of the side pane forward, opening the pane if needed.
+ * @how: {focus: also put keyboard focus into the pane, click: the reader pressed the tab}; passed on to onShow().
+ */
+app.showPane = (id, how = {}) => {
+	let p = panes.get(id);
+	if (p?.tab.hidden) p = [...panes.values()].find(q => !q.tab.hidden);          // not offered for this document: the first tab that is
+	if (!p) return;
+	id = p.id; app.pane = id;                    // set first: setSide() opens a pane only when none is chosen
 	if (!app.sideOpen) setSide(true);
-	for (const q of panes.values()) { const on = q === p; if (!on && q.el.classList.contains('on')) q.onHide?.(); q.el.classList.toggle('on', on); q.tab.setAttribute('aria-selected', String(on)); }
-	if (!p.mounted) { p.mounted = true; p.mount(p.el); }
-	p.onShow?.(); app.pane = id; store.set('pane', id);
+	for (const q of panes.values()) { const on = q === p; if (!on && q.el.classList.contains('on')) paneCall(q, 'onHide'); q.el.classList.toggle('on', on); q.tab.setAttribute('aria-selected', String(on)); q.tab.tabIndex = on ? 0 : -1; }
+	if (!p.mounted) { p.mounted = true; paneCall(p, 'mount', p.el); }
+	p.tab.querySelector('.badge')?.remove();
+	p.tab.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });          // a narrow pane scrolls its tabs: the one shown is in view
+	paneCall(p, 'onShow', how); app.pane = id; store.set('pane', id);
+	if (how.focus) { if (p.focus) paneCall(p, 'focus'); else p.el.querySelector('button:not(:disabled), input, select, textarea, a[href], [tabindex]:not([tabindex="-1"])')?.focus(); }
 };
-app.markPane = (id, on) => { const p = panes.get(id); if (!p) return; let d = p.tab.querySelector('.dot'); if (on && !d) { d = document.createElement('span'); d.className = 'dot'; p.tab.appendChild(d); } else if (!on) d?.remove(); };
+/** markPane() - the mark for unsaved work on a tab (a filled dot); @title names what is unsaved. A badge is a different mark. */
+app.markPane = (id, on, title = '') => { const p = panes.get(id); if (!p) return; let d = p.tab.querySelector('.dot'); if (on && !d) { d = document.createElement('span'); d.className = 'dot'; p.tab.appendChild(d); } else if (!on) d?.remove(); if (on) d.title = title; };
+/** offerPanes() - a pane with when(): its tab is there only for the documents it is meant for. Asked when a document opens, and again when the reader corrects what the document is. */
+app.offerPanes = doc => {
+	for (const p of panes.values()) { let ok = true; if (p.when) { try { ok = !!p.when(doc); } catch (e) { console.warn(`pane ${p.id}: when failed`, e); ok = false; } } p.tab.hidden = !ok; }
+	const cur = panes.get(app.pane);
+	if (!cur?.tab.hidden) return;
+	paneCall(cur, 'onHide'); cur.el.classList.remove('on'); app.pane = null;
+	if (app.sideOpen) app.showPane(cur.id);
+};
+app.extensions.push({ onDoc: doc => app.offerPanes(doc) });
+/**
+ * loadExt() - load one extension module and register what its init() returns.
+ *
+ * A plugin of the reader's own (served from /plugins/) is handed its own view of `app` with
+ * run(command): the bridge to a command the reader listed for this plugin in config.json. Every hook it
+ * returns is guarded: one that throws is named once in the console, in a toast and in the Machine tab,
+ * and the reader goes on working.
+ */
+app.refreshCounts = () => refreshCounts();    // for a pane that adds an edit to the document itself
+app.plugins = [];                             // the reader's plugins: {name, state: 'loaded' | 'failed', error, failures: {hook: message}}
+async function loadExt(mod) {
+	if (!mod.startsWith('/plugins/')) { const m = await import(mod); const x = await m.init(app); if (x) app.extensions.push(x); return; }
+	const file = mod.slice(9), name = file.replace(/\.js$/, ''), rec = { name: file, state: 'loaded', error: '', failures: {} };
+	app.plugins.push(rec);
+	const report = (hook, e) => { if (rec.failures[hook]) return; rec.failures[hook] = String(e?.message || e); console.warn(`plugin ${file}: ${hook} failed: ${rec.failures[hook]}`); toast(`Plugin ${file}: ${hook} failed: ${rec.failures[hook]}`, 6000); };
+	try {
+		const m = await import(mod);
+		const x = await m.init(Object.create(app, { run: { value: command => postJson(`/api/plugin/${encodeURIComponent(name)}/run/${encodeURIComponent(command)}`, {}) } }));
+		if (!x) return;
+		const guarded = {};
+		for (const [k, v] of Object.entries(x)) guarded[k] = typeof v !== 'function' ? v : (...a) => { try { const r = v.apply(x, a); r?.catch?.(e => report(k, e)); return r; } catch (e) { report(k, e); } };
+		app.extensions.push(guarded);
+	} catch (e) { rec.state = 'failed'; rec.error = String(e?.message || e); throw e; }
+}
 function setSide(on) {
 	if (on && !panes.size) { toast('No workspace plugins are loaded.'); return; }
 	$('side').hidden = $('split').hidden = !on; $('stage').classList.toggle('split', on);
@@ -977,7 +1088,7 @@ async function boot() {
 	app.statusReady = ready;
 	const plugins = await getJson('/api/plugins').then(r => r.plugins.map(n => '/plugins/' + n)).catch(() => []);          // the reader's own, from <config>/plugins/
 	for (const mod of ['/gaze/index.js', '/workspace.js', ...plugins]) {
-		try { const m = await import(mod); const x = await m.init(app); if (x) app.extensions.push(x); }
+		try { await loadExt(mod); }
 		catch (err) {
 			// A plugin of the reader's own that fails is reported and skipped; the reader goes on working.
 			if (mod.startsWith('/plugins/')) { console.warn('plugin', mod, String(err)); toast(`Plugin ${mod.slice(9)} did not start: ${err.message || err}`, 6000); }
