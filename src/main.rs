@@ -54,6 +54,15 @@ ENVIRONMENT
     MARGIN_PORT           port for `margin serve` (default 47821; 0 picks a free port)
 ";
 
+/// say() - print a line on standard output.
+/// @line: the text, without its line end.
+///
+/// println! panics when the reader of a pipe has gone (`margin status | head -1`). A line that
+/// nobody reads is dropped instead, and the command goes on: the windows still open.
+fn say(line: std::fmt::Arguments) {
+    let _ = writeln!(std::io::stdout(), "{line}");
+}
+
 /// get() - GET @path from a local server with its session token.
 /// Return: the JSON body of a 200 reply.
 fn get(port: u16, token: &str, path: &str) -> Option<Value> {
@@ -121,7 +130,7 @@ fn launch(files: &[String]) -> Result<bool, String> {
     let open_now: Vec<Value> = if print_only { vec![] } else { known.unwrap_or_default() };
     let mut pages = open_now.len();
     let mut window = |url: &str, what: &str| -> Result<(), String> {
-        if print_only { println!("{url}"); return Ok(()); }
+        if print_only { say(format_args!("{url}")); return Ok(()); }
         if pages >= MAX_PAGES {
             eprintln!("margin: {what}: not opened. {MAX_PAGES} Margin windows are open, the most one browser can serve; close one first.");
             all = false;
@@ -136,7 +145,7 @@ fn launch(files: &[String]) -> Result<bool, String> {
         if let Some(page) = open_now.iter().find(|p| p["path"].as_str() == Some(&*path)) {
             let title = format!("{} · Margin", page["title"].as_str().unwrap_or(""));
             let place = shell::hypr_windows().and_then(|ws| ws.into_iter().find(|w| w.own() && w.title == title)).map(|w| format!(" on workspace {}", w.workspace)).unwrap_or_default();
-            println!("{path}: already open{place}");
+            say(format_args!("{path}: already open{place}"));
             continue;
         }
         window(&format!("{base}&doc={}", server::percent_encode(&path)), &path)?;
@@ -147,11 +156,11 @@ fn launch(files: &[String]) -> Result<bool, String> {
 /// status() - one screen on what is running: the check to make after a start.
 fn status() {
     let run = running();
-    match &run { Some((p, _)) => println!("running on 127.0.0.1:{p}"), None => println!("not running") }
+    match &run { Some((p, _)) => say(format_args!("running on 127.0.0.1:{p}")), None => say(format_args!("not running")) }
     if let Some((p, t)) = &run {
         match get(*p, t, "/api/pages").and_then(|v| v["pages"].as_array().map(Vec::len)) {
-            Some(n) => println!("pages:    {n} connected"),
-            None => println!("pages:    not known: the server is an earlier version; `margin stop`, then open again"),
+            Some(n) => say(format_args!("pages:    {n} connected")),
+            None => say(format_args!("pages:    not known: the server is an earlier version; `margin stop`, then open again")),
         }
     }
     let expected = shell::expected_class();
@@ -159,29 +168,29 @@ fn status() {
         Some(class) => {
             if shell::own_profile() {
                 let dir = shell::profile_dir();
-                println!("profile:  own, {}, {}", dir.display(), match shell::holder(&dir) { Some(pid) => format!("in use by browser pid {pid}"), None => "not in use".into() });
+                say(format_args!("profile:  own, {}, {}", dir.display(), match shell::holder(&dir) { Some(pid) => format!("in use by browser pid {pid}"), None => "not in use".into() }));
             } else {
-                println!("profile:  shared with your browser");
+                say(format_args!("profile:  shared with your browser"));
             }
-            println!("class:    {class} (expected on Wayland)");
+            say(format_args!("class:    {class} (expected on Wayland)"));
         }
-        None => println!("browser:  no Chromium-based browser found; set \"browser\" in config.json"),
+        None => say(format_args!("browser:  no Chromium-based browser found; set \"browser\" in config.json")),
     }
     let Some(windows) = shell::hypr_windows() else { return };                // not Hyprland: nothing more to say
     let mine: Vec<_> = windows.iter().filter(|w| w.own()).collect();
-    if mine.is_empty() { println!("windows:  none (Hyprland)"); }
+    if mine.is_empty() { say(format_args!("windows:  none (Hyprland)")); }
     for w in mine {
         let differs = expected.as_ref().is_some_and(|e| *e != w.class);
-        println!("window:   {}  {}x{}  workspace {}  \"{}\"{}", w.class, w.size.0, w.size.1, w.workspace, w.title, if differs { "  (class differs from the expected one)" } else { "" });
+        say(format_args!("window:   {}  {}x{}  workspace {}  \"{}\"{}", w.class, w.size.0, w.size.1, w.workspace, w.title, if differs { "  (class differs from the expected one)" } else { "" }));
     }
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let r: Result<bool, String> = match args.first().map(String::as_str) {
-        Some("--version" | "-V") => { println!("margin {}", env!("CARGO_PKG_VERSION")); Ok(true) }
-        Some("--help" | "-h" | "help") => { print!("{HELP}"); Ok(true) }
-        Some("--wm-class") => match shell::expected_class() { Some(c) => { println!("{c}"); Ok(true) } None => Err("no Chromium-based browser found".into()) },
+        Some("--version" | "-V") => { say(format_args!("margin {}", env!("CARGO_PKG_VERSION"))); Ok(true) }
+        Some("--help" | "-h" | "help") => { say(format_args!("{}", HELP.trim_end())); Ok(true) }
+        Some("--wm-class") => match shell::expected_class() { Some(c) => { say(format_args!("{c}")); Ok(true) } None => Err("no Chromium-based browser found".into()) },
         Some("serve") => {
             let port = args.iter().position(|a| a == "--port").and_then(|i| args.get(i + 1)).and_then(|p| p.parse().ok())
                 .or_else(|| std::env::var("MARGIN_PORT").ok().and_then(|p| p.parse().ok()))
@@ -189,8 +198,8 @@ fn main() {
             if let Some((p, _)) = running() { Err(format!("a server is already running on port {p}")) } else { server::run(port).map(|_| true) }
         }
         Some("stop") => match util::read_json(&server::state_file()).and_then(|v: Value| v["pid"].as_i64()) {
-            Some(pid) if running().is_some() => { unsafe { libc::kill(pid as i32, libc::SIGTERM); } println!("stopped"); Ok(true) }
-            _ => { println!("not running"); Ok(true) }
+            Some(pid) if running().is_some() => { unsafe { libc::kill(pid as i32, libc::SIGTERM); } say(format_args!("stopped")); Ok(true) }
+            _ => { say(format_args!("not running")); Ok(true) }
         },
         Some("status") => { status(); Ok(true) }
         _ => {

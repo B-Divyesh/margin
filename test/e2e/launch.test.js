@@ -262,6 +262,28 @@ test('margin status names the window class and lists Margin\'s windows as the co
 	assert.match(run(['status']).stdout, /^windows: +none \(Hyprland\)$/m);
 });
 
+test('margin status | head -1: a reader of the output who leaves early gets the first line, and the launcher does not fail', async () => {
+	// The shell writes the launcher's exit status to the error stream; the launcher itself must write nothing there.
+	const piped = to => spawnSync('sh', ['-c', `{ "$0" status; echo "exit $?" >&2; } | ${to}`, BIN], { env, encoding: 'utf8', timeout: 15e3 });
+	const whole = run(['status']).stdout.split('\n');
+	assert.ok(whole.length > 4, 'more lines than the one that is read');
+	for (let i = 0; i < 3; i++) {                        // which side is faster varies; no order may fail
+		const first = piped('head -1');
+		assert.equal(first.stdout, whole[0] + '\n', 'the first line arrived');
+		assert.equal(first.stderr, 'exit 0\n', 'no "failed printing to stdout", no other complaint, status 0');
+		// nobody reads at all: the pipe is closed before the first line is written
+		const none = piped('true');
+		assert.deepEqual([none.stdout, none.stderr], ['', 'exit 0\n']);
+	}
+	// the other commands that print: the same
+	for (const args of ['--help', '--version', '--wm-class']) {
+		const r = spawnSync('sh', ['-c', `{ "$0" ${args}; echo "exit $?" >&2; } | true`, BIN], { env, encoding: 'utf8', timeout: 15e3 });
+		assert.equal(r.stderr, 'exit 0\n', args);
+	}
+	// read to the end, the output is what it was
+	assert.equal(spawnSync('sh', ['-c', '"$0" status | cat', BIN], { env, encoding: 'utf8', timeout: 15e3 }).stdout, whole.join('\n'));
+});
+
 /** sandbox() - a home of its own for the install script, with its own stand-in browser and no compositor. */
 function sandbox(name) {
 	const home = path.join(dir, name), data = path.join(home, 'share'), conf = path.join(home, 'config');
