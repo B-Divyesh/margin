@@ -1201,6 +1201,14 @@ test('with a speech key the ask line offers talking; a recording is dropped when
 		assert.equal(mistral.calls.filter(c => c.path === '/v1/audio/transcriptions').length, 0, 'nothing was sent to be transcribed');
 		assert.equal(await v.turnsDone(), turns, 'and nothing was asked');
 		assert.equal(await v.page.$eval('#ask-status', e => e.textContent), '');
+		// a turns reading aloud on and off, as the Audio button does
+		const audio = () => v.page.$eval('#audio', e => e.getAttribute('aria-pressed'));
+		assert.equal(await audio(), 'false');
+		await v.click(P, 2);
+		await v.page.keyboard.press('a');
+		await v.page.waitForFunction(() => document.getElementById('audio').getAttribute('aria-pressed') === 'true', { timeout: 5000 });
+		await v.page.keyboard.press('a');
+		await v.page.waitForFunction(() => document.getElementById('audio').getAttribute('aria-pressed') === 'false', { timeout: 5000 });
 		assert.deepEqual(v.errors, []);
 	} finally { await b2.close(); await srv.stop(); await mistral.stop(); }
 });
