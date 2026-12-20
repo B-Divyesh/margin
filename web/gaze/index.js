@@ -12,6 +12,7 @@
  */
 import { OneEuro, BlinkDetector } from './core.js';
 import { attachScroll } from './scrollui.js';
+import { attachRecorder } from './recui.js';
 import { record } from './fan.js';
 import { Gaze, LEARN } from './learn.js';
 import { geometry, toScreen, toPage, sameScreen } from './geometry.js';
@@ -230,7 +231,8 @@ export async function init(app) {
 	$('doc').addEventListener('load', hookDoc); if (view.dom?.body) hookDoc();
 
 	// ------------------------------------------------------------------------------ on, off, pause
-	async function start() {
+	/** start() - camera on. @o.bare: no estimator and no calibration (a test recording made while Eyes is off). */
+	async function start(o = {}) {
 		if (G.state !== 'off') return;
 		setState('starting');
 		try {
@@ -243,8 +245,9 @@ export async function init(app) {
 			app.toast(why, 6000); return;
 		}
 		G.blink.reset(); G.lastFace = performance.now(); G.sc.reset(); G.ring = []; G.offered = false; G.gaze = null;
-		setState('on'); app.store.set('eyes', true);
+		setState('on'); if (!o.bare) app.store.set('eyes', true);
 		cancelAnimationFrame(G.raf); G.raf = requestAnimationFrame(tick);
+		if (o.bare) { label(); return; }
 		const why = loadCal();
 		if (why) calibrate({ note: why === 'none' ? '' : why });
 		else app.toast(`Eye tracking on (about ±${Math.round((G.err?.y ?? 0) / G.geo.k)} px). Blink three times quickly to pause.`, 4200);
@@ -316,6 +319,7 @@ export async function init(app) {
 		refreshGeo,
 		get state() { return G.state; },
 	};
+	app.eyes.rec = attachRecorder(app, G);
 	return {
 		onManualScroll: () => { if (G.state === 'on') G.sc.manual(); },
 		onSettings: s => {

@@ -335,6 +335,7 @@ fn route(ctx: &Arc<Ctx>, req: Request) -> Result<Response, Response> {
             Ok(()) => Response::json(200, &json!({ "ok": true })),
             Err(voice::VoiceError(status, msg)) => fail(status, msg),
         },
+        (_, ["api", "gaze", "rec", rest @ ..]) => crate::gazerec::handle(&req, rest),
         ("GET", ["plugins", ..]) => match work::route(ctx, &req, &segs) { Some(r) => r?, None => fail(404, "no such route") },
         ("GET", _) if !req.path.starts_with("/api/") => static_file(ctx, &req),
         _ => match work::route(ctx, &req, &segs) { Some(r) => r?, None => fail(404, "no such route") },

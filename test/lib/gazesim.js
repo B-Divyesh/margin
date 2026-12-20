@@ -46,7 +46,7 @@ export function step(ctx, gx, gy, seat) { const rec = frame(ctx, gx, gy, seat); 
 const distOf = seat => seat?.dist ?? 60;
 /** fixOffset() - a fixation lands about 0.4 degrees from its target. */
 export const fixOffset = (ctx, seat) => { const s = Math.tan(0.4 * DEG) * distOf(seat) * ctx.pxCm; return { x: ctx.rng.g() * s, y: ctx.rng.g() * s }; };
-const smooth = u => 0.5 - 0.5 * Math.cos(Math.PI * Math.max(0, Math.min(1, u)));
+export const smooth = u => 0.5 - 0.5 * Math.cos(Math.PI * Math.max(0, Math.min(1, u)));
 export const mix = (a, b, u) => { const o = {}; for (const k of ['dist', 'dx', 'dy', 'yaw', 'pitch', 'roll']) { const d = k === 'dist' ? 60 : 0; o[k] = (a[k] ?? d) + ((b[k] ?? d) - (a[k] ?? d)) * u; } return o; };
 
 // ---------------------------------------------------------------------------------- procedures of the model comparison
