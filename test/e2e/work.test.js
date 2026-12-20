@@ -1099,3 +1099,56 @@ test('a lesson with no project: a scratch file in the lesson\'s language, its co
 	assert.deepEqual(r2.errors, []);
 	await r2.page.close();
 });
+
+test('a document opened while the files of the one before are still on their way gets its own scratch file, and only that', async () => {
+	// two lessons outside any project: one in Python (scratch.py), one in JavaScript (scratch.js)
+	const py = path.join(dir, 'reading/lesson.md'), js = path.join(dir, 'reading/later.md');
+	fs.writeFileSync(js, '# Values that arrive later\n\nA promise stands for a value that is not there yet.\n\n```js\nconst wait = ms => new Promise(done => setTimeout(done, ms));\nconsole.log(await wait(10));\n```\n\nThe function returns at once; the value comes when the timer ends.\n');
+	const r3 = await Reader.open(browser, server, py), page = r3.page;
+	const state = () => r3.ev(() => { const w = window.__margin.extensions.find(e => e.workspace).workspace; return { doc: window.__margin.doc.name, file: w.file, box: document.querySelector('.ed-open').value, notes: [...document.querySelectorAll('.ed-note:not([hidden]) .t')].map(e => e.textContent), gone: !document.querySelector('.ed-conflict').hidden }; });
+	if (!(await r3.ev(() => window.__margin.sideOpen))) await page.click('#side-toggle');
+	await page.click('#side-tabs button:nth-child(1)');
+	await page.waitForFunction(() => window.__margin.extensions.find(e => e.workspace).workspace.file === 'scratch.py', { timeout: 5000 });
+	const idPy = await r3.ev(() => window.__margin.doc.id);
+	// the network is slow for the first lesson: what the Code tab asks about it is held back until the test lets it go
+	const asked = [], refused = []; let hold = null, held = [];
+	const short = u => { const x = new URL(u); return x.pathname.replace(/\/api\/doc\/(\w+)\//, (_, id) => (id === idPy ? 'py:' : 'js:')) + x.search.replace(/[?&]t=[^&]+/, ''); };
+	await page.setRequestInterception(true);
+	page.on('request', req => { const u = req.url(); if (/\/work\/(tree|file)/.test(u)) asked.push(short(u)); if (hold && u.includes(idPy) && hold.test(u)) held.push(req); else req.continue(); });
+	page.on('response', res => { if (/\/work\//.test(res.url()) && res.status() >= 400) refused.push(`${res.status()} ${short(res.url())}`); });
+	const letGo = async () => { hold = null; for (const q of held.splice(0)) await q.continue(); await sleep(900); };
+	const openOther = async () => { await page.keyboard.press('o'); await page.waitForFunction(() => document.getElementById('palette').open, { timeout: 4000 }); await page.keyboard.type(js, { delay: 1 }); await page.waitForFunction(() => document.querySelector('#pal-list li[aria-selected="true"] .l')?.textContent === 'later.md', { timeout: 4000 }); await page.keyboard.press('Enter'); await page.waitForFunction(() => window.__margin.doc?.name === 'later.md' && !document.getElementById('palette').open && !window.__margin.opening, { timeout: 8000 }); };
+
+	// 1. the window starts with the first lesson; its list of files is still on its way when the reader opens the second
+	hold = /\/work\/tree/;
+	await page.reload({ waitUntil: 'domcontentloaded' });
+	await page.waitForFunction('document.documentElement.dataset.ready === "1"', { timeout: 20e3 });
+	await page.waitForFunction(() => !!document.getElementById('doc').contentDocument?.querySelector('[data-mg]'));
+	assert.equal(held.length, 1, 'the Code tab asked for the files of the first lesson');
+	await openOther();
+	await page.waitForFunction(() => window.__margin.extensions.find(e => e.workspace).workspace.file === 'scratch.js', { timeout: 5000 });
+	await letGo();
+	assert.deepEqual(asked.filter(a => /^js:.*scratch\.py/.test(a)), [], 'the second lesson is never asked for the scratch file of the first');
+	assert.deepEqual(refused, []);
+	assert.deepEqual(await state(), { doc: 'later.md', file: 'scratch.js', box: 'scratch.js', notes: [], gone: false });
+
+	// 2. the same with the file itself on its way, and the reader on the Terminal tab when the second lesson opens
+	await page.click('#side-tabs button:nth-child(1)');
+	asked.length = 0; hold = /\/work\/file\?path=/;
+	await page.goto(server.docUrl(py), { waitUntil: 'domcontentloaded' });
+	await page.waitForFunction('document.documentElement.dataset.ready === "1"', { timeout: 20e3 });
+	await page.waitForFunction(() => !!document.getElementById('doc').contentDocument?.querySelector('[data-mg]'));
+	for (let i = 0; i < 40 && !held.length; i++) await sleep(50);
+	assert.equal(held.length, 1, 'the Code tab asked for the scratch file of the first lesson');
+	await page.click('#side-tabs button:nth-child(2)');
+	await openOther();
+	await letGo();
+	await page.click('#side-tabs button:nth-child(1)');
+	await page.waitForFunction(() => window.__margin.extensions.find(e => e.workspace).workspace.file === 'scratch.js', { timeout: 5000 });
+	await sleep(2300);                                   // one round of the two-second look at the disk
+	assert.deepEqual(asked.filter(a => /^js:.*scratch\.py/.test(a)), []);
+	assert.deepEqual(refused, []);
+	assert.deepEqual(await state(), { doc: 'later.md', file: 'scratch.js', box: 'scratch.js', notes: [], gone: false });
+	assert.deepEqual(r3.errors, []);
+	await page.close();
+});

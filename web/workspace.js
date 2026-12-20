@@ -615,14 +615,19 @@ export async function init(app) {
 
 	async function openFirst() {
 		const w = W.work; if (!w) return;
+		// Each answer below may arrive after another document was opened: its files (the scratch file's name) are not this one's.
+		const gone = () => w !== W.work;
 		const tree = await app.getJson(`/api/doc/${W.docId}/work/tree`).catch(() => ({ files: [] }));
+		if (gone()) return;
 		const list = $('ed-files'); list.textContent = ''; W.files = new Set(tree.files); for (const f of tree.files) { const o = el('option'); o.value = f; list.appendChild(o); }
 		q('.ed-map').hidden = w.mode !== 'project' || !!w.map; showTry();
 		// Unsaved text from last time comes first: the reader was in the middle of it.
 		const drafted = [...W.drafts.entries()].sort((a, b) => (b[1].t || 0) - (a[1].t || 0))[0]?.[0];
 		if (drafted && await openFile(drafted)) return;
-		if (w.mode === 'learning') { if (w.scratch && await openFile(w.scratch)) setWhy('scratch file for this document'); return; }
+		if (gone()) return;
+		if (w.mode === 'learning') { if (w.scratch && await openFile(w.scratch) && !gone()) setWhy('scratch file for this document'); return; }
 		const f = app.view.focus && (await linksFor(app.view.focus.id))[0];
+		if (gone()) return;
 		if (f) return showLink(f, await linksFor(app.view.focus.id));
 		if (w.refs?.length) return showLink({ file: w.refs[0].path, start: Math.max(1, w.refs[0].line || 1), end: Math.max(1, w.refs[0].line || 1) + 11, why: 'the first file the document names', guess: true });
 	}
@@ -697,6 +702,7 @@ export async function init(app) {
 	/** setUp() - take a document's workspace into use. @again: the same document, after the reader corrected kind or project. */
 	function setUp(d, again) {
 		clearTimeout(draftTimer);
+		W.opens++;                                        // a file of the document before, still on its way, is not shown under this one
 		Object.assign(W, { work: d.work || null, docId: d.id, file: null, text: '', saved: '', mtime: 0, link: null, mark: null, offer: null, conflict: null, focusLinks: [], cache: new Map(), lastBlock: null, flowOver: false, screen: false, flow: d.work?.bundle?.flow || null, commands: d.work?.commands || [] });
 		ta.value = ''; hl.textContent = ''; gutter.textContent = ''; gutter.dataset.n = ''; q('.ed-open').value = '';
 		setWhy(''); say(''); setConflict(null); strip.clear(); drawAlts([]); hidePop(); loadDrafts(); drawFiles(); paint();
