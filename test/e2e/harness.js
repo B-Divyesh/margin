@@ -113,7 +113,13 @@ export async function startBrowser(o = {}) {
 	if (o.video) args.push('--use-file-for-fake-video-capture=' + o.video);
 	if (o.audio) args.push('--use-file-for-fake-audio-capture=' + o.audio);
 	if (o.args) args.push(...o.args);
-	const browser = await puppeteer.launch({ executablePath: exe, headless: o.headful ? false : 'new', args, defaultViewport: { width: o.width || 1280, height: o.height || 800 } });
+	// The browser downloads updates of its parts soon after it starts and can leave the pieces in the temporary
+	// directory. Where that is in memory, a day of test runs filled 1.9 GB and the graphics process died for want of
+	// memory. The updater is off, and each browser has a temporary directory of its own that goes when it closes.
+	args.push('--disable-component-update');
+	const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'margin-browser-'));
+	const browser = await puppeteer.launch({ executablePath: exe, headless: o.headful ? false : 'new', args, env: { ...process.env, TMPDIR: tmp }, defaultViewport: { width: o.width || 1280, height: o.height || 800 } });
+	browser.process()?.once('exit', () => fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3 }));
 	const newPage = browser.newPage.bind(browser);
 	browser.newPage = async (...a) => motion(await newPage(...a));
 	return browser;
