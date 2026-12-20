@@ -140,7 +140,7 @@ export async function init(app) {
 	const foreignUndo = e => {
 		if (!/^history/.test(e.inputType || '') || !undoKey || undoKey.el === e.target || performance.now() - undoKey.t > 1000) return;
 		const back = undoKey.el, cmd = e.inputType === 'historyUndo' ? 'redo' : 'undo'; undoKey = null;
-		setTimeout(() => { document.execCommand(cmd); back?.focus?.({ preventScroll: true }); });
+		queueMicrotask(() => { document.execCommand(cmd); back?.focus?.({ preventScroll: true }); });          // before the next key can arrive
 	};
 	ta.addEventListener('input', foreignUndo); q('.ed-open').addEventListener('input', foreignUndo);
 	ta.addEventListener('input', () => { const before = W.text; W.text = ta.value; moveMark(before); drawMark(); queuePaint(); clearTimeout(draftTimer); draftTimer = setTimeout(() => { keepDraft(); drawFiles(); }, DRAFT_MS); app.refreshExtras?.(); });
