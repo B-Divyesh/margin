@@ -167,10 +167,12 @@ Key points:
 
 - The estimate is a point on the SCREEN, computed from eye and head features by a model that
   scales with the reader's distance. Leaning, sliding, turning and nodding are followed after
-  one calibration of about 40 seconds.
-- Every click on a word or a button is taken as a look at that place and corrects the estimate.
-- Each estimate carries its own expected error and a confidence. When confidence is low the
-  page stops scrolling from gaze and says so on the **Eyes** button.
+  one calibration of about 40 seconds, and every click on a word or a button corrects it.
+- The page scrolls in short glides when the gaze rests below the reader's own reading line,
+  and never while the reader types or looks at the question line (6.6). When the estimate is
+  unsure the page stops scrolling from gaze and says so on the **Eyes** button.
+- Every accuracy figure here is simulation. **Settings ▸ Record a test…** and
+  `node scripts/gaze-eval.mjs` measure it on the reader's own eyes in three minutes (6.10).
 
 **Eyes** opens the camera at 640×480 and reduces each frame to a record of seven numbers: the
 position of the irises in the eyes, the eye opening, three head-pose measures and the distance
@@ -178,7 +180,7 @@ between the eyes in the picture. Frames are not stored and do not leave the page
 
     camera frame ─▶ face landmarks ─▶ frame record ─▶ fan model + offset ─▶ point on the screen ─▶ point in the window
       640×480        (MediaPipe,        h v ear          learn.js             ± expected error          ├─▶ focus for questions
-      10 per s        unsmoothed)       yaw pitch roll                        confidence 0..1           └─▶ scroll controller
+      10 per s        unsmoothed)       yaw pitch roll                        confidence 0..1           └─▶ scroll rules (6.6)
                            │            iod                    ▲
                            └─▶ blink detector                  └── clicks (anchors), calibration frames
 
@@ -208,7 +210,20 @@ Frame times
 :   Each record carries the time the camera took the frame (`requestVideoFrameCallback`).
 
 Pose matrix and blendshapes
-:   Not computed while reading. `G.source.detail(true)` switches them on for a test recording.
+:   Not computed while reading. A test recording switches them on (6.10).
+
+| Section | Subject |
+|---------|---------|
+| 6.1 to 6.3 | calibration, the model, learning from clicks |
+| 6.4, 6.5 | confidence; where the window is on the screen |
+| 6.6 | scrolling: the rule, what counts as reading, holds, simulated behaviour |
+| 6.7 | the triple-blink gesture |
+| 6.8 | simulated accuracy of the estimate |
+| 6.9 | which passage is in focus |
+| 6.10 | recording yourself; the evaluator and the tuner |
+
+Warning: no part of this was measured on a person. All accuracy figures are simulation under
+an assumed noise level until `node scripts/gaze-eval.mjs` has run on a real recording (6.10).
 
 ### 6.1 Calibration
 
@@ -347,20 +362,251 @@ window, calibrate again; the page says so once.
 
 ### 6.6 Scrolling
 
-The window is divided into three zones. Gaze resting between 25 % and 55 % of the height moves
-nothing. Below it the page scrolls down, above it up.
+Key points:
 
-    speed = pace + push
-    push  = 0.35·x + 0.006·x²   px/s     x: pixels outside the quiet band
-    pace  : the reader's own speed, learned while the line being read keeps sinking below the band
+- The page moves in short eased glides when the gaze rests below the reader's own reading
+  line, and comes back when the gaze goes back up the text. Every level is measured in the
+  estimate's own space, so a compressed or offset estimate shifts all of them together.
+- Nothing moves while the hands or the eyes are busy elsewhere: caret in a field, a key in the
+  last 2 s, the question line, speech, a dialog, a selection, low confidence. After a question
+  nothing moves until the gaze has rested in the text again.
+- A scroll by hand always wins and teaches the reading line. There is no setting for it.
+
+Source files: `web/gaze/scroll.js` (the rules, no DOM), `web/gaze/scrollui.js` (page state,
+the **Eyes** tooltip, the edge glow). Numbers: `scripts/gaze-scroll.mjs`.
+
+#### 6.6.1 The rule
+
+    ─────────────────  top edge = max(home − Un, loObs + 0.08 h)
+      │   looking up   the gaze went back up the text by Jup or more and rests above the top
+      │                edge: the page comes back down, a glide at a time
+    home
+      │   quiet        nothing moves
+    home + Dn
+      │   follow       the level rests here: the page moves up by level − home
+
+level
+:   Median of the estimates of the last second. An estimate further than a jump (0.20 h, and at
+    least 2.5 times the stated error) from the level is held aside; five of them within 0.6 s
+    make a new level. A glance or a bad frame moves nothing.
+
+home
+:   The reader's reading line in estimate space: 0.38 h at first, then learned (6.6.5).
+
+base
+:   Where the reader was reading before the gaze moved up, as a place in the text: level plus
+    the pixels scrolled since. A look up is measured against it.
+
+loObs
+:   The highest level this reader has rested at in this document. With a compressed estimate no
+    look reaches home − Un; the top edge then lies 0.08 h under what the reader has reached.
+
+The thresholds grow with the noise, so that the page does not hunt:
+
+    Dn  = max(0.12 h, 4.2 sL)        follow when   level − home ≥ Dn
+    Jup = max(0.15 h, 3.0 sL)        look up when  base − (level + S) ≥ Jup  and  level ≤ top edge
+    sL  = 0.4 σ
 
 where
 
-- pace makes the page glide at the reading speed instead of moving in steps;
-- the position used is the median of the last second of gaze, and a far-away look counts only
-  after 600 ms, so a glance or a bad frame moves nothing;
-- turning the wheel, pressing a scroll key or dragging the scrollbar silences the controller
-  for 1.5 s. Manual scrolling always works.
+- h: height of the document pane, px;
+- σ: scatter of one estimate around the level, px (1.4826 × the median absolute deviation of
+  the last second, slowly averaged);
+- sL: standard deviation of the level, a median of about ten estimates;
+- S: pixels scrolled by gaze so far (down positive);
+- Un = max(0.11 h, 4.2 sL).
+
+A threshold must hold for a dwell time before a glide starts: 0.6 to 1.5 s down (shorter the
+further past the threshold), 1.5 s after a jump down, 0.7 to 1.2 s up. A glide moves the text
+
+    S = level − home (+ up to 0.06 h for a fast reader),  56 px ≤ S ≤ 0.30 h
+    T = 900 ms · clamp(√(S / 150 px), 0.6, 1.6)
+    position(q) = S · (3q² − 2q³),  q = time / T
+
+where position(q) is the smoothstep curve: it starts and ends at rest. Glides are never cut
+short except by a hold. No glide goes the other way within 4 s of the last one unless the eyes
+themselves jumped. No glide passes an end of the page.
+
+Worked numbers (program output, `node scripts/gaze-scroll.mjs rule`):
+
+    Pane 760 px high. home = 0.38 h = 289 px.
+    scatter of one estimate 40 px: sL = 0.4 x 40 = 16 px; Dn = max(0.12 x 760, 4.2 x 16) = max(91.2, 67.2) = 91 px;
+      Jup = max(0.15 x 760, 3 x 16) = 114 px; follow from 380 px = 50 % of the height; top edge (home - Un) at 205 px = 27 %
+    scatter of one estimate 100 px: sL = 0.4 x 100 = 40 px; Dn = max(0.12 x 760, 4.2 x 40) = max(91.2, 168.0) = 168 px;
+      Jup = max(0.15 x 760, 3 x 40) = 120 px; follow from 457 px = 60 % of the height; top edge (home - Un) at 121 px = 16 %
+    a glide: level at 430 px, d = 141 px: S = 141 px, T = 900 x sqrt(141 / 150) = 873 ms,
+      peak speed 1.5 S / T = 242 px/s = 4.0 px a frame at 60 frames/s
+    limits: a glide is 56 px to 0.3 h = 228 px, the longest takes 1440 ms; dwell before one 600 to 1500 ms down,
+      700 to 1200 ms up; no turn back for 4000 ms; pause after a scroll by hand 1500 ms
+
+At real scale: 10 estimates a second go in, one decision a frame (60 a second) comes out; the
+rule keeps the last second of estimates (about 10 numbers) and a dozen levels.
+
+While a dwell runs, the edge the page will move from glows faintly (`#gaze-cue`).
+
+#### 6.6.2 What counts as reading
+
+Each estimate, unsmoothed and unclipped, is one of:
+
+| Taken as | When | Effect |
+|----------|------|--------|
+| question line | over the question line, or in a strip of 2 × the stated error above it (at least 0.03 h, at most 0.30 h); or within 1.5 × the error of the level this reader's estimates had while typing | not reading |
+| beside | right of the pane (the Workspace), or beside the text column by more than 10 % of the width | not reading |
+| outside | more than 0.12 h below the pane or 0.25 h above it | not reading |
+| text | everything else, estimates up to 0.25 h above the pane included | goes into the level |
+
+An estimate in the strip is still text when the reader got there by reading down: it lies
+within 0.20 h of the level they were last at. The same holds after a scroll by hand or a click
+in the text.
+
+Program output, same command: the strip for three stated errors.
+
+    question line at 699 px, stated error 40 px: the strip above it is 80 px, so estimates below 619 px (81 %) count as the question line
+    question line at 699 px, stated error 100 px: the strip above it is 200 px, so estimates below 499 px (66 %) count as the question line
+    question line at 699 px, stated error 200 px: the strip above it is 228 px, so estimates below 471 px (62 %) count as the question line
+
+#### 6.6.3 Holds
+
+While any of these is true the page does not move by itself, and a glide under way stops. The
+**Eyes** tooltip says which (`data-hold` on the button).
+
+| `data-hold` | Condition |
+|-------------|-----------|
+| `off` | scrolling by gaze is off in Settings, or no document is open |
+| `unsure` | confidence under 0.5 (6.4) |
+| `drawing` | Claude's pointer walks or draws |
+| `talking` | speech is recorded or transcribed |
+| `dialog` | a dialog, menu, the calibration or the test recording is open; or a pane set a hold (`app.eyes.holds`, a Set) |
+| `selection` | text is selected |
+| `typing` | the caret is in a field, the editor or the terminal; or in the question box, unless the box is empty and no key was pressed for 2 s |
+| `keys` | a key was pressed in the last 2 s, anywhere (paging keys included) |
+| `bar` | the pointer is over the question line and moved in the last 5 s |
+| `pointer` | the pointer moved or was pressed in the last second |
+| `answer` | the page is scrolling to what Claude wrote |
+| `focus` | the window got the focus in the last 1.5 s |
+| `rearm` | a question was sent or typing ended: see 6.6.4 |
+
+After a hold ends the rules wait one more second and start from an empty level.
+
+#### 6.6.4 After a question
+
+When typing ends or a question is sent (Enter, the Ask button, speech), scrolling stays held
+until six estimates in a row, over 0.8 s or more, are taken as text. A look at the status line
+above the question box is in the strip of 6.6.2 and does not count. A scroll by hand or a click
+in the text ends the wait at once.
+
+Note: after Enter the caret stays in the empty question box. That alone holds for 2 s only;
+the wait above covers the rest. Otherwise scrolling would be dead until the reader clicked
+elsewhere, which is what the old rules did.
+
+#### 6.6.5 Scrolling by hand
+
+Wheel, touch, scroll keys, the scrollbar, a link: the rules stop at once and stay silent for
+1.5 s. Then they learn: the level the reader settles at in the next second becomes the place
+they like to read at,
+
+    home ← home + 0.5 · (level − home),   0.20 h ≤ home ≤ 0.65 h
+
+and nothing moves until that is done (5 s at most). The value is kept between sittings as a
+fraction of the height (`margin.gazehome` in the page's storage).
+
+#### 6.6.6 Simulated behaviour
+
+Program output of `node scripts/gaze-scroll.mjs` (about a minute). SIMULATION: scripted readers,
+no camera, no person. "old" is the rule set before this work (`test/lib/oldscroll.js`: fixed
+zones of the screen, continuous speed), "new" the rules above; both see the same estimates.
+
+    Scrolling by gaze on simulated readers (SIMULATION). Pane 1000 px high, lines of 28 px, 10 estimates a second.
+    old = the rules before this work (zones of the screen, continuous speed); new = web/gaze/scroll.js.
+
+    1. Reading for 3 minutes, measured from 60 s, 3 readers per row
+       starts/min: times the page starts to move; back: movements against the reading direction; line: where the line being read sits,
+       % of the pane height, median (2 % to 98 % of the time); hand: times the reader had to scroll by hand because the line left the pane
+       estimate                             s/line | old: starts/min back         line hand | new: starts/min back         line hand
+       noise 36 px                               3 |             0.7    0   56 (53-59)    0 |             3.5    0   44 (37-53)    0
+       noise 36 px                             0.7 |             0.5    0   60 (57-63)    0 |            11.0    0   47 (37-57)    0
+       noise 60 px                               3 |             1.0    0   55 (52-60)    0 |             3.3    0   44 (33-53)    0
+       noise 60 px                             0.7 |             0.5    0   60 (56-64)    0 |            10.7    0   47 (35-59)    0
+       noise 100 px                              3 |             4.5    0   55 (47-60)    0 |             2.7    0   44 (32-56)    0
+       noise 100 px                            0.7 |             0.5    0   60 (53-68)    0 |             8.8    0   48 (33-65)    0
+       noise 130 px                              3 |             7.8    0   55 (40-62)    0 |             2.5    0   45 (31-61)    0
+       noise 130 px                            0.7 |             0.5    0   61 (50-69)    0 |             8.3    0   50 (31-68)    0
+       noise 60 px, compressed to 0.5            3 |             0.8    0   63 (58-68)    0 |             3.2    0   45 (35-56)    0
+       noise 60 px, compressed to 0.5          0.7 |             0.5    0   73 (68-78)    0 |            11.7    0   49 (32-66)    0
+       noise 60 px, offset +100 px               3 |             1.0    0   45 (42-49)    0 |             3.5    0   34 (23-43)    0
+       noise 60 px, offset +100 px             0.7 |             0.5    0   50 (46-54)    0 |            10.5    0   37 (25-49)    0
+
+    2. Looking up: after 2 minutes of reading the reader wants text 400 px above the top edge and looks at 10 % of the pane height for 8 s
+       40 conditions: noise 0 or 60 px x compression 1.3, 1, 0.7, 0.5 x offset -150, -50, 0, +50, +150 px; 3 readers each. "works": the page came down by 30 px or more for one of them
+       old: works in 22 of 40 conditions; where it works the page starts after 1.6 s and comes down 375 px in the 8 s; fails with noise at compression/offset 1.3/-150, 1.3/-50, 1/+150, 0.7/+50, 0.7/+150, 0.5/0, 0.5/+50, 0.5/+150
+       new: works in 34 of 40 conditions; where it works the page starts after 1.6 s and comes down 635 px in the 8 s; fails with noise at compression/offset 0.7/+150, 0.5/+50, 0.5/+150
+
+    3. A typed question: pixels the page moved by itself while the reader reaches for the question line (1.2 s), types (8 s) and watches the
+       status above it after sending (4 s); then pixels it followed in the next 30 s of reading. Median of 5 readers. Enter keeps the caret in the box; the Ask button does not.
+       estimate                                 | old, Enter             | old, Ask button        | new, Enter             | new, Ask button
+                                                | reach type watch then  | reach type watch then  | reach type watch then  | reach type watch then
+       noise 40 px                              |     9     0     0    0 |     9     0     0  232 |     0     0     0  168 |     0     0     0  168
+       noise 80 px                              |    12     0     0    0 |    12     0   365  108 |     0     0     0  333 |     0     0     0  333
+       noise 120 px                             |     9     0     0    0 |     9     0   381  -28 |     0     0     0  279 |     0     0     0  279
+       noise 60 px, offset -100 px              |    55     0     0    0 |    55     0   798 -239 |     0     0     0  304 |     0     0     0  304
+       noise 60 px, compressed to 0.6           |    59     0     0    0 |    59     0   604    0 |     0     0     0  323 |     0     0     0  323
+       noise 60 px, compressed to 0.5, offset -150 px |     0     0     0    0 |     0     0    42   25 |     0     0     0  167 |     0     0     0  167
+
+    4. Things that must move nothing: pixels the page moved by itself, median (largest) of 5 readers, after 2 minutes of reading
+                                                          | noise 60 px                      | noise 120 px                     | noise 60 px, compressed to 0.6   | noise 60 px, offset -100 px
+                                                          | old             new              | old             new              | old             new              | old             new
+       a 3 s look at the question line, hands still       | 265 (363)       0 (183)          | 242 (342)       0 (0)            | 360 (410)       128 (252)        | 494 (569)       0 (128)
+       a 1.8 s look at a top-bar button, pointer moving   | 14 (57)         0 (0)            | 14 (204)        0 (0)            | 16 (38)         0 (0)            | 9 (30)          0 (0)
+       an 8 s look at the Workspace pane, low down        | 6 (25)          0 (183)          | 6 (132)         0 (0)            | 6 (20)          0 (0)            | 6 (25)          0 (128)
+       the reader stops on a line for 20 s                | 48 (69)         0 (183)          | 55 (176)        0 (188)          | 68 (82)         146 (191)        | 48 (69)         0 (128)
+       a 56 s stare at a figure in the middle             | 0 (0)           0 (0)            | 12 (31)         168 (242)        | 0 (0)           0 (165)          | 0 (0)           0 (0)
+       30 glances of 0.3 to 0.45 s in 10 minutes of reading | 6 wrong         0 wrong          | 11 wrong        0 wrong          | 4 wrong         0 wrong          | 5 wrong         0 wrong
+
+    5. The physical simulator: 16 sittings (8 simulated people x 2), a 1280 x 800 window on a 1920 x 1080 screen; each calibrates as in the page,
+       then the fan model's estimates, stated error and confidence drive the rules. Noise 1 = the landmark noise the simulator assumes.
+       5.1 Reading for 2 minutes, measured from 30 s
+       noise  s/line | old: starts/min back         line hand/min | new: starts/min back         line hand/min
+       1.00        3 |             6.3    1   52 (23-83)      0.0 |             2.9    1   47 (14-81)      0.0
+       1.00      0.7 |             1.7    1   68 (38-89)      0.8 |             5.0    0   69 (25-90)      4.5
+       0.33        3 |             0.8    0   55 (40-67)      0.0 |             4.2    0   43 (21-62)      0.0
+       0.33      0.7 |             0.7    0   62 (47-76)      0.0 |            15.7    0   47 (26-66)      0.0
+       5.2 The other cases at noise 1 (a stale calibration is simulated by eyes that point at a compressed place)
+       looking up, estimate as calibrated           old: 12 of 16 sittings, 118 px, wrong way 36 px at most             new: 12 of 16 sittings, 194 px, wrong way 0 px at most
+       looking up, compressed to 0.6                old: 2 of 16 sittings, 0 px, wrong way 45 px at most                new: 5 of 16 sittings, 0 px, wrong way 30 px at most
+       a typed question (Enter): reach / type / watch old: 35 / 0 / 0 px at most, then follows 0 px                       new: 0 / 0 / 0 px at most, then follows 200 px
+       a typed question (Ask button): reach / type / watch old: 35 / 0 / 398 px at most, then follows 175 px                   new: 0 / 0 / 0 px at most, then follows 197 px
+       a 3 s look at the question line, hands still old: 16 of 16 sittings moved, median 95 px, largest 223 px          new: 1 of 16 sittings moved, median 0 px, largest 198 px
+       the reader stops on a line for 20 s          old: 15 of 16 sittings moved, median 99 px, largest 251 px          new: 7 of 16 sittings moved, median 0 px, largest 365 px
+
+Reading of these tables:
+
+- Typing: the new rules move nothing in any phase and follow again afterwards. The old rules
+  crept while the reader reached for the box, ran up to 798 px while they watched the status
+  after the Ask button, and after Enter never followed again.
+- Looking up works in 34 of 40 distortions against 22. The six failures have the estimate both
+  compressed and pushed down: the reader's line then sits near the top and a look up is a small
+  move.
+- Reading: the page moves in 3 to 4 glides a minute at 3 s a line instead of creeping, and the
+  line sits near 45 % of the height instead of 55 to 60 %.
+- At the noise the physical simulator assumes (part 5) a reader at 3 s a line is followed
+  without a scroll by hand. A reader who skims at 0.7 s a line (40 px/s) has to scroll by hand
+  4.5 times a minute, against 0.8 with the old rules: the thresholds that keep the page from
+  hunting make it late. Looking up works in 12 of 16 sittings, and in 5 of 16 when the
+  estimate is also compressed to 0.6.
+- Not solved: a look at the question line with still hands still moved the page in some runs
+  with a compressed estimate (128 px median), a 56 s stare at noise 120 px caused one glide
+  (168 px), and a reader who stops low on the page gets one last glide.
+
+Differences from the research rule (`research-scroll-intent`), each made on evidence from the
+physical simulator:
+
+| Research rule | Here | Why |
+|---------------|------|-----|
+| look up when level ≤ home − Un | look up when the gaze went back up the text by Jup and is above the top edge | at the assumed noise the level crossed home − Un by itself: 13 to 17 wrong upward glides in 12 minutes of reading; now 0 to 1 |
+| jump = 0.20 h | jump = max(0.20 h, 2.5 × stated error) | single noisy estimates were taken for jumps and the level starved |
+| after a scroll by hand, follow again after 1.5 s; learn home after 4 s of rest | nothing moves until home is learned, about 3 s | following at once pulled back the text the hand had just placed |
+| pointer over the question line holds | holds for 5 s after the pointer last moved | a pointer left there after the click into the box held scrolling for ever |
+| low confidence: relative cue allowed | everything holds | as stated in 6.4 and in the interface |
 
 ### 6.7 Triple blink
 
@@ -437,45 +683,14 @@ Two dots give nothing that one dot does not at equal time; the step uses one dot
        head movement skipped, then work in changing postures               159 ->  117   (refits adopted: 12 of 187 tried)
          at a head turn of 10 degrees on fresh looks afterwards            238 ->  102
 
-    7. The scroll controller of web/gaze/core.js fed with these estimates: a reader reads at 40 px/s for 16 s, then stops
-       assumed noise                  15 of 24 sittings miss the limits of the browser test (no step back, 26 to 54 px/s, line between 15 % and 80 % of the height, 300 px moved);
-                                      speed 37 px/s (19 to 53); line as low as 90 % of the height; after the reader stops the page moves 196 px more (up to 339) and rests after 14.8 s
-       a third of the assumed noise   0 of 24 sittings miss the limits of the browser test (no step back, 26 to 54 px/s, line between 15 % and 80 % of the height, 300 px moved);
-                                      speed 41 px/s (38 to 45); line as low as 79 % of the height; after the reader stops the page moves 142 px more (up to 191) and rests after 9.7 s
+    7. Scrolling with these estimates: node scripts/gaze-scroll.mjs (the old and the present rules on the same simulated readers)
 
-The scroll rules date from the flat synthetic face and do not hold at the assumed noise. They
-are being rewritten; until then the three browser tests of the controller run at a third of the
-noise, and say so. The table below is that controller on the flat face (`test/lib/simeye.js`,
-old model): it shows that its arithmetic is stable, nothing about accuracy.
-
-Program output, `node --test test/unit/gaze.test.js`, 5 seeds × 4 minutes per row, 10 frames/s:
-
-| Signal | Reader | Line in view | Line position | Reversals | Stop-starts per min | Speed variation |
-|--------|--------|-------------:|---------------|----------:|--------------------:|----------------:|
-| good (±16 px) | 4.5 s per line | 100 % | 56 % (52–59) | 0 | 0.6 | 40 % |
-| good | 3 s per line | 100 % | 56 % (52–61) | 0 | 0.3 | 29 % |
-| good | 1.5 s per line | 100 % | 58 % (55–63) | 0 | 0.3 | 20 % |
-| good | 0.6 s per line | 100 % | 62 % (58–68) | 0 | 0.3 | 13 % |
-| typical (±36 px) | 4.5 s per line | 100 % | 55 % (48–62) | 0 | 3.9 | 82 % |
-| typical | 3 s per line | 100 % | 56 % (48–64) | 0 | 0.9 | 59 % |
-| typical | 1.5 s per line | 100 % | 58 % (52–67) | 0 | 0.3 | 39 % |
-| typical | 0.6 s per line | 100 % | 64 % (55–75) | 0 | 0.3 | 26 % |
-| poor (±72 px) | 4.5 s per line | 100 % | 54 % (38–65) | 0 | 6.1 | 180 % |
-| poor | 3 s per line | 100 % | 55 % (36–70) | 0 | 5.4 | 147 % |
-| poor | 1.5 s per line | 100 % | 59 % (42–72) | 0 | 1.7 | 87 % |
-| poor | 0.6 s per line | 95.3 % | 66 % (44–84) | 0 | 0.3 | 57 % |
-
-Before the controller learned the pace, the same test gave 13 to 18 stop-starts per minute at
-3 to 4.5 s per line.
+Scrolling under this noise is section 6.6.6.
 
 | Case (simulated) | Result |
 |------------------|--------|
 | Natural blinking, 10 hours, 10,522 blinks | 0 false triple blinks |
 | Deliberate triple blink, 150 trials | 150 recognised at 10 frames/s; 130 at 7; 42 at 5 |
-| Glance of 300–450 ms away from the text | scroll speed changes by at most 14 px/s |
-| 56 s stare at mid-screen from rest | page moves 2 px or less |
-| Reader stops (3 s per line) | page drifts 60 px more, at rest after 9.3 s |
-| Reader stops (1.5 s per line) | page drifts 106 px more, at rest after 12 s |
 
 The whole pipeline in the real page, the simulated reader as the camera (program output,
 `test/e2e/gaze.test.js`; simulation):
@@ -491,9 +706,21 @@ The whole pipeline in the real page, the simulated reader as the camera (program
     a click where the reader looks moved the offset to -11.0, 10.6 px; a click 895 px from the look was ignored
     head turned 32 degrees: confidence 0.47 when the button changes, 0.08 a moment later (pose); focus comes from "click"
     top-up at 29 degrees took 11.7 s; confidence there now 1.00; 458 frames from 2 sessions
-    [noise ÷3] 16 s of reading at 40 px/s: page moved 423 px by itself; steady speed 41 px/s; backward steps 0;
-      largest step in one frame 2 px; line being read stayed between 57 % and 66 % of the height
-    [noise ÷3] the reader stops and looks at one line: the page drifts 78 px more and is at rest after 4.5 s
+    [noise ÷3] 16 s of reading at 40 px/s: page moved 488 px by itself; speed over the last 8 s 28 px/s; backward steps 0;
+      largest step in one frame 7 px; line being read stayed between 37 % and 52 % of the height
+    [noise ÷3] the reader stops and looks at one line: the page drifts 0 px more and is at rest after 0.0 s
+    [noise ÷3] 22 s of reading while leaning in to 49 cm and back to 73 cm: the passage read was the focus or an alternative
+      in 44 of 44 samples (44 from the eyes); the page moved 398 px for 411 px read, 0 backward steps, line between 36 % and 55 %
+    a typed question: 0 px scrolled by gaze while reaching, typing and watching (reasons shown: typing, rearm);
+      back in the text the page followed again (118 px, noise ÷3)
+    [noise ÷3, estimate compressed to 0.6] a look at the top of the pane: the page came down 79 px, starting 1.6 s after the eyes went up
+    window 1000 x 700 at (100, 300): the reader looks at 129 px, the estimate says 91 px (stated ±99 px)
+    back at 1280 x 800 at (600, 240): the reader looks at 129 px, the estimate says 217 px (stated ±100 px)
+    recorded at double speed: 1336 frames, 0.40 MB; evaluator, fitted at one posture and scored at the others:
+      old model 997 px, fan model 177 px, model A 215 px; triple blinks found in the blink step: 3
+
+Lines marked "noise ÷3" ran at a third of the landmark noise the simulator assumes; the others
+at the assumed noise. The lines above come from two runs of the file.
 
 ### 6.9 Which passage is in focus
 
@@ -525,6 +752,173 @@ Note: the first column is the estimate fed straight to the choice. In the page t
 is smoothed first, so the page before this change flickered less than the table's middle
 column; it did flicker, which is how the defect was found (a question went to the passage
 next to the one looked at, in 1 of 4 runs of the browser tests).
+
+### 6.10 Recording yourself and measuring the result
+
+Key points:
+
+- **Settings ▸ Record a test…** guides the reader through three minutes of known looks and
+  stores what the camera saw of them: face landmarks, not pictures.
+- `node scripts/gaze-eval.mjs` reads the newest recording and prints the error of the old
+  model, the shipped model and a second model, each fitted at one posture and scored at the
+  others, and what the scroll rules would have done.
+- Until that command has run on a recording of a person, every accuracy figure in this
+  document is simulation.
+
+Source files: `web/gaze/rec.js` (protocol and file format), `web/gaze/recui.js` (the screen),
+`src/gazerec.rs` (storage), `test/lib/replay.js`, `test/lib/modela.js`, `test/lib/recsim.js`,
+`scripts/gaze-eval.mjs`, `scripts/gaze-tune.mjs`.
+
+#### 6.10.1 The three minutes
+
+1. Sit where you read, in the light you read in. Open **Settings**, press **Record a test…**.
+   Eyes need not be on, and no calibration is needed: the camera is started for the test and
+   released after it.
+2. Follow the text on the screen. Each step says what to do and counts down at the bottom
+   left. Blink as you need to. **Esc** cancels and keeps nothing.
+
+| Step | Time | What you do |
+|------|-----:|-------------|
+| 1, 4, 7 | 5 s each | take the posture: as usual; leaning in by about a hand; leaning back in the chair |
+| 2, 5, 8 | 13.5 s each | look at the dot; it visits nine places, 1.5 s each |
+| 3, 6, 9 | 10 s each | keep looking at the dot and slowly turn the head left, right, up, down |
+| 10 | 45 s | at ease: read the text; every 10 s a bar asks you to click the word you are reading |
+| 11 | 30 s | look at one dot until it goes away |
+| 12 | 15 s | type the sentence shown into the box at the bottom |
+| 13 | 12 s | look at the dot; each time it flashes, blink three times quickly (three flashes) |
+
+3. The last screen names the file and the command. Press **Close**.
+4. In the Margin source directory run the one command:
+
+       node scripts/gaze-eval.mjs
+
+   It evaluates the newest recording in `~/.local/share/margin/gaze/` (or under
+   `$MARGIN_DATA_DIR`, `$XDG_DATA_HOME/margin`). Name files to evaluate others.
+
+The total is 187.5 s (program output, `node --test test/unit/gaze-rec.test.js`). No tape measure
+is needed: the three postures only have to differ.
+
+While a test is recorded the estimator is off, nothing scrolls, and three blinks do not pause.
+
+#### 6.10.2 What is stored, and where
+
+One line of JSON per kept frame (20 a second while a dot is followed, 10 a second otherwise),
+gzip-compressed in the page and appended by the server:
+
+| Line | Fields |
+|------|--------|
+| `head` | version, start time, screen size and pixels per cm, camera place, window place and size and how it was found, camera size and rate, the steps |
+| `f` | time, step, the target on the screen (device pixels) and how long it has been shown, the 478 landmarks x, y, z as float32 (base64), the 16 numbers of the facial transformation matrix, the 52 blendshape scores, the picture's aspect |
+| `ev` | step changes, clicks on words (where, and the word's centre), key presses (count only, no text), blink cues, window changes |
+| `end` | frame count |
+
+Size (program output, `test/e2e/gaze.test.js`, real landmarks of a still face video through the
+real face model; MEASURED):
+
+    80 frames as lines of a recording: 8149 bytes a frame, 5921 bytes gzip-compressed; a test of 2,700 frames is about 16.0 MB
+
+Float32 mantissas do not compress; a simulated recording, whose landmarks are mostly a fill
+value, is 0.8 MB.
+
+Also keep the video (stays on this computer)
+:   Off by default. When on, the camera's video is stored beside the landmarks as
+    `rec-<time>.webm`. It allows running the face model again later at other camera sizes,
+    which landmarks alone do not.
+
+Storage
+:   `<data dir>/gaze/rec-<unix ms>.jsonl.gz`, mode 0600. The server issues the name from its
+    clock; an id from the page is accepted only in that form. Limits: 96 MB of landmarks and
+    512 MB of video per recording, 50 recordings. Routes under `/api/gaze/rec`, behind the
+    session token like every other route. Nothing is uploaded anywhere.
+
+List and delete
+:   The same Settings section lists each recording with its size and a **Delete** button.
+
+#### 6.10.3 What the evaluator prints
+
+Every model is fitted on the dots of one posture and scored on the dots of another. No figure
+is an error on data a model was fitted on.
+
+| Column | Model | Fitted on |
+|--------|-------|-----------|
+| (a) | the model before this work (`test/lib/oldmodel.js`) | nine dots |
+| (b) | the shipped fan model after its first calibration | nine dots and the head-movement step |
+| (c) | (b) with learning in use: every second look acts as a click, the others are scored | the same |
+| (d) | model A of the literature study (`test/lib/modela.js`): head place and turn from the transformation matrix, linear, with an errors-in-variables correction | the same |
+
+Then: error by third of the window, the clicks on words while reading, jitter (scatter within
+one look), drift over the 30 s stare, the scroll-zone confusion (which third a look was in
+against which third its estimate fell in), what the scroll rules would have done while
+reading, staring and typing, and whether the three triple blinks were found.
+
+The first line says where the recording came from. Program output of
+`node scripts/gaze-eval.mjs --sim 1 1`, which lets the simulator record and then evaluates
+that. SIMULATION:
+
+    simulated person 1, sitting 1: SIMULATION (the simulator made this recording; no person, no camera)
+      2699 frames with usable eyes (0 without) in 187.5 s; screen 1920 x 1080 px at 65.3 px/cm; window 1280 x 800 at (320, 140), position server; camera 640 x 480; simulated person 1, sitting 1, noise 1
+
+      1. Error of single estimates against the dot looked at: median / 90th percentile, pixels (degrees of visual angle)
+         Each model is fitted on the nine dots of one posture (the fan model and model A also on its head-movement step) and scored on the dots of another.
+         (a) the old model   (b) the fan model after its first calibration   (c) the same with learning: every second look is a click, scored on the others   (d) model A
+         fitted at     scored at     frames  (a) old model, 9 dots          (b) fan model                  (c) fan model + learning       (d) model A
+         normal        leaning in       146  469 / 773 px (7.9 / 12.8°)     134 / 227 px (2.3 / 3.8°)      125 / 223 px (2.2 / 3.8°)      135 / 231 px (2.3 / 3.9°)
+         normal        leaning back     134  808 / 1132 px (9.3 / 13.0°)    240 / 381 px (2.8 / 4.5°)      242 / 379 px (2.8 / 4.4°)      212 / 331 px (2.5 / 3.8°)
+         normal        at ease, stare    291  494 / 761 px (6.7 / 10.3°)     188 / 335 px (2.6 / 4.6°)      one look: not applicable       173 / 322 px (2.4 / 4.4°)
+         leaning in    normal           137  266 / 419 px (3.8 / 5.8°)      161 / 280 px (2.2 / 3.9°)      148 / 240 px (2.0 / 3.4°)      147 / 275 px (2.1 / 3.9°)
+         leaning in    leaning back     134  309 / 468 px (3.6 / 5.5°)      230 / 398 px (2.7 / 4.6°)      231 / 393 px (2.7 / 4.6°)      233 / 380 px (2.7 / 4.4°)
+         leaning in    at ease, stare    291  232 / 391 px (3.2 / 5.3°)      185 / 340 px (2.5 / 4.6°)      one look: not applicable       182 / 335 px (2.5 / 4.6°)
+         leaning back  normal           137  1533 / 1808 px (20.5 / 23.8°)  157 / 272 px (2.2 / 3.8°)      153 / 248 px (2.2 / 3.4°)      161 / 285 px (2.3 / 4.0°)
+         leaning back  leaning in       146  1532 / 2048 px (24.3 / 31.5°)  144 / 233 px (2.5 / 3.9°)      147 / 225 px (2.5 / 3.8°)      142 / 239 px (2.4 / 4.1°)
+         leaning back  at ease, stare    291  719 / 1028 px (9.7 / 13.8°)    165 / 314 px (2.3 / 4.3°)      one look: not applicable       162 / 288 px (2.2 / 3.9°)
+         all pairs of different postures     627 / 1697 px (8.8 / 24.3°)    167 / 327 px (2.4 / 4.1°)      161 / 326 px (2.3 / 3.9°)      164 / 309 px (2.4 / 4.0°)
+
+      2. By part of the window: fitted at the normal posture, scored on the dots of the two others; median / 90th percentile px (degrees); then the median signed error x, y (estimate minus dot)
+         top      old 644 / 976 px (9.0 / 13.4°)     [ -310, -84]   fan 193 / 363 px (2.8 / 4.4°)      [   49, -34]   model A 189 / 321 px (2.5 / 4.4°)      [    39, 31]
+         middle   old 576 / 1110 px (8.1 / 12.8°)    [ -319, 197]   fan 165 / 310 px (2.3 / 4.0°)      [    12, -5]   model A 152 / 298 px (2.3 / 3.7°)      [    10, 16]
+         bottom   old 624 / 1034 px (8.8 / 12.5°)    [ -301, 504]   fan 180 / 366 px (2.5 / 4.3°)      [  -41, -43]   model A 155 / 322 px (2.3 / 3.8°)      [  -46, -29]
+         left     old 650 / 1001 px (8.8 / 13.0°)    [ -359, 372]   fan 194 / 366 px (2.9 / 4.2°)      [   50, -58]   model A 175 / 321 px (2.4 / 4.2°)      [   47, -24]
+         centre   old 623 / 1110 px (9.3 / 13.1°)    [ -301, 337]   fan 168 / 335 px (2.6 / 4.3°)      [  -27, -15]   model A 166 / 322 px (2.6 / 3.8°)      [   -13, 22]
+         right    old 554 / 1033 px (8.0 / 12.4°)    [ -210, 336]   fan 173 / 327 px (2.4 / 3.8°)      [   -19, -8]   model A 136 / 301 px (2.2 / 3.7°)      [   -24, 24]
+
+      3. Clicks on the word being read (4): the fan model fitted at the normal posture, median estimate of the 0.4 s before each click minus the word, px: (-196, 77) (98, 117) (-123, -86) (-7, 6)
+
+      4. Jitter: scatter of single estimates within one look, standard deviation, median of 18 looks: 127 px across, 137 px down
+         Drift over the 29 s stare: 34 px/min across, -89 px/min down (line through the medians of each second); last 5 s minus first 5 s: 37, -63 px; one-second medians scatter by 48 px down
+
+      5. Scrolling. Third of the window a look was in (rows) against the third its median estimate fell in (columns: top, middle, bottom); looks of the two other postures
+         top         6   0   0
+         middle      0   6   0
+         bottom      0   1   5
+         What the scroll rules would have done (the page is assumed to carry the text with it; an upward glide while reading down is a direction error):
+         reading, 45 s                                              0 glides down, 0 up; 0 px down, 0 px up; estimates taken as text 376, question line 38, beside 19, outside 2, held 0
+         the stare, 30 s (any movement is wrong)                    0 glides down, 0 up; 0 px down, 0 px up; estimates taken as text 279, question line 15, beside 2, outside 0, held 0
+         typing, 15 s, as in the page (caret in the box)            0 glides down, 0 up; 0 px down, 0 px up; estimates taken as text 0, question line 0, beside 0, outside 0, held 147
+         typing, if the caret and the keys were not known           3 glides down, 0 up; 518 px down, 0 px up; estimates taken as text 71, question line 53, beside 0, outside 23, held 0
+
+      6. Triple-blink gesture: fired 3 times in the blink step (3 asked for) and 0 times elsewhere (0 wanted)
+
+`node scripts/gaze-tune.mjs` chooses the free parameters of the fan model (ridge penalty, how
+far the camera prior may move) and of model A on some recordings and reports the error on
+others; with one recording it chooses on the looks at one posture and reports on another. It
+prints no error on data that chose a parameter. Program output of
+`node scripts/gaze-tune.mjs --sim 8`. SIMULATION:
+
+    SIMULATION: 8 recordings made by the simulator
+    Chosen on the first 4, reported on the other 4; in each, a model is fitted at one posture and scored on the dots of the two others.
+    fan model: chosen {"lambda":0.02,"sigmaC":30}; in use {"lambda":0.006,"sigmaC":60}
+      error on the held-out part, median / 90th percentile px over 3346 estimates: in use 172 / 328; chosen 169 / 323
+    model A: chosen {"eiv":0.8,"sigma":120}; in use {"eiv":0.8,"sigma":60}
+      error on the held-out part, median / 90th percentile px over 3346 estimates: in use 237 / 500; chosen 220 / 425
+    A chosen value that is not better on the held-out part by more than the scatter between recordings is no reason to change the value in use.
+
+`node scripts/gaze-eval.mjs --write-sim <dir> 8` writes simulated recordings as files, in the
+same format.
+
+Warning: all accuracy figures in sections 6.6, 6.8 and here come from simulators whose noise
+level is an assumption. They say how the methods compare under that assumption. They do not
+say how well eye tracking works for a given person, camera and room. The recording above is
+the way to find out.
 
 ## 7. Workspace
 
@@ -809,11 +1203,12 @@ The background map call (section 7.3) took 11.8, 9.8 and 10.8 s with the real se
 
 ## 10. Tests
 
-    cargo test                            # 34 tests: HTTP parser, reply parser, store, speech text,
-                                          #   terminal, document triage, index, links, credential hiding
-    node --test test/unit/                # 68 tests: time filter, placement, scenes, gaze (simulator, model, learning,
-                                          #   scroll controller), focus vote, highlighter
-    node --test --test-concurrency=1 test/e2e/     # 61 browser and launcher tests
+    cargo test                            # 39 tests: HTTP parser, reply parser, store, speech text,
+                                          #   terminal, document triage, index, links, credential hiding,
+                                          #   recording storage
+    node --test test/unit/                # 76 tests: time filter, placement, scenes, gaze (simulator, model, learning,
+                                          #   scroll rules, test recording and evaluator), focus vote, highlighter
+    node --test --test-concurrency=1 test/e2e/     # 67 browser and launcher tests
     MARGIN_E2E_LIVE=1 node --test test/e2e/live.test.js    # 4 tests against the real services
 
 | File | Tests | Subject |
@@ -821,7 +1216,7 @@ The background map call (section 7.3) took 11.8, 9.8 and 10.8 s with the real se
 | `test/e2e/core.test.js` | 13 | open, ask, the six kinds of edit, hiding by time, security headers |
 | `test/e2e/voice.test.js` | 8 | audio on and off, hold Space to talk |
 | `test/e2e/draw.test.js` | 5 | pointer, caption placement, animated scenes |
-| `test/e2e/gaze.test.js` | 14 | three-step calibration, gaze focus, tile change, clicks, unsure state and top-up, scrolling, triple blink, old stored calibration, camera path, the face model's smoothing |
+| `test/e2e/gaze.test.js` | 20 | three-step calibration, gaze focus, tile change, clicks, unsure state and top-up, scrolling, leaning while reading, typing and the question line, looking up with a compressed estimate, window resize, triple blink, the test recording and its evaluator, old stored calibration, camera path, the face model's smoothing |
 | `test/e2e/work.test.js` | 16 | triage, code links, moved code, editor, terminal, failed command, machine, plugins, flow card, lesson |
 | `test/e2e/launch.test.js` | 5 | the `margin` command: start, reuse, errors, stop; the install script in a home of its own |
 
@@ -837,7 +1232,13 @@ directories.
 - Eye tracking was not tested on a real face: every accuracy figure is simulation with an
   assumed noise level (section 6.8). Webcam gaze estimation is accurate to a paragraph, not to
   a line.
-- The scroll rules do not hold at the simulator's assumed noise (section 6.8, part 7).
+- Scrolling by gaze, at the noise the simulator assumes (section 6.6.6): a reader at 3 s a line
+  is followed; a reader who skims at 0.7 s a line scrolls by hand 4.5 times a minute; looking
+  up works in 12 of 16 simulated sittings, and in 5 of 16 with an estimate compressed to 0.6.
+  A look at the question line with still hands and a compressed estimate can still move the page.
+- The test recording keeps 478 landmarks as float32 per frame: about 16 MB for three minutes.
+- The model-time limit of the camera test (45 ms a frame on graphics hardware) fails when the
+  machine is busy with other work.
 - Without a window position from the system (Wayland, no `/api/sys/window`), a window that
   does not fill the screen is taken to be centred (section 6.5).
 - A posture where the estimate is off by more than 350 px is not corrected by clicks, which are

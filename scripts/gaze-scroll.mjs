@@ -10,8 +10,26 @@
  *
  *   node scripts/gaze-scroll.mjs            all tables (about a minute)
  *   node scripts/gaze-scroll.mjs 5          one part
+ *   node scripts/gaze-scroll.mjs rule       the rule's levels and one glide, worked through with numbers
  */
 import { run, physical, play, measure, respond, segAbs, segPx, med, mean, geom, SCN } from '../test/lib/scrollsim.js';
+import { IntentScroller, ScrollGate } from '../web/gaze/scroll.js';
+
+if (process.argv[2] === 'rule') {
+	// The levels of the rule for a pane 760 px high (a 1280 x 800 window), at two noise levels, and one glide.
+	const h = 760, o = new IntentScroller().o;
+	console.log(`Pane ${h} px high. home = ${o.home0} h = ${(o.home0 * h).toFixed(0)} px.`);
+	for (const sigma of [40, 100]) {
+		const sc = new IntentScroller(); sc.sigma = sigma; const t = sc.thresholds(h);
+		console.log(`scatter of one estimate ${sigma} px: sL = ${o.levelSd} x ${sigma} = ${t.sL.toFixed(0)} px; Dn = max(${o.dn} x ${h}, ${o.noiseK} x ${t.sL.toFixed(0)}) = max(${(o.dn * h).toFixed(1)}, ${(o.noiseK * t.sL).toFixed(1)}) = ${t.Dn.toFixed(0)} px; Jup = max(${o.jup} x ${h}, ${o.noiseKUp} x ${t.sL.toFixed(0)}) = ${t.Jup.toFixed(0)} px; follow from ${(t.home + t.Dn).toFixed(0)} px = ${(100 * (t.home + t.Dn) / h).toFixed(0)} % of the height; top edge (home - Un) at ${(t.home - t.Un).toFixed(0)} px = ${(100 * (t.home - t.Un) / h).toFixed(0)} %`);
+	}
+	const d = 141, T = o.glideMs * Math.max(0.6, Math.min(1.6, Math.sqrt(d / 150)));
+	console.log(`a glide: level at ${(o.home0 * h + d).toFixed(0)} px, d = ${d} px: S = ${d} px, T = ${o.glideMs} x sqrt(${d} / 150) = ${T.toFixed(0)} ms, peak speed 1.5 S / T = ${(1500 * d / T).toFixed(0)} px/s = ${(1500 * d / T / 60).toFixed(1)} px a frame at 60 frames/s`);
+	console.log(`limits: a glide is ${o.stepMinPx} px to ${o.stepMax} h = ${(o.stepMax * h).toFixed(0)} px, the longest takes ${(o.glideMs * 1.6).toFixed(0)} ms; dwell before one ${o.dwellDown} to ${o.dwellDownSlow} ms down, ${o.dwellUpFast} to ${o.dwellUpSlow} ms up; no turn back for ${o.reverseMs} ms; pause after a scroll by hand ${o.manualPauseMs} ms`);
+	const g = new ScrollGate(), L = { h, w: 1280, textL: 280, textR: 1000, barTop: 699, barL: 260, barR: 1020 };
+	for (const sigma of [40, 100, 200]) { const strip = Math.max(0.03 * h, Math.min(2 * sigma, 0.30 * h)); console.log(`question line at ${L.barTop} px, stated error ${sigma} px: the strip above it is ${strip.toFixed(0)} px, so estimates below ${(L.barTop - strip).toFixed(0)} px (${(100 * (L.barTop - strip) / h).toFixed(0)} %) count as the question line: ${g.where({ x: 640, y: L.barTop - strip + 5 }, L, sigma)} at 5 px inside, ${g.where({ x: 640, y: L.barTop - strip - 5 }, L, sigma)} at 5 px outside`); }
+	process.exit(0);
+}
 
 const only = process.argv[2] ? +process.argv[2] : 0, part = n => !only || only === n;
 const f = (v, d = 0) => (v === null || !Number.isFinite(v) ? '-' : v.toFixed(d)), G = geom();
@@ -77,7 +95,7 @@ if (part(4)) {
 
 if (part(5)) {
 	const N = 16, who = q => [1 + q % 8, 1 + (q >> 3)];
-	console.log(`\n5. The physical simulator: ${N} sittings (8 simulated people x 2), a 1280 x 800 window on a 1920 x 1200 screen; each calibrates as in the page,`);
+	console.log(`\n5. The physical simulator: ${N} sittings (8 simulated people x 2), a 1280 x 800 window on a 1920 x 1080 screen; each calibrates as in the page,`);
 	console.log('   then the fan model\'s estimates, stated error and confidence drive the rules. Noise 1 = the landmark noise the simulator assumes.');
 	console.log('   5.1 Reading for 2 minutes, measured from 30 s');
 	console.log(`   ${'noise'.padEnd(6)} ${'s/line'.padStart(6)} | ${'old: starts/min'.padStart(15)} ${'back'.padStart(4)} ${'line'.padStart(12)} ${'hand/min'.padStart(8)} | ${'new: starts/min'.padStart(15)} ${'back'.padStart(4)} ${'line'.padStart(12)} ${'hand/min'.padStart(8)}`);

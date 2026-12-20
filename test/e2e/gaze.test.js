@@ -250,7 +250,7 @@ test('reading down the page scrolls it smoothly, with no hand on the mouse', asy
 	const late = tr.filter(p => p.t > t0 + 6000 && p.lineY != null).map(p => p.lineY / p.h);
 	const lo = Math.min(...late), hi = Math.max(...late);
 	const speed = (tr.at(-1).y - tr.find(p => p.t > t0 + 8000).y) / 8;
-	console.log(`  [sim 3-D, noise ÷3] 16 s of reading at 40 px/s: page moved ${moved} px by itself; steady speed ${speed.toFixed(0)} px/s; backward steps ${back}; largest step in one frame ${maxStep} px; line being read stayed between ${(100 * lo).toFixed(0)} % and ${(100 * hi).toFixed(0)} % of the height`);
+	console.log(`  [sim 3-D, noise ÷3] 16 s of reading at 40 px/s: page moved ${moved} px by itself; speed over the last 8 s ${speed.toFixed(0)} px/s; backward steps ${back}; largest step in one frame ${maxStep} px; line being read stayed between ${(100 * lo).toFixed(0)} % and ${(100 * hi).toFixed(0)} % of the height`);
 	assert.ok(moved > 300, `moved ${moved} px`);
 	assert.equal(back, 0, 'the page never moved backwards');
 	assert.ok(maxStep <= 10, `largest step in one frame ${maxStep} px`);          // a glide peaks at about 310 px/s: 5 px a frame, more when a frame is late
