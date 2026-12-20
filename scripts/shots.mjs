@@ -26,7 +26,7 @@ fs.writeFileSync(path.join(proj, 'shop/cart.py'), 'import math\n\n# Prices are i
 fs.writeFileSync(path.join(proj, 'shop/address.py'), 'REQUIRED = ["street", "city", "zip"]\n\ndef validate_address(a):\n    for field in REQUIRED:\n        if not a.get(field):\n            return False, field\n    return True, None\n');
 fs.copyFileSync(path.join(FIXTURES, 'prd.md'), path.join(proj, 'docs/prd.md'));
 const once = path.join(dir, 'once.json');
-fs.writeFileSync(once, JSON.stringify({ kind: 'spec', summary: 'Checkout: address validation and cart total.', links: [], flow: { title: 'Checkout total', steps: [{ label: 'validate the address', file: 'shop/address.py', start: 3, end: 7 }, { label: 'sum the cart', file: 'shop/cart.py', start: 4, end: 9 }, { label: 'round to cents', file: 'shop/cart.py', start: 11, end: 12 }] }, commands: [{ label: 'Run the tests', command: 'make test' }] }));
+fs.writeFileSync(once, JSON.stringify({ kind: 'spec', summary: 'Checkout: address validation and cart total.', links: [], flow: { title: 'Checkout total', steps: [{ label: 'validate the address', file: 'shop/address.py', start: 3, end: 7 }, { label: 'sum the cart', file: 'shop/cart.py', start: 4, end: 9 }, { label: 'round to cents', file: 'shop/cart.py', start: 11, end: 12 }] }, commands: [{ label: 'Run the tests', cmd: 'make test' }] }));
 
 const server = await startServer({ dir: path.join(dir, 'srv'), env: { MOCK_CLAUDE_ONCE: once, SHELL: '/bin/sh', MARGIN_SSH_CONFIG: '/nonexistent' } });
 let failed = 0;
