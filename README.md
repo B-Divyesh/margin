@@ -14,7 +14,7 @@ it does, how it is built, how to run it, and what was measured.
   only what it wrote in the last N minutes, hours, days, weeks or months.
 - Answers come from the Claude account already signed into Claude Code on this machine. Margin
   holds no Claude API key.
-- One 1.87 MB binary serves the whole interface. Idle it uses 5.8 MB of memory.
+- One 2.27 MB binary serves the whole interface. Idle it uses 6.1 MB of memory.
 
 ## Map
 
@@ -279,7 +279,7 @@ Configuration is `~/.config/margin/config.json`; every key is optional.
 | `screen.command` | `"grim -"` | Screenshot command for the `screen` switch in the ask line (section 7.6); must write a PNG to standard output. |
 | `plugins.<name>.commands` | none | Commands the plugin `<name>.js` may run through `app.run()`: `{ "<command>": ["program", "argument", ...] }` (section 7.7). |
 
-### 1.1 Opening a document
+### 1.7 Opening a document
 
 `margin` without a file opens the start screen: a path box and the list of recent documents.
 The same box is behind the key `o` while a document is open (section 2.4).
@@ -466,7 +466,7 @@ text.
 
 | Key | Rows |
 |-----|------|
-| `o` | Recent documents; a typed path completes as on the start screen (section 1.1). |
+| `o` | Recent documents; a typed path completes as on the start screen (section 1.7). |
 | `g` | The headings of the document. `Enter` goes to the heading. |
 | `:`, `Ctrl+K` | Every command of the key table, with its key. |
 
@@ -492,7 +492,7 @@ height. Tested from 1900x1020 to 944x504 and back: the marked passage stays with
 its relative position.
 
 Scripted smooth scrolling is replaced by a jump when the system asks for reduced motion.
-### 2.1 How an edit is marked
+### 2.7 How an edit is marked
 
 **Key points**
 
@@ -500,7 +500,7 @@ Scripted smooth scrolling is replaced by a jump when the system asks for reduced
   block in focus is grey.
 - No edit is marked by colour alone: each has a rule, an underline or a label as well.
 - The colours are chosen from the page as it is painted, light or dark. Every text of Claude's
-  reaches a contrast of 4.5:1 (section 2.3).
+  reaches a contrast of 4.5:1 (section 2.9).
 
       The author's paragraph.
       ▌CLAUDE · 10:47  A note stands after the block it answers.                 [×]
@@ -540,7 +540,7 @@ The `×` is a target of 24 × 24 px. It shows on the edit under the pointer, on 
 focus marker and on the edit that holds the keyboard. An edit that is still being written has
 none and cannot be removed: `Esc` stops it.
 
-### 2.2 Removing an edit and bringing it back
+### 2.8 Removing an edit and bringing it back
 
 Removing an edit shows "Edit removed. Undo (u)" for 8 s. The button in that message brings the
 edit back to its place with its original time. Removals are undone newest first, also after
@@ -558,7 +558,7 @@ The key table of the interface calls three functions.
 | `app.removeEdit(id)` | Removes an edit. Without `id`: the edit under the focus marker, `view.editAtFocus()`. | a promise of `true`, or of `false` when there is no such edit or it is still being written |
 | `app.undoRemove()` | Brings back the edit removed last in this document. | a promise of `true`, or of `false` when none is left |
 
-### 2.3 Colours
+### 2.9 Colours
 
 Claude's palette is chosen from the page as it is painted, not from the colour scheme the page
 declares: a page that is dark by its own style sheet declares nothing.
@@ -1915,7 +1915,7 @@ do that. The parser is `src/ops.rs`; the instructions are `SYSTEM_PROMPT` in `sr
 |-----|------------|---------|---------|
 | `open` | `tab` (`code`, `term`, `sys`), `file`, `line`, `end`; all optional | none | Open the pane, a tab, or a file at those lines. |
 | `propose` | `file`, `at` (`N`, `end`, `new`), `replace` (`N-M`), `label` | code, as typed | Code offered in the editor as an unsaved proposal; the reader keeps or discards it. |
-| `hint` | `file`, `line`, `level` (`1` where to look, `2` why), `block` | one sentence | One line under the code. |
+| `hint` | `file`, `line`, `level` (`1` where to look, `2` why), `block` | one sentence, 140 characters at most | Under the code, on one row or two. |
 | `goto` | `block`, `phrase` | none | Scroll the document to a passage. |
 | `step` | `block`, `phrase`, `file`, `start`, `end`, `title` | caption | One step of a walk that waits for the reader. |
 | `none` | `why` | none | Nothing to add. |
@@ -2472,11 +2472,11 @@ All numbers are from one laptop (Intel i7-8550U, 8 GB, Linux). `scripts/measure.
 
 ### 9.1 Size and start-up (program output)
 
-    binary size:        1867104 bytes
-    web UI embedded:    568712 bytes of source, gzip-compressed inside the binary
-    process start:      2.53 ms (median of 20 runs of --version)
-    server listening:   7.13 ms after exec (median of 5)
-    server idle memory: 5768 kB resident, 3 threads
+    binary size:        2272648 bytes
+    web UI embedded:    915139 bytes of source, gzip-compressed inside the binary
+    process start:      1.92 ms (median of 20 runs of --version)
+    server listening:   6.65 ms after exec (median of 5)
+    server idle memory: 6100 kB resident, 4 threads
 
 The time to listening varied between 2.4 and 8.8 ms over four runs of the script on this day.
 
@@ -2616,36 +2616,14 @@ model for a prompt of the same kind (the script's header gives the two measureme
 
 ## 10. Tests
 
-    cargo test                            # 58 tests: HTTP parser, reply parser, store, speech text,
-                                          #   terminal, document triage, index, links, credential hiding,
-                                          #   prompts, coach message, reply filter, ceilings, passage, roots
-    node --test test/unit/                # 42 tests: time filter, placement, scenes, gaze simulation, focus vote, highlighter
-    node --test --test-concurrency=1 test/e2e/     # 77 browser, launcher and protocol tests
-    cargo test                            # 38 tests: HTTP parser, reply parser, store, speech text, terminal,
-                                          #   document triage, index, links, credential hiding, typed paths
-    node --test test/unit/                # 51 tests: time filter, placement, scenes, gaze simulation, focus vote,
-                                          #   highlighter, fuzzy match, colour contrast
-    node --test --test-concurrency=1 test/e2e/     # 85 browser and launcher tests
-    cargo test                            # 36 tests: HTTP parser, reply parser, store, speech text,
-                                          #   terminal, document triage, index, links, credential hiding
-    node --test test/unit/                # 48 tests: time filter, placement, scenes, gaze simulation, focus vote, highlighter, marks
-    node --test --test-concurrency=1 test/e2e/     # 74 browser and launcher tests
-    cargo test                            # 39 tests: HTTP parser, reply parser, store, speech text,
-                                          #   terminal, document triage, index, links, credential hiding,
-                                          #   editor excerpt, plugin commands, the reader's corrections
-    node --test test/unit/                # 42 tests: time filter, placement, scenes, gaze simulation, focus vote, highlighter
-    node --test --test-concurrency=1 test/e2e/     # 67 browser and launcher tests
-    cargo test                            # 42 tests: HTTP parser, reply parser, store, speech text,
-                                          #   terminal, document triage, index, links, credential hiding,
-                                          #   window class, browser arguments, profile, links that leave
-    node --test test/unit/                # 42 tests: time filter, placement, scenes, gaze simulation, focus vote, highlighter
-    node --test --test-concurrency=1 test/e2e/     # 69 browser and launcher tests
-    cargo test                            # 39 tests: HTTP parser, reply parser, store, speech text,
-                                          #   terminal, document triage, index, links, credential hiding,
-                                          #   recording storage
-    node --test test/unit/                # 77 tests: time filter, placement, scenes, gaze (simulator, model, learning,
-                                          #   scroll rules, test recording and evaluator), focus vote, highlighter
-    node --test --test-concurrency=1 test/e2e/     # 67 browser and launcher tests
+    cargo test                            # 78 tests: HTTP parser, reply parser, store, speech text, terminal,
+                                          #   document triage, index, links, credential hiding, typed paths, editor
+                                          #   excerpt, plugin commands, prompts, coach filter and ceilings, window
+                                          #   class, browser arguments, profile, recording storage
+    node --test test/unit/                # 112 tests: time filter, placement, scenes, marks, contrast, fuzzy match,
+                                          #   highlighter, coach policy, gaze (simulator, model, learning, scroll
+                                          #   rules, recording and evaluator), focus vote
+    node --test --test-concurrency=1 test/e2e/     # 186 browser, launcher and protocol tests
     MARGIN_E2E_LIVE=1 node --test test/e2e/live.test.js    # 4 tests against the real services
 
 | File | Tests | Subject |
@@ -2654,24 +2632,21 @@ model for a prompt of the same kind (the script's header gives the two measureme
 | `test/e2e/edits.test.js` | 18 | marks and labels, gloss as a button, original of a rewrite, notes on a rewritten list item, remove and undo, an edit still being written, ticks, next edit, a folded part of the page, palette and contrast on three pages, pages with a gradient or colours in oklch, reduced motion |
 | `test/e2e/voice.test.js` | 8 | audio on and off, hold Space to talk |
 | `test/e2e/draw.test.js` | 5 | pointer, caption placement, animated scenes |
-| `test/e2e/gaze.test.js` | 9 | calibration, gaze focus, scrolling, triple blink, camera path |
-| `test/e2e/work.test.js` | 27 | triage, code links, moved code, drafts, undo, files changed on disk, what Claude is told, pane widths 409 and 280 px, keys, terminal, failed command, ask-line chips, machine, plugins and their commands, flow card, correcting kind and project, pane memory, lesson |
+| `test/e2e/work.test.js` | 30 | triage, code links, moved code, drafts, undo, files changed on disk, what Claude is told, pane widths 409 and 280 px, keys, terminal, failed command, ask-line chips, machine, plugins and their commands, flow card, correcting kind and project, pane memory, lesson |
 | `test/e2e/gaze.test.js` | 20 | three-step calibration, gaze focus, tile change, clicks, unsure state and top-up, scrolling, leaning while reading, typing and the question line, looking up with a compressed estimate, window resize, triple blink, the test recording and its evaluator, old stored calibration, camera path, the face model's smoothing |
-| `test/e2e/work.test.js` | 16 | triage, code links, moved code, editor, terminal, failed command, machine, plugins, flow card, lesson |
-| `test/e2e/launch.test.js` | 5 | the `margin` command: start, reuse, errors, stop; the install script in a home of its own |
 | `test/e2e/coach.test.js` | 20 | the page side of 7.10 with real clicks and keys: a lesson opens with its code; `open`, `propose` with Keep and Discard byte for byte, a proposal cut by Stop, a new file; Hint and its three buttons; `goto` while typing; walk keys; no request while typing, one after a pause, a reply after renewed typing dropped; budgets, back-off and away on the coach's clock; a failed command; Quiet, off, off in config.json; `<none/>`; the document follows the code; a coach note; the log in the Machine tab; the strip at 944 x 504. One more test calls the real service and is skipped unless `MARGIN_E2E_LIVE=1`; it has not been run. |
 | `test/unit/coach.test.js` | 20 | the policy against a scripted clock (the 34 checks of the design research and a count of them), attention, places, line difference, proposals |
 | `test/e2e/coachapi.test.js` | 21 | no browser: workspace tags, the path check, coach turns, ceilings, stopping, settings files, the log, the passage lookup, `--setting-sources`. Two more tests in the file call the real service and are skipped unless `MARGIN_E2E_LIVE=1`; they have not been run. |
-| `test/e2e/ux.test.js` | 29 | the bar at tile sizes, ask line, keys and the `?` sheet, line editing, palettes, start screen, typed paths and refusals, Workspace placement, reading position, colour scheme |
-| `test/e2e/work.test.js` | 16 | triage, code links, moved code, editor, terminal, failed command, machine, plugins, flow card, lesson |
-| `test/e2e/launch.test.js` | 13 | the `margin` command: own profile and arguments, already open, several files, the page limit, shared profile, a server of an earlier version, status, stop; the install script in a home of its own |
-| `test/e2e/shell.test.js` | 5 | camera and microphone allowed in advance for one address, lifetime of the server, web links, one window of another program |
+| `test/e2e/ux.test.js` | 30 | the bar at tile sizes, ask line, keys and the `?` sheet, line editing, palettes, start screen, typed paths and refusals, Workspace placement, reading position, colour scheme |
+| `test/e2e/launch.test.js` | 14 | the `margin` command: own profile and arguments, already open, several files, the page limit, shared profile, a server of an earlier version, status, stop; the install script in a home of its own |
+| `test/e2e/shell.test.js` | 7 | camera and microphone allowed in advance for one address, lifetime of the server, web links, one window of another program |
 
 The browser tests drive the built binary with real mouse and key events. Claude is replaced by
 `test/mock-claude.js`, the speech service by a local server, the microphone by a WAV file, the
 camera by a video of a still face or by a simulated reader (`test/lib/simreader.js` on the
 physical simulator `test/lib/sim3d.js`), the browser of the launcher test
-by a script that records its arguments. Unit tests never write to the reader's own
+by a script that records its arguments, Hyprland by a socket that replays a recorded reply
+(`test/lib/hypr.js`), `xdg-open` and `grim` by scripts that record theirs. Unit tests never write to the reader's own
 directories. `coachapi.test.js` speaks the wire format itself (`test/e2e/api.js`) and reads what
 the stand-in was started with and was sent; the examples of 7.8 and 7.9 are its output
 (`MARGIN_COACH_EXAMPLES=<file>` writes them).
@@ -2688,16 +2663,9 @@ in `test/e2e/harness.js`: the page glides and the pointer flies as on a reader's
 tests ask for reduced motion themselves: "reduced motion: the page keys jump" (`ux.test.js`)
 and "with reduce motion set" (`edits.test.js`). The switch `--force-prefers-reduced-motion=0`
 is not used: in this browser it makes every page report `reduce`.
-by a script that records its arguments, Hyprland by a socket that replays a recorded reply
-(`test/lib/hypr.js`), `xdg-open` and `grim` by scripts that record theirs. Unit tests never write to the reader's own
-directories.
 
 ## 11. Limits
 
-- Eye tracking was not tested on a real face. Webcam gaze estimation is typically accurate to
-  a paragraph, not to a line.
-- The scroll controller keeps gliding for a few seconds after a reader stops (section 6.4).
-- Face-model inference runs on the page's main thread and blocks it for 20 to 40 ms per frame.
 - Linux only. The window is the installed Chromium-based browser in app mode, not a native
   window (section 12).
 - Eye tracking was not tested on a real face: every accuracy figure is simulation with an
@@ -2718,14 +2686,13 @@ directories.
 - The face-model library tries to send a usage log to its maker when a model is closed. The
   page's security policy refuses the connection (a line in the browser console).
 - Face-model inference runs on the page's main thread and blocks it for 30 to 50 ms per frame.
-- Linux only. The window is the user's Chromium-based browser in app mode, not a native window.
 - The kind of a document is a keyword guess until Claude has read it. Definitions are found by
   the first word of a line, not by parsing: a definition written in another form is not indexed.
-- Workspace tags and coach turns (7.8 to 7.10) were tested with the stand-in for Claude only.
-  Not measured with this build: what the real model replies to the instructions, and the time
-  and cost of a coach turn. The figures of 7.10.6 are the design research's; the token counts
-  of 9.5 are estimates. `test/e2e/coach.test.js` holds one test against the real Claude Code;
-  it is skipped unless `MARGIN_E2E_LIVE=1` and has not been run.
+- Workspace tags and coach turns (7.8 to 7.10) were tested mostly with the stand-in for Claude.
+  Three tests ran against the real Claude Code on 2026-12-20 and passed: asked to open the editor
+  it opens it, and a coach turn stays within its rules. Not tried with the real model: walks in
+  steps, proposals, and the longer hints. Not measured: the cost of a coach turn. The figures of 7.10.6 are the design research's; the token counts
+  of 9.5 are estimates.
 - The coach's waits and budgets (7.10.2) rest on studies of other tools and on a simulated
   reader. How often a real reader finds a hint useful was not measured.
 - A walk is not stored with the document's edits. The six workspace tags are acted on in

@@ -753,7 +753,7 @@ test('with the coach switched off in config.json the strip says so, no coach tur
 	} finally { [r, server] = keep; await s2.stop(); fs.rmSync(d2, { recursive: true, force: true }); }
 });
 
-test('at 944 x 504, one part at a time: the pane does not open by itself, and the strip with a hint is two lines that hide no code', async () => {
+test('at 944 x 504, one part at a time: the pane does not open by itself, and the strip holds the whole hint and hides no code', async () => {
 	const b2 = await startBrowser({ width: 944, height: 504 }), keep = r;
 	const long = Array.from({ length: 60 }, (_, i) => `v${i + 1} = ${i + 1}`).join('\n') + '\n';
 	fs.writeFileSync(path.join(c.root, '03_long.py'), long);
@@ -770,14 +770,14 @@ test('at 944 x 504, one part at a time: the pane does not open by itself, and th
 		await key('Alt', 'h');
 		await until(() => !document.querySelector('.ed-hint').hidden, 'the hint', 6000);
 		const st = await rect('.ed-strip'), hint = await rect('.ed-hint'), body = await rect('.ed-body'), line = await caretLine();
-		assert.ok(Math.round(st.h) <= 46, `two lines at most (${st.h} px)`);
+		assert.ok(Math.round(st.h) <= 64, `the passage line and a hint of two rows at most (${st.h} px)`);
 		assert.ok(apart(hint, body) && apart(st, line) && line.b <= body.b + 0.5, 'the hint is under the code and the caret line is in view');
 		assert.ok(st.b <= pane.b + 0.5 && st.r <= pane.r + 0.5, 'inside the pane');
 		const fits = await ev(() => ['.ed-coach', '.ed-hint'].map(s => { const e = document.querySelector(s); return e.scrollWidth <= e.clientWidth; }));
 		assert.deepEqual(fits, [true, true], 'neither line is wider than the pane');
 		assert.ok((await rect('.ed-quiet')).r <= pane.r && (await rect('.ed-hint-x')).r <= pane.r, 'the controls at the right end are in reach');
-		const t = await ev(() => { const e = document.querySelector('.ed-hint .t'); return { text: e.textContent, title: e.title, lines: Math.round(e.getBoundingClientRect().height / 17.5) }; });
-		assert.deepEqual([t.text.length, t.title, t.lines], [140, t.text, 1], 'the whole hint is in the tooltip and one click away');
+		const t = await ev(() => { const e = document.querySelector('.ed-hint .t'); return { text: e.textContent, title: e.title, whole: e.scrollHeight <= e.clientHeight + 1 }; });
+		assert.deepEqual([t.text.length, t.title, t.whole], [140, t.text, true], 'the longest hint can be read whole, without a click');
 		await shot('strip-hint-944x504');
 		// a long file, the caret on the last line in view: the hint's line appears, the caret's line stays in view
 		await r.page.click('.ed-hint-x');

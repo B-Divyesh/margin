@@ -9,6 +9,8 @@ import { toScreen } from './geometry.js';
 
 const STYLE = `
 #calib .msg p{margin:8px 0 0}
+#calib .msg ol{margin:10px 0 0;padding-left:1.6em;text-align:left}
+#calib .msg li{margin:0 0 4px}
 #calib .msg .small{font-size:13px;color:var(--muted,#666)}
 #calib .top{position:absolute;top:14%;left:0;right:0;text-align:center;font-size:17px;line-height:1.5;padding:0 24px}
 #calib .top button{margin-left:12px}
@@ -65,7 +67,7 @@ export function runCalibration(c) {
 			const note = failed || (c.note ? `<p class="small">${esc(c.note)}</p>` : '');
 			msg.innerHTML = c.stored
 				? `<b>Calibrate eye tracking</b>${c.topUp ? 'Eye tracking is unsure in this posture. ' : ''}A top-up takes 10 seconds: keep looking at one dot while you move your head a little, then look at three dots. It adds to what is stored.${note}<br><button class="primary" id="calib-go">Top up</button> <button class="ghost" id="calib-full">Full, 45 s</button> <button class="ghost" id="calib-over">Start over</button> <button class="ghost" id="calib-no">Cancel</button>`
-				: `<b>Calibrate eye tracking</b>Three steps, about 45 seconds. Sit as you do when reading.<p>1. Look at each of nine dots until it moves on.<br>2. Keep looking at one dot and move your head as asked. This is what lets you lean and turn afterwards.<br>3. Four more dots measure the result.</p>${note}<button class="primary" id="calib-go">${failed ? 'Try again' : 'Start'}</button> <button class="ghost" id="calib-no">${failed ? 'Close' : 'Cancel'}</button>`;
+				: `<b>Calibrate eye tracking</b>Three steps, about 45 seconds. Sit as you do when reading.<ol><li>Look at each of nine dots until it moves on.</li><li>Keep looking at one dot and move your head as asked. This is what lets you lean and turn afterwards.</li><li>Four more dots measure the result.</li></ol>${note}<button class="primary" id="calib-go">${failed ? 'Try again' : 'Start'}</button> <button class="ghost" id="calib-no">${failed ? 'Close' : 'Cancel'}</button>`;
 		};
 		const begin = mode => {
 			gaze = mode === 'over' ? c.fresh() : c.gaze();

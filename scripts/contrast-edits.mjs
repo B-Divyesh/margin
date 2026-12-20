@@ -1,6 +1,6 @@
 /**
  * contrast-edits.mjs - which palette a page gets, and the contrast of every colour pair Claude's
- * writing uses, computed from web/lib/mark.js. The README quotes this output (section 2.3); run
+ * writing uses, computed from web/lib/mark.js. The README quotes this output (section 2.9); run
  * it again after a palette change.
  *
  *   node scripts/contrast-edits.mjs

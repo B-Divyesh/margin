@@ -174,11 +174,10 @@ export function initCoach(app, E) {
 	}
 	function drawHint() {
 		const h = C.hint, was = hintEl.hidden; hintEl.hidden = !h; row.querySelector('.ed-acts').hidden = !h; gutter.querySelector('.ed-gdot')?.remove();
-		if (was !== hintEl.hidden) fit();
-		if (!h) return;
+		if (!h) { if (!was) fit(); return; }
 		const here = h.file === W.file, line = here && h.range ? h.range.start : h.line, b = hintEl.querySelector('.ed-line'), t = hintEl.querySelector('.t');
 		b.hidden = !h.file || (here && !line); b.textContent = here ? `line ${line}` : `${base(h.file)}${line ? ':' + line : ''}`; b.title = here ? 'Go to this line' : `Show ${h.file} in the editor`;
-		t.textContent = t.title = h.text; hintEl.classList.toggle('l2', h.level >= 2); hintEl.classList.toggle('open', !!h.open);
+		t.textContent = t.title = h.text; hintEl.classList.toggle('l2', h.level >= 2); hintEl.classList.toggle('open', !!h.open); fit();          // one row or two: the caret's line stays in view
 		if (here && line) { const d = el('i', 'ed-gdot'); d.style.top = 4 + (line - 1) * LH + (LH - 7) / 2 + 'px'; gutter.appendChild(d); }
 	}
 	hintEl.querySelector('.ed-line').addEventListener('click', async () => {

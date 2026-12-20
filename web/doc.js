@@ -402,7 +402,9 @@ export class DocView {
 		const r = this.#shown(rec) ? rec.el.getBoundingClientRect() : host;
 		// A gloss stands inside a line: the marker keeps to the gutter of its passage, beside the lines of the gloss.
 		const left = (rec?.def ? host : r).left;
-		Object.assign(this.marker.style, { left: Math.max(2, left + w.scrollX - 12) + 'px', top: r.top + w.scrollY + 'px', height: r.height + 'px', opacity: '' });
+		// A list item has its bullet or number where the marker would stand: the marker goes to the left of it.
+		const li = this.#visibleEl(b).closest('li'), bullet = !!li && Math.abs(li.getBoundingClientRect().left - left) < 4;
+		Object.assign(this.marker.style, { left: Math.max(2, left + w.scrollX - (bullet ? 30 : 12)) + 'px', top: r.top + w.scrollY + 'px', height: r.height + 'px', opacity: '' });
 	}
 	#placeMarks() { this.#placeMarker(); this.#placeTicks(); }
 

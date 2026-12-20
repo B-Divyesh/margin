@@ -53,7 +53,7 @@ button.chip{border-radius:999px;max-width:26ch;white-space:nowrap;overflow:hidde
 .seg button:hover,.seg-mid:hover{border-color:var(--ink);position:relative;z-index:1}
 .seg>button[aria-checked="true"],.seg-mid:has([aria-checked="true"]){background:var(--press);border-color:var(--ink);position:relative;z-index:2;box-shadow:inset 0 1px 2px rgb(0 0 0 / .22)}
 .seg button[aria-checked="true"]{font-weight:700}
-#recent-ctl{display:inline-flex;gap:2px;align-items:center;padding-right:4px;color:var(--mute)}
+#recent-ctl{display:inline-flex;gap:2px;align-items:baseline;padding-right:4px;color:var(--mute)}
 .seg-mid:has([aria-checked="true"]) #recent-ctl{color:var(--ink)}
 #recent-ctl input{width:4.5ch;padding:1px 2px;border:0;border-bottom:1px solid var(--edge);border-radius:0;background:none;text-align:right;appearance:textfield;-moz-appearance:textfield}
 #recent-ctl input::-webkit-inner-spin-button,#recent-ctl input::-webkit-outer-spin-button{appearance:none;margin:0}
@@ -181,6 +181,7 @@ body.no-doc #stage{grid-template:minmax(0,1fr)/minmax(0,1fr) !important}
    proportion, and with 100 to 3 the chips lost 4 px of 219, enough to cut "1-7" to "1…". */
 #ask-input{flex:1 0 calc(12ch + 4px);min-width:calc(12ch + 4px);border:0;background:none;padding:4px 2px}
 #ask-input:focus{outline:none}
+#ask-input:placeholder-shown{text-overflow:ellipsis}
 #focus-chip{flex:0 1000000 auto;min-width:8ch;max-width:28ch;background:var(--accent-bg);border-color:transparent;color:var(--accent)}
 #focus-chip:empty,#ask-extras:empty,#ask-send:disabled{display:none}
 #ask-status{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;color:var(--mute)}
@@ -190,7 +191,7 @@ body.no-doc #stage{grid-template:minmax(0,1fr)/minmax(0,1fr) !important}
 
 #gaze-dot{position:absolute;width:26px;height:26px;margin:-13px 0 0 -13px;border-radius:50%;border:2px solid var(--accent);background:color-mix(in srgb,var(--accent) 14%,transparent);pointer-events:none;z-index:4;left:0;top:0;transition:transform .12s linear,opacity .2s}
 
-dialog{border:1px solid var(--edge);border-radius:8px;background:var(--panel);color:var(--ink);padding:18px 20px;min-width:340px}
+dialog{border:1px solid var(--edge);border-radius:8px;background:var(--panel);color:var(--ink);padding:18px 20px;min-width:340px;max-width:min(600px,calc(100vw - 24px))}
 dialog::backdrop{background:rgb(0 0 0 / .35)}
 dialog h2{font:600 16px var(--sans);margin:0 0 12px}
 dialog label{display:grid;gap:4px;margin:0 0 12px;font:13px var(--mono);color:var(--mute)}
@@ -275,6 +276,7 @@ dialog select{font:14px var(--sans);color:var(--ink);padding:6px;border:1px soli
 .ed-text::selection{background:rgb(109 40 168 / .25)}
 .ed-marks{position:absolute;inset:0;pointer-events:none}
 .ed-mark{position:absolute;left:0;right:0;background:rgb(109 40 168 / .10);border-left:3px solid var(--accent)}
+.ed-mark.guess{background:none;border-left-color:var(--edge)}          /* only the file is known, not the lines: nothing to paint */
 .ed-hl .c{color:var(--mute);font-style:italic}.ed-hl .s{color:light-dark(#0a6b3d,#7fd3a0)}.ed-hl .n{color:light-dark(#9a4a00,#f0b070)}.ed-hl .k{color:var(--accent);font-weight:600}.ed-hl .f{color:light-dark(#0b4fa8,#8ab8ff);font-weight:600}
 .ed-theirs{display:grid;grid-template-rows:auto minmax(0,1fr);max-height:38cqh;border-top:1px solid var(--rule);background:var(--panel)}
 .ed-theirs .cap{padding:2px 10px;font:600 11px var(--mono);color:var(--mute);border-bottom:1px solid var(--rule)}
@@ -303,13 +305,14 @@ dialog select{font:14px var(--sans);color:var(--ink);padding:6px;border:1px soli
 .ed-coach .chip{padding:0 8px;line-height:16px;color:var(--ink)}
 .ed-busy{color:var(--mute);letter-spacing:1px}
 .ed-set{display:flex;gap:4px;align-items:center;color:var(--mute)}
-.ed-quiet{height:18px;max-width:18ch;padding:0 1px;border:1px solid transparent;border-radius:4px;background:none;color:var(--ink);font:inherit}
+.ed-quiet{height:18px;width:max-content;field-sizing:content;max-width:18ch;padding:0 1px 2px;line-height:16px;border:1px solid transparent;border-radius:4px;background:none;color:var(--ink);font:inherit}
 .ed-quiet:hover:not(:disabled){border-color:var(--edge)}
 .ed-coach[data-coach="off"] .ed-quiet,.ed-coach[data-coach="quiet"] .ed-quiet{color:var(--mute)}
 .ed-hint{position:sticky;top:22px;z-index:2;display:flex;gap:6px;align-items:baseline;min-height:22px;padding:2px 4px 2px 10px;min-width:0;background:var(--accent-bg)}
 .ed-hint .ed-line{flex:none;background:none;border:0;padding:0;font:12px var(--mono);color:var(--accent);text-decoration:underline}
-.ed-hint .t{flex:1 1 0;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer}
-.ed-hint.open .t,.ed-hint.l2 .t{white-space:normal;overflow-wrap:anywhere}
+/* Two rows hold the longest hint (140 characters) down to a pane of about 460 px; a click shows the rest in a narrower one. */
+.ed-hint .t{flex:1 1 0;min-width:0;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;overflow-wrap:anywhere;cursor:pointer}
+.ed-hint.open .t,.ed-hint.l2 .t{-webkit-line-clamp:none}
 .ed-hint button.ed-hint-x{padding:0 6px;border:0;line-height:16px;color:var(--mute)}
 .ed-notes:not(:empty){border-top:1px solid var(--rule)}
 .ed-gdot{position:absolute;left:2px;width:7px;height:7px;border-radius:50%;background:var(--accent)}

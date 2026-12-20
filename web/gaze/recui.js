@@ -35,7 +35,7 @@ export function attachRecorder(app, G) {
 	const $ = id => document.getElementById(id);
 	const st = document.createElement('style'); st.textContent = CSS; document.head.appendChild(st);
 	const box = document.createElement('div'); box.id = 'set-rec';
-	box.innerHTML = '<button id="rec-start" class="ghost" type="button">Record a test…</button>' +
+	box.innerHTML = '<button id="rec-start" class="chip" type="button">Record a test…</button>' +
 		'<label><input type="checkbox" id="rec-video"> Also keep the video (stays on this computer)</label>' +
 		'<p class="muted" id="rec-note">Three minutes: dots in three postures, reading, a stare, typing, blinks. The file holds face landmarks, not pictures, and stays on this computer; <code style="display:inline;border:0;padding:0;margin:0">node scripts/gaze-eval.mjs</code> measures the eye tracking on it. With the video kept, the face model can be run again later at other camera sizes.</p><ul id="rec-list"></ul>';
 	$('set-eyes').appendChild(box);

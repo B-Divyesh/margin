@@ -301,7 +301,7 @@ export async function init(app) {
 	function drawMark() {
 		marks.textContent = '';
 		const m = W.mark, why = q('.ed-why'), reason = q('.ed-reason').textContent;
-		if (m) { const d = el('div', 'ed-mark'); d.style.top = (m.start - 1) * LH + 4 + 'px'; d.style.height = (m.end - m.start + 1) * LH + 'px'; marks.appendChild(d); }
+		if (m) { const d = el('div', W.link?.guess && !W.link.line ? 'ed-mark guess' : 'ed-mark'); d.style.top = (m.start - 1) * LH + 4 + 'px'; d.style.height = (m.end - m.start + 1) * LH + 'px'; marks.appendChild(d); }
 		q('.ed-range').textContent = m ? `lines ${m.start}–${m.end}${reason ? ' · ' : ''}` : '';
 		why.title = why.textContent;
 	}
@@ -649,7 +649,7 @@ export async function init(app) {
 		const f = app.view.focus && (await linksFor(app.view.focus.id))[0];
 		if (gone()) return;
 		if (f) return showLink(f, await linksFor(app.view.focus.id));
-		if (w.refs?.length) return showLink({ file: w.refs[0].path, start: Math.max(1, w.refs[0].line || 1), end: Math.max(1, w.refs[0].line || 1) + 11, why: 'the first file the document names', guess: true });
+		if (w.refs?.length) return showLink({ file: w.refs[0].path, start: Math.max(1, w.refs[0].line || 1), end: Math.max(1, w.refs[0].line || 1) + 11, line: w.refs[0].line || 0, why: 'the first file the document names', guess: true });
 	}
 
 	// ------------------------------------------------------------------------------ what Margin took the document for
@@ -760,7 +760,7 @@ export async function init(app) {
 			if (ev.kind !== 'work') return;
 			if (ev.type === 'term') termData(ev);
 			if (ev.type === 'term_end' && W.term) { W.term.x.write('\r\n[the shell ended; reopen the Terminal tab to start another]\r\n'); W.term.x.dispose?.(); host.textContent = ''; W.term = null; W.termNext = -1; }
-			if (ev.type === 'map') { W.maps++; W.cache.clear(); W.flow = ev.map.flow; W.commands = ev.commands || []; W.work.map = { links: ev.map.links.length, head: ev.map.head }; if (ev.map.kind !== 'other' && ev.map.kind !== W.work.kind && W.work.kindBy !== 'reader') { W.work.kind = ev.map.kind; W.work.reasons[0] = `Claude read it as ${ev.map.kind}`; drawChip(); } drawFlow(); drawCommands(); say(`linked ${ev.map.links.length} passage${ev.map.links.length === 1 ? '' : 's'} to code`, 8000); q('.ed-map').hidden = true; W.lastBlock = null; if (app.view.focus) follow(app.view.focus.id); }
+			if (ev.type === 'map') { W.maps++; W.cache.clear(); W.flow = ev.map.flow; W.commands = ev.commands || []; W.work.map = { links: ev.map.links.length, head: ev.map.head }; if (ev.map.kind !== 'other' && ev.map.kind !== W.work.kind && W.work.kindBy !== 'reader') { W.work.kind = ev.map.kind; W.work.reasons[0] = `Claude read it as ${ev.map.kind}`; drawChip(); } drawFlow(); drawCommands(); if (ev.map.links.length) say(`linked ${ev.map.links.length} passage${ev.map.links.length === 1 ? '' : 's'} to code`, 8000); else say(''); q('.ed-map').hidden = true; W.lastBlock = null; if (app.view.focus) follow(app.view.focus.id); }
 			if (ev.type === 'map_error') { say(`linking failed: ${ev.error}`); q('.ed-map').hidden = false; }
 		},
 		onFocus(b) { clearTimeout(W.followTimer); if (b) W.followTimer = setTimeout(() => follow(b.id), DWELL_MS); showTry(); },
