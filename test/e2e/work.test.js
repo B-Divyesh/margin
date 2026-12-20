@@ -503,6 +503,50 @@ test('keys: readline keys reach the shell; Alt+Left and Alt+Right leave the term
 	assert.deepEqual([(await editor()).file, await W(() => document.querySelector('.ed-open').value), (await editor()).strip], [file, file, []]);
 });
 
+test('while the reader types in the editor, the file box or the terminal, the single keys are text and Esc stops nothing', async () => {
+	// every single key of the key table, as the reader would hit them while typing code or a command
+	const singles = await W(() => window.__margin.keys.table.filter(k => k.when === 'reading' && k.run).flatMap(k => k.keys).filter(k => k.length === 1).join(''));
+	assert.ok(singles.length >= 20 && [...'/go:hlnNxuaecw[],?jkb'].every(c => singles.includes(c)), `the single keys: ${singles}`);
+	const state = () => W(() => { const a = window.__margin; return { palette: document.getElementById('palette').open, sheet: a.keys.sheetOpen, settings: document.getElementById('settings-dlg').open, side: a.sideOpen, pane: a.pane, filter: a.filter.mode, audio: document.getElementById('audio').getAttribute('aria-pressed'), eyes: document.getElementById('eyes').getAttribute('aria-pressed'), mark: a.view.focus?.id, edits: a.view.edits.size, y: a.view.win.scrollY, doc: a.doc.id }; });
+	await tab(1);
+	const before = await state(), text = (await editor()).text;
+	// the editor
+	await below();
+	await r.page.keyboard.type(singles, { delay: 2 }); await r.page.keyboard.press('Space');
+	assert.equal((await editor()).text, text + singles + ' ', 'the editor has the keys as text');
+	assert.deepEqual(await state(), before, 'and nothing else happened');
+	await discard();
+	// the file box: half a path opens nothing; leaving the box puts the open file's name back
+	await r.page.click('.ed-open'); await frame();
+	await r.page.keyboard.type(singles, { delay: 2 }); await r.page.keyboard.press('Space');
+	assert.equal(await W(() => document.querySelector('.ed-open').value), singles + ' ');
+	assert.deepEqual(await state(), before);
+	await below(); await sleep(200);
+	// the terminal: the keys are on the prompt
+	await tab(2); await r.page.click('.term-host');
+	await r.page.keyboard.type(singles, { delay: 5 }); await r.page.keyboard.press('Space'); await r.page.keyboard.type('z', { delay: 5 });
+	await r.page.waitForFunction(s => ws().term.text().trimEnd().endsWith(s + ' z'), { timeout: 4000 }, singles);
+	assert.deepEqual(await state(), { ...before, pane: 'term' });
+	await key('Control', 'u');
+	// Esc: an answer is being written; Esc in the terminal, the editor and the file box does not stop it
+	const n = await r.turnsDone();
+	await r.page.click('#ask-input'); await r.page.keyboard.type('a slow answer please', { delay: 2 }); await r.page.keyboard.press('Enter');
+	await r.page.waitForFunction(() => !document.getElementById('ask-stop').hidden, { timeout: 4000 });
+	const running = () => W(() => !document.getElementById('ask-stop').hidden);
+	await r.page.click('.term-host'); await r.page.keyboard.press('Escape'); await sleep(250);
+	assert.equal(await running(), true, 'Esc in the terminal is the shell\'s key: the answer goes on');
+	await tab(1); await below(); await r.page.keyboard.press('Escape'); await sleep(250);
+	assert.equal(await running(), true, 'Esc in the editor: the answer goes on');
+	assert.equal(await W(() => document.activeElement === document.querySelector('.ed-text')), true, 'and the keys stay in the text');
+	await r.page.click('.ed-open'); await r.page.keyboard.press('Escape'); await sleep(250);
+	assert.equal(await running(), true, 'Esc in the file box: the answer goes on');
+	// from the document it stops, as before
+	await key('Alt', 'ArrowLeft'); await r.page.keyboard.press('Escape');
+	await r.page.waitForFunction(n => (window.__margin.turnsDone || 0) > n, { timeout: 5000 }, n);
+	assert.equal(await r.page.$eval('#ask-status', e => e.textContent), 'stopped');
+	assert.equal((await editor()).dirty, false);
+});
+
 test('a command that fails brings a bar under the terminal; the answer appears there, not in the document, and can be added to it', async () => {
 	const barOn = () => W(() => !document.querySelector('.term-bar').hidden);
 	await tab(2);

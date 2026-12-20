@@ -725,6 +725,9 @@ keys.onSheet = on => {
 function onEscape(e) {
 	const a = e.view === window ? document.activeElement : null;
 	if (pop.matches(':popover-open')) { closeEdits(); focusDoc(); return; }
+	// Typed in a field of the Workspace (the code, the file box, a field of a plugin's tab), Esc stops nothing:
+	// a habit from another editor must not cut an answer short. (The terminal keeps its keys to itself.)
+	if (e.target.closest?.('#side') && isTyping(e)) return;
 	// In a box of the bar or the ask line, Esc only leaves the box; the next Esc is the one that stops things.
 	if (a?.matches('input, select') && a.closest('#bar, #edits-pop, #askbar')) { focusDoc(); return; }
 	if (!app.doc) return;
