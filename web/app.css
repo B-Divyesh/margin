@@ -162,11 +162,13 @@ body.no-doc #stage{grid-template:minmax(0,1fr)/minmax(0,1fr) !important}
 #askbar:has(#ask-input:focus){box-shadow:inset 0 2px 0 var(--accent)}
 #ask-row{display:flex;gap:6px;align-items:center;padding:4px 12px;font:13px/1.3 var(--mono);white-space:nowrap}
 #ask-row>*{flex:0 0 auto}
-#ask-input{flex:1 0 12ch;min-width:12ch;border:0;background:none;padding:4px 2px}
+/* What gives way in a narrow row: the focus chip first (it shortens, and goes under 420 px), then the
+   chips of #ask-extras (each shortens to an ellipsis, then they scroll out of the row). The box for the
+   question keeps twelve characters inside its padding at every width. */
+#ask-input{flex:1 0 calc(12ch + 4px);min-width:calc(12ch + 4px);border:0;background:none;padding:4px 2px}
 #ask-input:focus{outline:none}
 #focus-chip{flex:0 100 auto;min-width:8ch;max-width:28ch;background:var(--accent-bg);border-color:transparent;color:var(--accent)}
 #focus-chip:empty,#ask-extras:empty,#ask-send:disabled{display:none}
-#ask-extras{display:flex;gap:4px;flex:0 1 auto;min-width:0;overflow:hidden}
 #ask-status{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;color:var(--mute)}
 #ask-status.listening{color:var(--on-accent);background:var(--accent);border-radius:999px;padding:1px 10px}
 #ask-status.bad{color:var(--bad)}
@@ -215,12 +217,11 @@ dialog select{font:14px var(--sans);color:var(--ink);padding:6px;border:1px soli
 .pane[data-empty]:empty::after,.pane.is-empty::after{content:attr(data-empty);justify-self:center;max-width:36ch;padding:16px;text-align:center;color:var(--mute);font:13px/1.45 var(--sans)}
 .pane.is-empty>*{display:none}
 /* what goes to Claude with a question: chips in the ask line */
-#ask-extras{display:flex;gap:4px;flex:0 3 auto;min-width:0;max-width:46%;overflow-x:auto;scrollbar-width:none}
-#ask-extras~#ask-input{min-width:12ch}          /* the chips never squeeze the question out */
-#ask-extras:empty{display:none}
-.ask-x{display:inline-flex;align-items:center;flex:none;border:1px solid var(--rule);border-radius:999px;font:11.5px/1.3 var(--mono);color:var(--mute);white-space:nowrap}
-.ask-x button{background:none;border:0;padding:3px 7px;border-radius:999px}
-.ask-x .x{padding:3px 7px 3px 1px}
+#ask-extras{display:flex;gap:4px;flex:0 3 auto;min-width:0;max-width:46%;overflow-x:auto;scrollbar-width:none}          /* the chips never squeeze the question out */
+.ask-x{display:inline-flex;align-items:center;flex:0 1 auto;min-width:7ch;border:1px solid var(--rule);border-radius:999px;font:13px/1.3 var(--mono);color:var(--mute);white-space:nowrap}          /* 13 px, as everything in the bar and the ask line */
+.ask-x button{background:none;border:0;padding:2px 6px;border-radius:999px}
+.ask-x .lab{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis}
+.ask-x .x{padding:2px 6px 2px 1px}
 .ask-x button:hover{color:var(--ink)}
 .ask-x.off{border-style:dashed}.ask-x.off .lab{opacity:.75}
 

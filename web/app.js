@@ -654,28 +654,18 @@ function moveMark(d) {
 	if (!to) return;
 	mark(to.id); view.reveal(to.id, { smooth: !calm() }); readerMoved();
 }
-/** gotoEdit() - n and N: bring the next (@d 1) or previous shown edit into view and mark its passage. */
-let editAt = null;
+/**
+ * gotoEdit() - n and N: the mark and the keyboard go to the next (@d 1) or the previous edit (doc.js: nextEdit()).
+ * At the last one the ask line says so; the mark stays.
+ */
 function gotoEdit(d) {
-	if (view.nextEdit) { view.nextEdit(d); return; }
-	const all = [...view.edits.values()].filter(r => r.el?.isConnected && r.el.getClientRects().length).sort((x, y) => (x.el.compareDocumentPosition(y.el) & 4 ? -1 : 1));
-	if (!all.length) { status(view.edits.size ? 'All edits are hidden.' : 'No edits in this document yet.', '', 3000); return; }
-	const h = view.win.innerHeight, top = r => r.el.getBoundingClientRect().top;
-	let i = all.findIndex(r => r.edit.id === editAt);
-	if (i >= 0 && (top(all[i]) < 0 || top(all[i]) > h)) i = -1;                    // the reader moved on: go by the reading line
-	const to = i >= 0 ? all[i + d] : d > 0 ? all.find(r => top(r) > h * READ_AT) : all.findLast(r => top(r) < h * READ_AT);
-	if (!to) { status(d > 0 ? 'No edit further down.' : 'No edit further up.', '', 3000); return; }
-	editAt = to.edit.id;
-	if (view.byId.has(to.target)) mark(to.target);
-	view.reveal(editAt, { smooth: !calm() });
+	if (view.nextEdit(d)) return;
+	status(!view.edits.size ? 'No edits in this document yet.' : d > 0 ? 'No edit further down.' : 'No edit further up.', '', 3000);
 }
-/** removeMarked() - x: remove the edit n or N went to last, or else the newest shown edit of the marked passage. */
+/** removeMarked() - x: remove the edit under the mark: the one n or N went to or the reader clicked, else the newest shown on the marked passage. */
 function removeMarked() {
-	const shown = r => r?.el?.isConnected && r.el.getClientRects().length;
-	let rec = shown(view.edits.get(editAt)) && view.edits.get(editAt).target === view.focus?.id ? view.edits.get(editAt) : null;
-	if (!rec && view.focus) for (const r of view.edits.values()) if (r.target === view.focus.id && shown(r) && (!rec || r.edit.t >= rec.edit.t)) rec = r;
-	if (!rec) { status('No edit at the marked passage.', '', 3000); return; }
-	(app.removeEdit || removeEdit)(rec.edit.id);
+	const id = view.editAtFocus();
+	if (id) removeEdit(id); else status('No edit at the marked passage.', '', 3000);
 }
 
 const PRESSED_BY_SPACE = 'button, a[href], summary, [role=tab], [role=option]';

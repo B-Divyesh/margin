@@ -241,7 +241,7 @@ test('the ask line is a docked row under the document: it covers no text, and st
 		await size(w, h);
 		const m = await r.ev(() => {
 			const q = id => document.getElementById(id).getBoundingClientRect().toJSON(), cs = getComputedStyle(document.getElementById('askbar'));
-			const row = [...document.querySelectorAll('#ask-row > *')].filter(e => e.getClientRects().length);
+			const row = [...document.querySelectorAll('#ask-row > *, #ask-extras .ask-x')].filter(e => e.getClientRects().length);          // the chips of other modules are in the row too
 			const c = document.createElement('canvas').getContext('2d'); c.font = getComputedStyle(document.getElementById('ask-input')).font;
 			return { doc: q('doc'), ask: q('askbar'), pane: q('doc-pane'), position: cs.position, shadow: cs.boxShadow, rule: cs.borderTopWidth, mids: new Set(row.map(e => Math.round((e.getBoundingClientRect().top + e.getBoundingClientRect().height / 2) / 6))).size,
 				inputCh: q('ask-input').width / c.measureText('0').width, font: Math.min(...row.map(e => parseFloat(getComputedStyle(e).fontSize))), face: getComputedStyle(document.getElementById('ask-input')).fontFamily === getComputedStyle(document.getElementById('bar')).fontFamily,
@@ -267,7 +267,8 @@ test('the ask line is a docked row under the document: it covers no text, and st
 	assert.ok(last, 'the last passage is inside the frame, which ends above the ask line');
 	await r.doc(() => window.scrollTo(0, 0));
 	assert.equal(await r.page.$eval('#ask-input', e => e.placeholder), 'Ask about the marked passage…  / to type', 'no speech key: talking is not offered');
-	assert.equal(await r.page.$eval('#ask-extras', e => e.previousElementSibling.id + ' ' + e.childNodes.length), 'focus-chip 0', 'an empty place for the edits module, after the focus chip');
+	// the place where other modules say what else goes with a question: between the focus chip and the box, and only chips in it
+	assert.deepEqual(await r.page.$eval('#ask-extras', e => [e.parentElement.id, e.previousElementSibling.id, e.nextElementSibling.id, [...e.children].every(c => c.matches('.ask-x'))]), ['ask-row', 'focus-chip', 'ask-input', true]);
 });
 
 test('Enter asks and gives the keys back to the document; Up brings earlier questions back; the status is in the same row', async () => {
@@ -640,7 +641,10 @@ const stageOf = (page = r.page) => page.evaluate(() => {
 	const pane = document.querySelector('#side-body > .pane.on');
 	return { dock: st.dataset.dock, front: st.dataset.front || null, stage: st.getBoundingClientRect().toJSON(), doc: q('doc-pane'), side: q('side'), split: q('split'), strip: q('one-strip') && document.getElementById('one-strip').textContent,
 		sideways: document.documentElement.scrollWidth - innerWidth, paneOver: pane && pane.getClientRects().length ? pane.scrollWidth - pane.clientWidth : 0, bar: document.getElementById('bar').getBoundingClientRect().height,
-		inputCh: q('ask-input') ? q('ask-input').width / c.measureText('0').width : null, orient: document.getElementById('split').getAttribute('aria-orientation'), now: +document.getElementById('split').getAttribute('aria-valuenow') };
+		inputCh: q('ask-input') ? q('ask-input').width / c.measureText('0').width : null,
+		// the ask row: how many rows its parts and chips stand in, the chips that show, and the widths of the two that give way
+		askRows: new Set([...document.querySelectorAll('#ask-row > *, #ask-extras .ask-x')].filter(e => e.getClientRects().length).map(e => { const b = e.getBoundingClientRect(); return Math.round((b.top + b.height / 2) / 6); })).size,
+		chips: [...document.querySelectorAll('#ask-extras .ask-x')].filter(e => e.getClientRects().length).map(e => e.querySelector('.lab').textContent), focusW: q('focus-chip')?.width || 0, extrasW: q('ask-extras')?.width || 0, orient: document.getElementById('split').getAttribute('aria-orientation'), now: +document.getElementById('split').getAttribute('aria-valuenow') };
 });
 
 test('the Workspace by keys: w opens it, [ and ] change its tab, Alt+Right and Alt+Left move the keys, Alt+Shift+arrows the divider', async () => {
@@ -694,6 +698,7 @@ test('the Workspace goes beside the document when wide, under it when narrow and
 	await r.click(P, 2);
 	await r.page.keyboard.press('w');
 	const want = { '1900x1020': 'right', '1100x800': 'right', '1099x800': 'bottom', '944x1020': 'bottom', '624x1020': 'bottom', '944x504': 'one', '624x504': 'one', '1099x699': 'one' };
+	const seen = {};
 	for (const [at, dock] of Object.entries(want)) {
 		const [w, h] = at.split('x').map(Number);
 		await size(w, h);
@@ -709,8 +714,17 @@ test('the Workspace goes beside the document when wide, under it when narrow and
 			assert.equal(s.orient, 'horizontal');
 		}
 		if (dock === 'one') assert.ok((s.doc === null) !== (s.side === null) && s.split === null, `${at}: one of the two shows`);
-		if (s.doc) assert.ok(s.inputCh >= 12, `${at}: the ask box holds 12 characters (${s.inputCh?.toFixed(1)})`);
+		if (s.doc) {
+			assert.ok(s.inputCh >= 12, `${at}: the ask box holds 12 characters (${s.inputCh?.toFixed(1)})`);
+			assert.ok(s.chips.some(c => /^\+ scratch\.\w+ \d+-\d+$/.test(c)), `${at}: the ask line says that the editor's lines go with a question (${s.chips})`);
+			assert.equal(s.askRows, 1, `${at}: one row, with the chips in it`);
+		}
+		seen[at] = s;
 	}
+	// beside the Workspace the row is short: the focus chip gives way first, the chips after it keep their text
+	const full = seen['1900x1020'], tight = seen['1100x800'];
+	assert.ok(tight.focusW < full.focusW - 20 && tight.focusW > 0, `the focus chip is shorter (${full.focusW} -> ${tight.focusW} px)`);
+	assert.ok(tight.extrasW > full.extrasW - 20, `the chips kept their width (${full.extrasW} -> ${tight.extrasW} px)`);
 	// under the document: the divider is horizontal and moves by key and by mouse
 	await size(944, 1020);
 	let s = await stageOf();
