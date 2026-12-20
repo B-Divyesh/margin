@@ -2689,8 +2689,9 @@ is not used: in this browser it makes every page report `reduce`.
 - The kind of a document is a keyword guess until Claude has read it. Definitions are found by
   the first word of a line, not by parsing: a definition written in another form is not indexed.
 - Workspace tags and coach turns (7.8 to 7.10) were tested mostly with the stand-in for Claude.
-  Three tests ran against the real Claude Code on 2026-12-20 and passed: asked to open the editor
-  it opens it, and a coach turn stays within its rules. Not tried with the real model: walks in
+  On 2026-12-20 the live tests ran against the real Claude Code and passed: asked to open the
+  editor it opens it, a coach turn stays within its rules, and a requirements document is linked
+  to the functions it names (about 10 s). Not tried with the real model: walks in
   steps, proposals, and the longer hints. Not measured: the cost of a coach turn. The figures of 7.10.6 are the design research's; the token counts
   of 9.5 are estimates.
 - The coach's waits and budgets (7.10.2) rest on studies of other tools and on a simulated

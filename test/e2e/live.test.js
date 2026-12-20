@@ -137,7 +137,13 @@ test('real Claude: a requirements document is linked to the code of its project 
 	// the reader clicks the passage: the editor shows the linked lines
 	const blk = await r2.doc(() => [...document.querySelectorAll('p[data-mg]')].find(e => e.textContent.includes('The total is computed by')).dataset.mg);
 	await r2.ev(id => window.__margin.view.setFocus(id, 'click'), blk);
-	await r2.page.waitForFunction(() => /^probably: /.test(document.querySelector('.ed-why').textContent) && !!document.querySelector('.ed-mark'), { timeout: 5000 });
+	await r2.page.waitForFunction(() => !!document.querySelector('.ed-mark:not(.guess)'), { timeout: 5000 });          // until then: the first file the document names, as a guess
+	const shown = await r2.ev(() => { const w = window.__margin.extensions.find(e => e.workspace).workspace; return { open: window.__margin.sideOpen, file: w.file, why: document.querySelector('.ed-why').textContent, guess: !!document.querySelector('.ed-mark.guess'), text: document.querySelector('.ed-text').value.split('\n').slice(w.mark.start - 1, w.mark.end).join('\n') }; });
+	console.log(`  shown for the passage: ${shown.file}, ${shown.why}`);
+	assert.ok(shown.open, 'the Workspace is open beside the document');
+	assert.match(shown.file, /^shop\/(cart|address)\.py$/);
+	assert.match(shown.text, /def (cart_total|validate_address)/, 'the marked lines hold a function the passage names');
+	assert.ok(!shown.guess && !/probably/.test(shown.why), `a link is not called a guess: ${shown.why}`);
 	assert.deepEqual(r2.errors, []);
 	await r2.page.close();
 });
