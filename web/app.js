@@ -33,8 +33,12 @@ window.__margin = app;        // inspection and tests
 /** calm() - the reader asked the system for less motion: a scripted scroll jumps instead of gliding. */
 const calm = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
 const glide = () => (calm() ? 'instant' : 'smooth');
-/** focusDoc() - give the keyboard to the document, where the single keys work. */
-const focusDoc = () => { if (app.doc && $('doc').offsetParent) view.win.focus(); else if (document.activeElement !== $('open-path')) document.activeElement?.blur?.(); };
+/** focusDoc() - give the keyboard to the document, where the single keys work; with none open, to the path box. */
+function focusDoc() {
+	if (!app.doc) $('open-path').focus();
+	else if ($('doc').offsetParent) view.win.focus();
+	else document.activeElement?.blur?.();          // the Workspace is in front of the document (one-at-a-time layout): the page takes the keys
+}
 
 // ---------------------------------------------------------------------------------- ui bits
 
@@ -53,7 +57,7 @@ const view = new DocView($('doc'), {
 	onFocus: (b, source) => { updateChip(); notePlace(); for (const x of app.extensions) x.onFocus?.(b, source); },
 	onSelection: () => updateChip(),
 	onScroll: () => { scheduleChip(); notePlace(); for (const x of app.extensions) x.onScroll?.(); },
-	onManualScroll: () => { place.moved = performance.now(); for (const x of app.extensions) x.onManualScroll?.(); },
+	onManualScroll: () => { readerMoved(); for (const x of app.extensions) x.onManualScroll?.(); },
 	onPointerMove: () => scheduleChip(),
 	onKey: e => onKey(e),
 	onRemove: id => removeEdit(id),
@@ -99,7 +103,7 @@ function updateChip() {
  * reflows, the passage stays where the eyes are.
  */
 const READ_AT = 0.38;                     // the reading line, as a fraction of the height (doc.js uses the same)
-const place = { at: null, w: 0, h: 0, hold: 0, timer: 0, moved: 0 };
+const place = { at: null, w: 0, h: 0, timer: 0 };
 function findPlace() {
 	const w = view.win, h = w?.innerHeight; if (!app.doc || !h) return null;
 	const f = view.focus && ['click', 'selection', 'key'].includes(view.focus.source) ? view.rectOf(view.focus.id) : null;
@@ -119,12 +123,18 @@ function savePlace() {
  */
 function notePlace() {
 	const w = view.win; if (!app.doc || !w) return;
-	if (performance.now() < place.hold || w.innerWidth !== place.w || w.innerHeight !== place.h) return;
+	if (w.innerWidth !== place.w || w.innerHeight !== place.h) return;
 	place.at = findPlace();
 	if (!place.timer) place.timer = setTimeout(() => { place.timer = 0; savePlace(); }, 500);
 }
 /** takePlace() - take the place as it is now, for the size the frame has now. */
 function takePlace() { const w = view.win; place.w = w.innerWidth; place.h = w.innerHeight; place.at = findPlace(); }
+/**
+ * readerMoved() - the reader moved by a key or the wheel. If the frame has changed size and the
+ * observer below has not run yet (a page key right after the Workspace opened), the old place
+ * is void: the place is where the reader went.
+ */
+function readerMoved() { const w = view.win; if (app.doc && w && (w.innerWidth !== place.w || w.innerHeight !== place.h)) takePlace(); }
 /** putPlace() - scroll so that the place @p is where it was. Return: false if its passage is gone. */
 function putPlace(p) {
 	const r = p && view.rectOf(p.id); if (!r?.height) return false;
@@ -140,9 +150,7 @@ function restorePlace() {
 new ResizeObserver(() => {
 	if (!app.doc || !$('doc').offsetParent) return;
 	const w = view.win;
-	// No place yet, or the reader moved in this very moment (a page key right after opening the Workspace): the place is where they are now.
-	if (!place.at || performance.now() - place.moved < 150) { takePlace(); return; }
-	place.hold = performance.now() + 400;          // the scrolling this causes is not the reader moving on
+	if (!place.at) { takePlace(); return; }
 	place.w = w.innerWidth; place.h = w.innerHeight;
 	putPlace(place.at);
 }).observe($('doc'));
@@ -513,8 +521,8 @@ function paletteCommands() {
 		items: q => (q.trim() ? rank(q, cmds, c => c.label, 200).map(r => ({ ...r.item, at: r.at })) : cmds),
 	});
 }
-// The keys go back to the document when the palette closes, unless what it ran took them (the ask box, a dialog, the list of keys).
-palette.onClose = () => setTimeout(() => { if (!document.querySelector('dialog[open]') && !keys.sheetOpen && !document.activeElement?.matches('input, textarea, select')) focusDoc(); }, 0);
+// The keys go back to the document when the palette closes; a command it runs after that may take them (the ask box, a dialog).
+palette.onClose = () => focusDoc();
 // With a document open the Margin button offers another one; without, it is the start screen already.
 $('home').addEventListener('click', () => { if (app.doc) paletteOpen(); else $('open-path').focus(); });
 
@@ -533,11 +541,11 @@ function pageBy(dir) {
 	const from = pageTo != null && now - pageAt < 500 ? pageTo : w.scrollY;
 	pageTo = Math.max(0, Math.min(max, from + dir * w.innerHeight * 0.85)); pageAt = now;
 	w.scrollTo({ top: pageTo, behavior: glide() });
-	place.moved = now;
+	readerMoved();
 	for (const x of app.extensions) x.onManualScroll?.();
 }
 /** mark() - make block @id the marked passage, as a click on it does. */
-function mark(id) { place.moved = performance.now(); view.clicked = { id, t: Date.now() }; marking = { id, until: performance.now() + 1500 }; view.setFocus(id, 'click'); updateChip(); }
+function mark(id) { view.clicked = { id, t: Date.now() }; marking = { id, until: performance.now() + 1500 }; view.setFocus(id, 'click'); updateChip(); }
 /** moveMark() - j and k: the mark goes to the next (@d 1) or previous passage; from off screen it starts on the reading line. */
 function moveMark(d) {
 	const h = view.win.innerHeight, box = b => view.rectOf(b.id);
@@ -546,7 +554,7 @@ function moveMark(d) {
 	if (r?.height && r.bottom > 0 && r.top < h) { for (let i = view.blocks.indexOf(cur) + d; view.blocks[i]; i += d) if (box(view.blocks[i])?.height) { to = view.blocks[i]; break; } }
 	else to = view.blockAtY(h * READ_AT) || view.pickFocus(null)?.block;
 	if (!to) return;
-	mark(to.id); view.reveal(to.id, { smooth: !calm() });
+	mark(to.id); view.reveal(to.id, { smooth: !calm() }); readerMoved();
 }
 /** gotoEdit() - n and N: bring the next (@d 1) or previous shown edit into view and mark its passage. */
 let editAt = null;
@@ -629,7 +637,7 @@ keys.onSheet = on => {
 
 function onEscape(e) {
 	const a = e.view === window ? document.activeElement : null;
-	if (pop.matches(':popover-open')) { closeEdits(); return; }
+	if (pop.matches(':popover-open')) { closeEdits(); focusDoc(); return; }
 	// In a box of the bar or the ask line, Esc only leaves the box; the next Esc is the one that stops things.
 	if (a?.matches('input, select') && a.closest('#bar, #edits-pop, #askbar')) { focusDoc(); return; }
 	if (!app.doc) return;
@@ -855,19 +863,22 @@ function nudgeSplit(by) {
 
 function openSettings() {
 	$('set-model').value = app.settings.model; $('set-effort').value = app.settings.effort; $('set-scroll').value = app.settings.eyeScroll; $('set-gazedot').checked = !!app.settings.gazeDot;
-	$('settings-dlg').returnValue = ''; $('settings-dlg').showModal();
+	$('settings-dlg').showModal();
 }
-$('settings').addEventListener('click', openSettings);
-$('set-cancel').addEventListener('click', () => $('settings-dlg').close(''));
-// Only "Done" saves: Esc and Cancel leave the settings as they were.
-$('settings-dlg').addEventListener('close', () => {
-	if ($('settings-dlg').returnValue === 'save') {
+/** closeSettings() - only "Done" (or Enter) saves; Esc and Cancel leave the settings as they were. */
+function closeSettings(save) {
+	if (save) {
 		Object.assign(app.settings, { model: $('set-model').value, effort: $('set-effort').value, eyeScroll: $('set-scroll').value, gazeDot: $('set-gazedot').checked });
 		store.set('settings', app.settings);
 		for (const x of app.extensions) x.onSettings?.(app.settings);
 	}
+	$('settings-dlg').close();
 	focusDoc();
-});
+}
+$('settings').addEventListener('click', openSettings);
+$('settings-dlg').querySelector('form').addEventListener('submit', e => { e.preventDefault(); closeSettings(true); });
+$('set-cancel').addEventListener('click', () => closeSettings(false));
+$('settings-dlg').addEventListener('cancel', e => { e.preventDefault(); closeSettings(false); });          // Esc
 
 // ---------------------------------------------------------------------------------- boot
 
@@ -882,7 +893,7 @@ function checkStatus() {
 		lines.textContent = '';
 		const p = document.createElement('div'); p.className = cls; p.textContent = text;
 		const again = document.createElement('button'); again.type = 'button'; again.className = 'ghost'; again.textContent = 'Check again';
-		again.addEventListener('click', () => { lines.textContent = 'Checking …'; app.statusReady = checkStatus(); });
+		again.addEventListener('click', () => { lines.textContent = 'Checking …'; app.statusReady = checkStatus(); focusDoc(); });
 		p.appendChild(again); lines.appendChild(p);
 	};
 	return getJson('/api/status').then(st => {

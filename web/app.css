@@ -113,7 +113,7 @@ body.no-doc #stage{grid-template:minmax(0,1fr)/minmax(0,1fr) !important}
 #open-path{width:100%;padding:7px 10px;border:1px solid var(--edge);border-radius:6px;background:var(--panel);font:13px/1.45 var(--mono)}
 #open-path[aria-invalid="true"]{border-color:var(--bad)}
 #open-list{position:absolute;left:0;right:0;top:calc(100% + 3px);z-index:7;box-shadow:0 4px 14px rgb(0 0 0 / .16)}
-#open-notes{min-height:4.6em;padding-top:8px;font:13px/1.5 var(--mono);color:var(--mute)}
+#open-notes{min-height:calc(4.5em + 14px);padding-top:8px;font:13px/1.5 var(--mono);color:var(--mute)}
 #open-error{margin:0 0 4px;color:var(--bad)}
 #status-lines .bad{color:var(--bad)}
 #status-lines button{margin-left:8px;padding:0 6px}

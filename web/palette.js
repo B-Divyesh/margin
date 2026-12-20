@@ -123,8 +123,11 @@ export class Palette extends Picker {
 		this.el = d; this.promptEl = d.querySelector('.pal-prompt');
 		this.done = this.cancel = () => this.close();
 		d.addEventListener('click', e => { if (e.target === d) this.close(); });          // a click beside the panel
-		d.addEventListener('close', () => { const m = this.mode; this.mode = null; this.seq++; m?.closed?.(); this.onClose?.(); });
+		d.addEventListener('cancel', e => { e.preventDefault(); this.close(); });          // Esc
+		d.addEventListener('close', () => { if (!d.open) this.#closed(); });          // not the late event of an earlier closing, after the panel was opened again
 	}
+	// Once per closing, and at once when the page closes it: what runs next may put the caret somewhere.
+	#closed() { const m = this.mode; if (!m) return; this.mode = null; this.seq++; m.closed?.(); this.onClose?.(); }
 	get open() { return this.el.open; }
 
 	/** show() - open the panel for @mode (see the top of this file). */
@@ -135,7 +138,7 @@ export class Palette extends Picker {
 		this.input.focus(); this.input.setSelectionRange(this.input.value.length, this.input.value.length);
 		return this.use(mode);
 	}
-	close() { if (this.el.open) this.el.close(); }
+	close() { if (this.el.open) this.el.close(); this.#closed(); }
 }
 
 // ------------------------------------------------------------------------------- paths
@@ -176,7 +179,7 @@ export function ago(t, now = Date.now()) {
  * typed letters share, or else the selected entry.
  */
 export function pathMode(o) {
-	let last = null;                 // the listing the items on screen came from
+	let last = null, asked = 0;      // the listing the items on screen came from; the number of the newest request
 	const full = (r, e) => r.dir + e.name + (e.dir ? '/' : '');
 	return {
 		prompt: 'open', placeholder: '~/notes/file.md', hint: 'Tab completes · Enter opens a file or enters a directory · Esc closes',
@@ -187,9 +190,11 @@ export function pathMode(o) {
 				const docs = o.recent();
 				for (const r of rank(q, docs, d => d.title, q.trim() ? 4 : 9)) out.push({ label: r.item.title, at: r.at, detail: r.item.shown, keep: true, run: p => o.open(r.item.path, p) });
 			}
-			last = null;
+			const n = ++asked; last = null;
 			if (!q.trim() && !o.empty) return out;
-			const r = last = await o.ls(q);
+			const r = await o.ls(q);
+			if (n !== asked) return out;                 // a slower answer to older text: the newer request owns the list, and Tab
+			last = r;
 			for (const m of rank(r.leaf, r.entries, e => e.name, 200)) {
 				const path = full(r, m.item);
 				out.push({ label: m.item.name + (m.item.dir ? '/' : ''), at: m.at, fill: path, keep: true, run: p => (m.item.dir ? p.set(path) : o.open(path, p)) });
