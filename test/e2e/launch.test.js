@@ -414,6 +414,48 @@ test('the install script offers Markdown and plain text where an editor opens th
 	assert.equal(fs.existsSync(listFile), false);
 });
 
+test('after an update: the running server still finds the eye-tracking files, and an idle one is replaced at the next start', async () => {
+	// A checkout with a build of its own, installed with --link: a rebuild replaces the file under the running server.
+	const d = path.join(dir, 'update'), bin = path.join(d, 'target/release/margin'), eyes = path.join(d, 'web/vendor/mediapipe'), port = () => JSON.parse(fs.readFileSync(path.join(d, 'state/server.json'), 'utf8'));
+	fs.mkdirSync(path.dirname(bin), { recursive: true }); fs.mkdirSync(eyes, { recursive: true }); fs.mkdirSync(path.join(d, 'state'));
+	for (const f of ['face_landmarker.task', 'vision_bundle.mjs']) fs.writeFileSync(path.join(eyes, f), 'x');
+	const rebuild = () => { fs.rmSync(bin, { force: true }); fs.copyFileSync(BIN, bin); fs.chmodSync(bin, 0o755); };
+	const e = { ...env, MARGIN_STATE_DIR: path.join(d, 'state'), MARGIN_DATA_DIR: path.join(d, 'data') }; delete e.MARGIN_EYES_DIR;
+	const margin = (...args) => spawnSync(bin, args, { env: e, encoding: 'utf8', timeout: 15e3 });
+	const ask = async (s, p) => fetch(`http://127.0.0.1:${s.port}${p}`, { headers: { 'x-margin-token': s.token } });
+	let page;
+	try {
+		rebuild();
+		let n = calls().length;
+		assert.equal(margin(SAMPLE).status, 0); await started(n + 1);
+		const first = port();
+		assert.equal((await (await ask(first, '/api/status')).json()).eyes, true);
+
+		rebuild();
+		assert.match(fs.readlinkSync(`/proc/${first.pid}/exe`), /\(deleted\)$/, 'the file was replaced under the server');
+		assert.equal((await (await ask(first, '/api/status')).json()).eyes, true, 'the server still finds the files');
+		assert.equal((await ask(first, '/vendor/mediapipe/vision_bundle.mjs')).status, 200);
+		assert.match(margin('status').stdout, /^build: +the server is from another build/m);
+
+		n = calls().length;
+		assert.equal(margin(SAMPLE).status, 0);
+		const url = appUrl((await started(n + 1))[n]), second = port();
+		assert.notEqual(second.pid, first.pid, 'no window was open: the old server was replaced');
+		assert.throws(() => process.kill(first.pid, 0), 'and is gone');
+		assert.equal(new URL(url).port, String(second.port), 'the window opens on the new one');
+		assert.ok(!/^build:/m.test(margin('status').stdout));
+
+		page = await show(url);
+		for (let i = 0; i < 100 && !(await (await ask(second, '/api/pages')).json()).pages.length; i++) await sleep(50);      // the window connects a moment after it loads
+		assert.equal((await (await ask(second, '/api/pages')).json()).pages.length, 1, 'the window is connected');
+		rebuild();
+		n = calls().length;
+		const r = margin(PRD);
+		assert.equal(r.status, 0, r.stderr); await started(n + 1);
+		assert.equal(port().pid, second.pid, 'with a window open the server is left alone');
+	} finally { await page?.close(); margin('stop'); }
+});
+
 test('margin stop ends the server and removes its record', async () => {
 	const { pid } = state();
 	assert.match(run(['stop']).stdout, /^stopped/);

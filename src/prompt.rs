@@ -37,7 +37,7 @@ REPLY FORMAT. Output only the blocks below. Nothing before, between or after the
 <none why="REASON"/>
   Nothing to add.
 
-BLOCK is an id such as b3k9f2, copied from the context. Never invent an id. PATH is relative to the root named in <workspace-state>; "@scratch/NAME" is the reader's scratch file.
+BLOCK is an id such as b3k9f2, copied from the context. Never invent an id. PATH is relative to the root named in <workspace-state>; "@scratch/NAME" is the reader's scratch file; to read it, use the directory in the scratch attribute.
 
 RULES
 1. Answer the question about the focus block. Do not restate the block. Start with the answer.

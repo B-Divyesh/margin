@@ -23,6 +23,7 @@ use std::fs;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Largest landmark file. A three-minute test is about 9 MB; this allows a long one.
 const MAX_DATA: u64 = 96 * 1024 * 1024;
@@ -32,6 +33,9 @@ const MAX_VIDEO: u64 = 512 * 1024 * 1024;
 const MAX_RECS: usize = 50;
 /// An unfinished recording older than this is removed when the next one starts.
 const STALE_MS: u64 = 3600 * 1000;
+/// The last number given out. A name is never issued twice, also not after its recording was deleted:
+/// a late request for the old recording would otherwise reach the new one.
+static LAST: AtomicU64 = AtomicU64::new(0);
 
 fn dir() -> PathBuf {
     let d = dirs().data.join("gaze");
@@ -71,8 +75,10 @@ pub fn start() -> Result<String, String> {
         } else if name.ends_with(".jsonl.gz") { kept += 1; }
     }
     if kept >= MAX_RECS { return Err(format!("{MAX_RECS} recordings are kept already; delete one first")); }
-    // Two starts in the same millisecond: the second takes the next free number. create_new makes the claim atomic.
-    for t in now..now + 1000 {
+    // Two starts in the same millisecond: the second takes the next number. create_new keeps another process out.
+    for _ in 0..1000 {
+        let t = LAST.fetch_max(now - 1, Ordering::SeqCst).max(now - 1) + 1;
+        if LAST.compare_exchange(t - 1, t, Ordering::SeqCst, Ordering::SeqCst).is_err() { continue; }
         let id = format!("rec-{t}");
         if data_file(&id, false).exists() { continue; }
         match fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(data_file(&id, true)) {
@@ -194,6 +200,8 @@ mod tests {
         assert!(finish(&a).is_err());
         assert!(!data_file(&a, true).exists());
         assert!(remove(&b));
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..200 { let id = start().unwrap(); assert!(remove(&id)); assert!(seen.insert(id), "a name freed by a deletion is not issued again"); }
     }
 
     #[test]

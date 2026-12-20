@@ -11,6 +11,7 @@ import { DocView } from '/doc.js';
 import { mountScene, SCENE_STYLE } from '/scene.js';
 import { Pointer, POINTER_STYLE } from '/draw.js';
 import { initWalk } from '/walk.js';
+import { initVersions, VERSION_STYLE } from '/versions.js';
 import { Voice } from '/voice.js';
 import { normalize as normFilter, nextChange } from '/lib/timefilter.js';
 import { Keys, readline, isTextField } from '/keys.js';
@@ -66,7 +67,7 @@ export function status(text, cls = '', ms = 0) {
 
 const voice = new Voice(api, { status, toast });
 const view = new DocView($('doc'), {
-	extraStyle: SCENE_STYLE + POINTER_STYLE,
+	extraStyle: SCENE_STYLE + POINTER_STYLE + VERSION_STYLE,
 	onFocus: (b, source) => { updateChip(); notePlace(); for (const x of app.extensions) x.onFocus?.(b, source); },
 	onSelection: () => updateChip(),
 	onScroll: () => { scheduleChip(); notePlace(); for (const x of app.extensions) x.onScroll?.(); },
@@ -74,12 +75,17 @@ const view = new DocView($('doc'), {
 	onPointerMove: () => scheduleChip(),
 	onKey: e => onKey(e),
 	onRemove: id => removeEdit(id),
+	onMenu: m => { const r = $('doc').getBoundingClientRect(); versions.menu({ ...m, x: m.x + r.left, y: m.y + r.top }); },
+	onPress: () => versions.shut(),
+	onCompare: id => versions.open(id),
+	onEdits: () => versions.refresh(),
 	onRun: cmd => { const handled = app.extensions.some(x => x.onRun?.(cmd)); if (!handled) { navigator.clipboard?.writeText(cmd); toast('Copied. Open the Workspace terminal to run it.'); } },
 	onOpen: rel => openDoc(app.doc.dir + '/' + rel),
 	mountScene: (host, content, edit) => { const p = mountScene(host, content, { id: edit.id, speak: text => voice.speak({ text }), autoplay: !!edit.live }); return !!p; },
 	onReady: () => {},
 });
 const pointer = new Pointer(view, { speak: text => voice.speak({ text }), avoid: () => gazeAvoid() });
+const versions = app.versions = initVersions(app);      // the menu of a passage, and its versions side by side
 const guide = app.guide = initWalk(app);          // the row above the ask line: a walk in steps, the way back after a goto
 Object.assign(app, { view, voice, pointer, guide, api, getJson, postJson, toast, status, store, ask, calm, focusDoc, refreshFocus: () => scheduleChip(), talking: () => talk.recording });
 
@@ -249,7 +255,7 @@ async function ask(question, o = {}) {
 	pointer.stop(); voice.stopSpeaking();
 	status(o.spoken ? `“${question.slice(0, 80)}”` : 'asking …');
 	$('ask-stop').hidden = false; $('ask-send').disabled = true;
-	const slim = b => ({ id: b.id, tag: b.tag, text: b.text });
+	const slim = b => ({ id: b.id, tag: b.tag, text: b.said || b.text });
 	try {
 		await postJson(`/api/doc/${app.doc.id}/ask`, {
 			turn, question, spoken: !!o.spoken,
@@ -657,6 +663,13 @@ $('home').addEventListener('click', () => { if (app.doc) paletteOpen(); else $('
 // A checkbox, radio button or button takes no text: single-key shortcuts still work after clicking one.
 const isTyping = e => { const t = e.target; return !!(t?.closest?.('input:not([type=checkbox],[type=radio],[type=button],[type=range]), textarea, select, [contenteditable=""], [contenteditable="true"], .xterm, dialog')); };
 
+/** compareMarked() - the key v: the versions of the marked passage, or, where it has one, how to get another. */
+function compareMarked() {
+	if (versions.close()) { focusDoc(); return; }
+	const id = view.pickFocus(app.gaze)?.block.id;
+	if (!id || !versions.open(id)) status('This passage has one version. Ask for a rewrite, then compare.', '', 4000);
+}
+
 /**
  * pageBy() - one page down (@dir 1) or up (-1): 85 % of the height, so two lines carry over.
  * A press while the last one still glides adds to where that one was going.
@@ -714,7 +727,7 @@ const keys = new Keys([
 	{ keys: ['Enter'], when: 'field', label: 'In the ask box: ask', at: '#ask-send' },
 	{ keys: ['Shift+Enter'], when: 'field', label: 'In the ask box: ask for a deeper answer', at: '#ask-deep' },
 	{ keys: ['Up'], when: 'field', label: 'In the ask box: earlier questions' },
-	{ keys: ['Esc'], when: 'reading', label: 'Leave a box; then stop the pointer, the answer, a walk, the voice', at: '#ask-stop' },
+	{ keys: ['Esc'], when: 'reading', label: 'Leave a box or a comparison; then stop the pointer, the answer, a walk, the voice', at: '#ask-stop' },
 	{ keys: [], shown: 'hold Space', when: 'reading', label: 'Talk; release to ask (needs a speech key)' },
 	{ keys: ['Space', 'PageDown'], when: 'reading', label: 'Page down', repeat: true, run: () => pageBy(1), palette: false },
 	{ keys: ['Shift+Space', 'PageUp', 'b'], when: 'reading', label: 'Page up', repeat: true, run: () => pageBy(-1), palette: false },
@@ -729,6 +742,9 @@ const keys = new Keys([
 	{ keys: ['N'], when: 'reading', label: 'Go to the edit before', repeat: true, run: () => gotoEdit(-1) },
 	{ keys: ['x'], when: 'reading', label: 'Remove the edit at the marked passage', run: removeMarked },
 	{ keys: ['u'], when: 'reading', label: 'Undo the last removal', run: undoRemove },
+	{ keys: ['v'], when: 'reading', label: 'Compare the versions of the marked passage, before and after', run: compareMarked },
+	{ keys: ['Right'], when: 'reading', label: 'In a comparison: the next change', active: () => versions.on && !pointer.busy, run: () => versions.step(1), palette: false },
+	{ keys: ['Left'], when: 'reading', label: 'In a comparison: the change before', active: () => versions.on && !pointer.busy, run: () => versions.step(-1), palette: false },
 	{ keys: ['a'], when: 'reading', label: 'Read answers aloud: on or off', at: '#audio', run: press('audio') },
 	{ keys: ['e'], when: 'reading', label: 'Eye tracking: on or off', at: '#eyes', run: press('eyes') },
 	{ keys: ['c'], when: 'reading', label: 'Calibrate the eye tracking (while it is on)', at: '#eyes-cal', run: press('eyes-cal') },
@@ -763,6 +779,7 @@ function onEscape(e) {
 	if (a?.matches('input, select') && a.closest('#bar, #edits-pop, #askbar')) { focusDoc(); return; }
 	if (!app.doc) return;
 	for (const x of app.extensions) if (x.onEscape?.(e)) return;          // a part of the Workspace that Esc closes (a hint in the strip)
+	if (versions.close()) { focusDoc(); return; }
 	if (pointer.busy) pointer.stop();
 	else if (!$('ask-stop').hidden) stop();
 	else if (guide.end()) { /* the walk is over: its outline and its row are gone */ }

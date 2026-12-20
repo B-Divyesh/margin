@@ -121,6 +121,15 @@ test('a folder of lesson files is the workspace, and every question carries one 
 	assert.match(turn, /^<document [^\n]*\/>\n<workspace-state /, 'right after the document line');
 	assert.ok(!turn.includes('<workspace>'), 'the long workspace section is sent only with the pane open');
 	examples.state = line.replace(s.root, '~/course');
+	// Once the reader has a scratch file, Claude is told where it is and may read it; before that, neither.
+	const dirs = () => s.server.mockLog().filter(l => l.argv).at(-1)?.argv.filter((x, i, v) => v[i - 1] === '--add-dir') || [];
+	const scratch = path.join(s.server.dir, 'data/work', s.id);
+	assert.equal(dirs().includes(scratch), false);
+	fs.mkdirSync(scratch, { recursive: true }); fs.writeFileSync(path.join(scratch, 'scratch.py'), 'Z = 1\n');
+	assert.equal((await ask(s.server, s.stream, s.id, 'what is in my scratch file')).end.ok, true);
+	assert.ok(s.server.mockLog().filter(l => l.turn).at(-1).turn.includes(` scratch="${scratch}"/>`));
+	assert.equal(dirs().includes(scratch), true);
+	fs.rmSync(scratch, { recursive: true });
 });
 
 test('asked to open the editor, Claude opens it: the page gets an <open> op', async () => {

@@ -339,6 +339,8 @@ pub fn state_line(work: &Work, doc: &Doc, q: &Value) -> String {
     let (names, more) = file_names(work, &s, &doc.id, 40);
     out.push_str(&format!(" files=\"{names}\""));
     if more > 0 { out.push_str(&format!(" more=\"{more}\"")); }
+    let scratch = work::scratch_dir(&doc.id);                                 // once it exists Claude may read it (Ctx::session_for())
+    if s.root != scratch && scratch.is_dir() { out.push_str(&format!(" scratch=\"{}\"", esc(&scratch.to_string_lossy()))); }
     out.push_str("/>");
     out
 }
@@ -1394,6 +1396,10 @@ mod tests {
         // pane closed: the page sends neither q.pane nor q.work
         let line = state_line(&w, &doc, &json!({ "question": "open the editor" }));
         assert_eq!(line, format!("<workspace-state root=\"{}\" kind=\"folder\" pane=\"closed\" files=\"01_mlp.py 02_attn.py notes.md @scratch/scratch.py\"/>", root.display()), "named files first, then source files, then the rest, the scratch file last; no hidden file, no name with a space, no picture");
+        // the reader has a scratch file: where it is, so that Claude can read it
+        put(&work::scratch_dir(&doc.id).join("scratch.py"), "");
+        assert!(state_line(&w, &doc, &json!({})).ends_with(&format!(" scratch=\"{}\"/>", work::scratch_dir(&doc.id).display())));
+        fs::remove_dir_all(work::scratch_dir(&doc.id)).unwrap();
         // pane open, as the page says it
         let line = state_line(&w, &doc, &json!({ "pane": { "open": true, "tab": "term", "file": "02_attn.py" } }));
         assert!(line.contains(" pane=\"open\" tab=\"term\" file=\"02_attn.py\" files="), "{line}");

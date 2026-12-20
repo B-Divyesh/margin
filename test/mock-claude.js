@@ -7,6 +7,8 @@
  * Select it with MARGIN_CLAUDE_CMD="node test/mock-claude.js".
  *
  *   question contains   reply
+ *   correct the table   <rewrite> of the focus block with a table in it; with "in words", without one
+ *   shorter             another <rewrite>, in other words
  *   rewrite, simpl      <rewrite> of the focus block
  *   mean, gloss         <gloss> on the first words of the focus block
  *   draw                <draw> with a small SVG
@@ -73,6 +75,8 @@ function reply(text) {
 	if (q.includes('what went wrong')) return { text: `<note after="${id}"><p>The directory does not exist. <b>List the parent</b> to see what is there.</p></note><run>ls /</run>` };
 	if (q.includes('fail')) return { error: 'mock failure' };
 	if (q.includes('raw')) return { text: 'This reply has no tags at all.' };
+	if (q.includes('correct the table')) return { text: `<rewrite block="${id}">${q.includes('in words') ? 'The table is right as it stands.' : '<table><tr><th>Layer</th><th>Weights</th></tr><tr><td>hidden</td><td><i>A</i><sup>T</sup></td></tr></table>'}</rewrite>` };
+	if (q.includes('shorter')) return { text: `<rewrite block="${id}">Short version: <b>${words.slice(0, 4).join(' ')}</b>.</rewrite>` };
 	if (q.includes('rewrite') || q.includes('simpl')) return { text: `<rewrite block="${id}">Plain version: <b>${words.slice(0, 6).join(' ')}</b> and so on, in simpler words.</rewrite>` };
 	if (q.includes('mean') || q.includes('gloss')) return { text: `<gloss block="${id}" phrase="${words.slice(0, 2).join(' ').replace(/"/g, '')}">a short definition of the term</gloss>` };
 	if (q.includes('draw')) return { text: `<draw after="${id}"><svg viewBox="0 0 320 120" onload="window.__pwned=1"><script>window.__pwned=1</script><rect x="10" y="30" width="110" height="50" fill="none" stroke="currentColor"/><text x="65" y="60" text-anchor="middle" font-size="14" fill="currentColor">input</text><path d="M120 55H200" stroke="var(--mg-accent)" stroke-width="2"/><rect x="200" y="30" width="110" height="50" fill="none" stroke="currentColor"/><text x="255" y="60" text-anchor="middle" font-size="14" fill="currentColor">output</text></svg></draw>` };

@@ -86,7 +86,7 @@ li>.mg-note,dd>.mg-note{margin:8px 0 6px}
 .mg:hover>.mg-x,.mg-cur>.mg-x,.mg:focus-visible>.mg-x,.mg-x:hover,.mg-x:focus-visible{opacity:1}
 .mg-x:hover,.mg-x:focus-visible{border-color:var(--mg-accent)}
 .mg-def>.mg-x{position:static;opacity:1;vertical-align:middle;margin:-6px 0 -5px 1px}
-.mg-orig-btn{float:right;box-sizing:border-box;min-height:24px;margin:.05em 0 0 .8em}
+.mg-orig-btn,.mg-cmp-btn{float:right;box-sizing:border-box;min-height:24px;margin:.05em 0 0 .8em}
 .mg-orig-btn[aria-pressed="true"]{background:var(--mg-accent);color:var(--mg-bg)}
 .mg:focus-visible,.mg-x:focus-visible,.mg-btn:focus-visible,.mg-tick:focus-visible{outline:2px solid var(--mg-accent);outline-offset:2px}
 .mg-off:not(.mg-gloss),.mg-replaced:not(.mg-orig){display:none !important}
@@ -114,6 +114,8 @@ export class DocView {
 	 * @iframe: the <iframe> element.
 	 * @hooks:  {onFocus(block, source), onSelection(text), onScroll(), onKey(event), onRemove(editId),
 	 *           onRun(command), onOpen(path), onPointerMove(x, y), onReady(),
+	 *           onMenu({block, x, y, edit, byKey}): a right click or the menu key on a passage; x, y in the frame,
+	 *           onPress(): the pointer went down in the page, onCompare(blockId), onEdits(): what shows has changed,
 	 *           onPeek(blockId): the reader opened the hidden edits of a passage,
 	 *           onTone(tone, ground): the page was measured as 'light' or 'dark', ground is [r, g, b]}
 	 */
@@ -152,15 +154,20 @@ export class DocView {
 		this.marker = d.createElement('div'); this.marker.id = 'mg-focus'; this.marker.style.opacity = 0; d.documentElement.appendChild(this.marker);
 		this.tickLayer = d.createElement('div'); this.tickLayer.id = 'mg-ticks'; d.documentElement.appendChild(this.tickLayer);      // outside the text flow, like the marker
 		this.measureTone();
-		for (const td of d.querySelectorAll('.stack td:not([data-l])')) {     // the page's own labelling script does not run in the sandbox
-			let i = 0, p = td; while ((p = p.previousElementSibling)) i += p.colSpan;
-			td.dataset.l = td.closest('table').rows[0]?.cells[i]?.textContent || '';
-		}
+		this.#labelCells(d);
 		this.tagBlocks();
 		this.#wire();
 		for (const e of [...edits].sort((a, b) => a.t - b.t)) this.apply(e, { quiet: true });
 		this.refreshFilter();
 		this.hooks.onReady?.();
+	}
+
+	/** #labelCells() - name each cell of a stacked table by its column: the page's own labelling script does not run in the sandbox. */
+	#labelCells(root) {
+		for (const td of root.querySelectorAll('.stack td:not([data-l])')) {
+			let i = 0, p = td; while ((p = p.previousElementSibling)) i += p.colSpan;
+			td.dataset.l = td.closest('table').rows[0]?.cells[i]?.textContent || '';
+		}
 	}
 
 	/** tagBlocks() - find the blocks and give each a data-mg id. Return: the block list. */
@@ -170,33 +177,36 @@ export class DocView {
 		const seen = new Map();
 		let h2 = '', h3 = '';
 		const blocks = [];
-		const add = (el, tag, text) => {
-			text = norm(text);
+		const raised = [];
+		const add = (el, tag, read) => {
+			const text = norm(read());
 			if (!text) return;
 			let id = 'b' + hash(tag + '|' + text.slice(0, 240));
 			const n = (seen.get(id) || 0) + 1; seen.set(id, n);
 			if (n > 1) id += '-' + n;
 			el.dataset.mg = id;
-			blocks.push({ id, el, tag, text, section: [h2, h3].filter(Boolean).join(' › ') });
+			const b = { id, el, tag, text, section: [h2, h3].filter(Boolean).join(' › ') };
+			blocks.push(b);
+			if (el.querySelector('sub, sup')) raised.push([b, read]);
 		};
 		const walk = node => {
 			for (const el of node.children) {
 				if (el.matches(SKIP)) continue;
 				if (el.matches(ATOMIC)) {
 					const tag = el.matches('.code, pre') ? 'code' : el.matches('.eq, math') ? 'formula' : el.matches('table') ? 'table' : 'figure';
-					add(el, tag, el.innerText || el.textContent || '');
+					add(el, tag, () => el.innerText || el.textContent || '');
 					continue;
 				}
 				if (el.matches('dt')) continue;                                   // read together with its dd
 				if (el.matches(TEXTUAL)) {
 					const nested = el.querySelector(`${TEXTUAL}, ${ATOMIC}`);
-					const own = [...el.childNodes].filter(n => n.nodeType === 3 || (n.nodeType === 1 && !n.matches(`ul, ol, dl, ${TEXTUAL}, ${ATOMIC}`))).map(n => n.textContent).join('');
-					if (!nested || norm(own).length >= 3) {
+					const own = () => [...el.childNodes].filter(n => n.nodeType === 3 || (n.nodeType === 1 && !n.matches(`ul, ol, dl, ${TEXTUAL}, ${ATOMIC}`))).map(n => n.textContent).join('');
+					if (!nested || norm(own()).length >= 3) {
 						const tag = el.localName;
 						if (tag === 'h2') { h2 = norm(el.textContent); h3 = ''; }
 						if (tag === 'h3') h3 = norm(el.textContent);
-						const dt = tag === 'dd' && el.previousElementSibling?.matches('dt') ? norm(el.previousElementSibling.textContent) + ': ' : '';
-						add(el, tag, dt + (nested ? own : el.textContent));
+						const dt = () => tag === 'dd' && el.previousElementSibling?.matches('dt') ? norm(el.previousElementSibling.textContent) + ': ' : '';
+						add(el, tag, () => dt() + (nested ? own() : el.textContent));
 					}
 					if (nested) walk(el);
 					continue;
@@ -205,6 +215,19 @@ export class DocView {
 			}
 		};
 		walk(root);
+		// Read as plain text, an exponent and an index vanish: A with a raised T reads "AT". Claude is given "A^T" and
+		// "D_h" instead. The marks are in the page only while these blocks are read again; ids keep the plain text.
+		if (raised.length) {
+			const marks = [];
+			for (const s of root.querySelectorAll('sub, sup')) {
+				const t = norm(s.textContent); if (!t || t[0] === '[' || s.querySelector('a') || s.closest('a')) continue;          // a reference, not an exponent
+				const long = [...t].length > 1;
+				marks.push(d.createTextNode((s.localName === 'sup' ? '^' : '_') + (long ? '{' : ''))); s.prepend(marks.at(-1));
+				if (long) { marks.push(d.createTextNode('}')); s.append(marks.at(-1)); }
+			}
+			for (const [b, read] of raised) b.said = norm(read());
+			for (const m of marks) m.remove();
+		}
 		this.blocks = blocks;
 		this.byId = new Map(blocks.map((b, i) => [b.id, (b.index = i, b)]));
 		return blocks;
@@ -251,7 +274,7 @@ export class DocView {
 	/** calm() - true when the reader asked the system for less motion: scripted scrolls and flights then jump. */
 	calm() { return !!this.win?.matchMedia?.('(prefers-reduced-motion: reduce)').matches; }
 
-	blockList() { return this.blocks.map(({ id, tag, text, section }) => ({ id, tag, text: text.slice(0, 1200), section })); }
+	blockList() { return this.blocks.map(({ id, tag, text, said, section }) => ({ id, tag, text: (said || text).slice(0, 1200), section })); }
 	block(id) { return this.byId.get(id) || null; }
 
 	#wire() {
@@ -265,6 +288,7 @@ export class DocView {
 			if (tick) { e.preventDefault(); this.#peekAt(tick.dataset.block, e.detail === 0); return; }
 			const host = t.closest?.('[data-edit], [data-for]'), editId = host?.dataset.edit || host?.dataset.for;
 			if (t.closest?.('.mg-x')) { e.preventDefault(); this.hooks.onRemove?.(editId); return; }
+			if (t.closest?.('.mg-cmp-btn')) { e.preventDefault(); this.hooks.onCompare?.(this.edits.get(editId)?.target); return; }
 			if (t.closest?.('.mg-orig-btn')) { e.preventDefault(); this.showOriginal(editId); return; }
 			if (t.closest?.('.mg-btn[data-run]')) { e.preventDefault(); this.hooks.onRun?.(t.closest('[data-run]').dataset.run); return; }
 			const g = t.closest?.('.mg-gloss'); if (g && !g.classList.contains('mg-off')) this.toggleGloss(g.dataset.edit);
@@ -285,6 +309,16 @@ export class DocView {
 			const b = this.#blockOf(t);
 			if (b) { this.clicked = { id: b.id, t: Date.now() }; this.setFocus(b.id, 'click', editId ? { edit: editId } : {}); }
 		});
+		// The passage's own menu. A selection, a link, a picture and a field keep the browser's, and so does a right click with Shift.
+		d.addEventListener('contextmenu', e => {
+			const b = this.#blockOf(e.target), key = e.button !== 2;
+			if (!b || e.shiftKey || e.target.closest?.('a[href], img, video, input, select, textarea, .mg-cmp') || !(w.getSelection()?.isCollapsed ?? true) || !this.hooks.onMenu) return;
+			e.preventDefault();
+			const edit = e.target.closest?.('[data-edit], [data-for]'), id = edit?.dataset.edit || edit?.dataset.for || null;
+			this.clicked = { id: b.id, t: Date.now() }; this.setFocus(b.id, 'click', id ? { edit: id } : {});
+			this.hooks.onMenu({ block: b.id, x: e.clientX, y: e.clientY, edit: id, byKey: key });
+		});
+		d.addEventListener('pointerdown', () => this.hooks.onPress?.(), true);
 		// A middle click would open the link in a new tab of Margin's own browser instance: it does what a click does.
 		d.addEventListener('auxclick', e => { const a = e.button === 1 && e.target.closest?.('a[href]'); if (a) { e.preventDefault(); a.click(); } });
 		d.addEventListener('selectionchange', () => {
@@ -328,7 +362,7 @@ export class DocView {
 	#latestRewrite(b) { let el = null; for (const r of this.edits.values()) if (r.edit.tag === 'rewrite' && r.target === b.id && r.el && !r.el.classList.contains('mg-off')) el = r.el; return el; }
 
 	/** rectOf() - bounding box of a block as the reader sees it, in iframe viewport coordinates. */
-	rectOf(id) { const b = this.byId.get(id); return b ? this.#visibleEl(b).getBoundingClientRect() : null; }
+	rectOf(id) { const b = this.byId.get(id); return b ? (this.comparing?.id === id ? this.comparing.card : this.#visibleEl(b)).getBoundingClientRect() : null; }
 
 	/** blockAtY() - the block whose box contains viewport line @y, or the nearest one. */
 	blockAtY(y, x) {
@@ -484,6 +518,64 @@ export class DocView {
 		this.refreshFilter();
 	}
 
+	visibleEl(id) { const b = this.byId.get(id); return b ? this.#visibleEl(b) : null; }
+	visibleText(id) { const c = this.byId.has(id) && this.#copyOf(this.visibleEl(id)); return c ? norm(c.textContent) : ''; }
+	/** hideForCompare() - take a passage out of the page while its comparison, @card, stands there; null puts it back. */
+	hideForCompare(id, card) {
+		this.comparing = id ? { id, card } : null;
+		for (const e of this.dom?.querySelectorAll('.mg-cmp-hide') || []) e.classList.remove('mg-cmp-hide');
+		if (id) for (const e of [this.byId.get(id)?.el, this.visibleEl(id)]) e?.classList.add('mg-cmp-hide');
+	}
+
+	/** #copyOf() - a passage as it reads, without Claude's notes on it, labels, buttons and marks. */
+	#copyOf(el) {
+		const c = el.cloneNode(true);
+		for (const x of c.querySelectorAll('.mg-note, .mg-draw, .mg-scene, .mg-run, .mg-def, .mg-by, .mg-cmp, .mg-btn, .mg-x')) x.remove();
+		for (const g of c.querySelectorAll('.mg-gloss, .mg-phrase')) g.replaceWith(...g.childNodes);
+		for (const x of [c, ...c.querySelectorAll('*')]) {
+			for (const a of ['id', 'data-mg', 'data-edit', 'data-t', 'tabindex']) x.removeAttribute(a);
+			if (/\bmg/.test(x.className)) x.setAttribute('class', String(x.className).split(/\s+/).filter(k => !/^mg(-|$)/.test(k)).join(' '));
+		}
+		c.normalize();
+		return c;
+	}
+
+	/**
+	 * versions() - the states of one passage, oldest first: the author's text, then each rewrite, also one the filter hides.
+	 *
+	 * Return: [{id: edit id, '' for the author's text; t, question; now: it is the one that shows;
+	 * copy(): its rendering, a new element}]. A list item or definition comes in a list of its kind.
+	 */
+	versions(id) {
+		const b = this.byId.get(id); if (!b) return [];
+		const recs = [...this.edits.values()].filter(r => r.target === id && r.edit.tag === 'rewrite' && r.el && !r.writing).sort((x, y) => x.edit.t - y.edit.t);
+		const shown = this.shownRewrite?.get(id) || null;
+		const dress = el => { if (!el.matches('li, dd')) return el; const p = b.el.parentElement.cloneNode(false); p.removeAttribute('id'); p.append(el); return p; };
+		const body = r => {
+			if (b.el.matches('table')) { const w = this.dom.createElement('div'); w.append(...this.#copyOf(r.el).querySelector('div')?.childNodes || []); return w; }
+			const c = this.#copyOf(r.el), s = c.querySelector(':scope > span'); if (s) s.replaceWith(...s.childNodes);
+			return dress(c);
+		};
+		return [{ id: '', t: 0, question: '', now: !shown, copy: () => dress(this.#copyOf(b.el)) }, ...recs.map(r => ({ id: r.edit.id, t: r.edit.t, question: r.edit.question || '', now: r === shown, copy: () => body(r) }))];
+	}
+
+	/**
+	 * choose() - make one version of a passage the one that shows.
+	 * @version: an edit id, or '' for the author's text.
+	 *
+	 * The newest choice or rewrite wins (refreshFilter()), so a rewrite asked for later shows again by itself.
+	 * Return: [{id, patch}], the fields to store with the edits.
+	 */
+	choose(id, version) {
+		const recs = [...this.edits.values()].filter(r => r.target === id && r.edit.tag === 'rewrite');
+		const at = Math.max(Date.now(), ...recs.map(r => Math.max(r.edit.t, r.edit.pick || 0, r.edit.undone || 0) + 1));
+		const out = version ? [{ id: version, patch: { pick: at } }] : recs.map(r => ({ id: r.edit.id, patch: { undone: at } }));
+		for (const { id: e, patch } of out) Object.assign(this.edits.get(e)?.edit || {}, patch);
+		if (version && this.edits.get(version)?.off) this.peek.add(id);
+		this.refreshFilter();
+		return out;
+	}
+
 	/** #peekAt() - show the hidden edits of one passage until the filter changes. @keyboard: the tick was pressed by key. */
 	#peekAt(blockId, keyboard) {
 		this.peek.add(blockId);
@@ -506,6 +598,8 @@ export class DocView {
 		const now = Date.now(), w = this.win;
 		const sel = w.getSelection();
 		if (sel && !sel.isCollapsed) { const b = this.#blockOf(sel.anchorNode?.parentElement); if (b) return { block: b, source: 'selection', confidence: 1, alternatives: [] }; }
+		// Before and after of one passage are open: a question is about that passage.
+		if (this.comparing && this.byId.has(this.comparing.id)) return { block: this.byId.get(this.comparing.id), source: 'click', confidence: 1, alternatives: [] };
 		if (gaze && now - gaze.t < 1500 && gaze.inDoc) {
 			// Each estimate votes once. The block in focus changes only when another is clearly ahead
 			// (lib/vote.js): near a boundary between two blocks one estimate alone flips between them.
@@ -533,10 +627,10 @@ export class DocView {
 	/** context() - what Claude is told about a block: the block, its neighbours, its section, edits near it. */
 	context(id) {
 		const b = this.byId.get(id); if (!b) return null;
-		const slim = x => ({ id: x.id, tag: x.tag, text: x.text });
+		const slim = x => ({ id: x.id, tag: x.tag, text: x.said || x.text });
 		const near = this.blocks.slice(Math.max(0, b.index - 3), b.index + 4).filter(x => x.id !== id);
 		const ids = new Set([id, ...near.map(x => x.id)]);
-		return { block: slim(b), nearby: near.map(slim), position: b.section, edits: [...this.edits.values()].map(r => r.edit).filter(e => ids.has(e.anchor?.block)).sort((a, c) => a.t - c.t) };
+		return { block: slim(b), nearby: near.map(slim), position: b.section, edits: [...this.edits.values()].filter(r => !(r.edit.tag === 'rewrite' && r.old)).map(r => r.edit).filter(e => ids.has(e.anchor?.block)).sort((a, c) => a.t - c.t) };      // of a passage's versions, the one that shows
 	}
 
 	// ------------------------------------------------------------------------------ edits
@@ -580,6 +674,8 @@ export class DocView {
 			const o = d.createElement('button'); o.type = 'button'; o.className = 'mg-btn mg-orig-btn'; o.textContent = 'original';
 			o.title = 'Show the author’s text above this rewrite'; o.setAttribute('aria-pressed', 'false');
 			rec.by.after(o); rec.origBtn = o;
+			const c = d.createElement('button'); c.type = 'button'; c.className = 'mg-btn mg-cmp-btn'; c.textContent = 'compare'; c.title = 'Before and after, side by side, and every earlier version (v)';
+			o.after(c);                                                           // after "original" in the Tab order
 		}
 		const x = d.createElement('button'); x.className = 'mg-x'; x.type = 'button'; x.setAttribute('aria-label', 'Remove this edit'); x.title = 'Remove this edit';      // its cross is drawn by the style sheet: the text of the page stays the text
 		host.appendChild(x);
@@ -614,7 +710,10 @@ export class DocView {
 		const where = this.#resolve(edit.anchor);
 		if (!where && edit.tag !== 'gloss') return null;
 		let el = null, body = null;
-		const tag = edit.tag === 'rewrite' && !where.block.el.matches(TEXTUAL) ? 'note' : edit.tag;      // code and tables are explained, not replaced
+		// A rewrite stands for the block it was written for. When the file has changed and that block is gone, the rewrite
+		// must not take the place of a neighbour: it is shown as a note there. Code and figures are explained, not replaced.
+		const table = !!where?.block.el.matches('table');
+		const tag = edit.tag === 'rewrite' && !(where.block.id === edit.anchor?.block && (table || where.block.el.matches(TEXTUAL))) ? 'note' : edit.tag;
 		const fresh = !!edit.live || restored;                                // written or put back while the reader watches
 		const rec = { edit: { ...edit, tag }, el: null, target: where?.block.id, off: false, old: false, open: fresh, writing: true };
 		// The answer to a question shows where it is written, whatever the filter hides at that moment.
@@ -623,8 +722,8 @@ export class DocView {
 			el = d.createElement('aside'); el.className = 'mg mg-note mg-live' + (tag === 'ask' ? ' mg-ask' : '');
 			body = d.createElement('div');
 		} else if (tag === 'rewrite') {
-			el = where.block.el.cloneNode(false); el.removeAttribute('data-mg'); el.removeAttribute('id'); el.classList.remove('mg-replaced', 'mg-orig', 'mg-flash', 'mg-step', 'mg-at'); el.classList.add('mg', 'mg-rewrite');
-			body = d.createElement('span');
+			el = table ? d.createElement('div') : where.block.el.cloneNode(false); el.removeAttribute('data-mg'); el.removeAttribute('id'); el.classList.remove('mg-replaced', 'mg-orig', 'mg-flash', 'mg-step', 'mg-at'); el.classList.add('mg', 'mg-rewrite');
+			body = d.createElement(table ? 'div' : 'span');
 		} else if (tag === 'draw' || tag === 'scene') {
 			el = d.createElement(tag === 'draw' ? 'figure' : 'div'); el.className = `mg mg-${tag}`;
 			body = d.createElement('div'); body.textContent = tag === 'draw' ? 'drawing …' : 'preparing explainer …';
@@ -670,6 +769,13 @@ export class DocView {
 		if (edit.tag === 'note' || edit.tag === 'ask') {
 			body.innerHTML = cleanHtml(/<\w+[\s>]/.test(content) ? content : `<p>${escapeHtml(content)}</p>`);
 			el.classList.remove('mg-live');
+			return !!norm(body.textContent);
+		}
+		if (edit.tag === 'rewrite' && where.block.el.matches('table')) {
+			body.innerHTML = cleanHtml(/<\w+[\s>]/.test(content) ? content : `<p>${escapeHtml(content)}</p>`);
+			const t = body.querySelector('table');
+			if (t) { t.className = where.block.el.className.replace(/\bmg-\S+/g, '').trim(); this.#labelCells(body); }
+			else { edit.tag = 'note'; el.className = 'mg mg-note'; }              // words about the table: the table stays
 			return !!norm(body.textContent);
 		}
 		if (edit.tag === 'rewrite') { body.innerHTML = cleanHtml(content.replace(/^<p>([\s\S]*)<\/p>$/i, '$1')); return !!norm(body.textContent); }
@@ -790,16 +896,20 @@ export class DocView {
 		const d = this.dom; if (!d) return { total: 0, hidden: 0 };
 		d.documentElement.classList.toggle('mg-hide-all', this.filter.mode === 'none');
 		let hidden = 0;
-		const shownRewrite = new Map();                                       // block id -> latest visible rewrite
+		const shownRewrite = new Map();                                       // block id -> the visible rewrite that was written or chosen last
+		const author = new Map(), rank = r => Math.max(r.edit.t, r.edit.pick || 0);      // author: block id -> when the reader chose the author's text
 		const lost = new Map();                                               // block id -> how many of its edits the filter hides
 		for (const rec of this.edits.values()) {
 			rec.off = isHidden(rec.edit.t, this.filter, now) && !this.peek.has(rec.target);
 			rec.old = false;
 			if (rec.off) { hidden++; if (rec.el && this.byId.has(rec.target)) lost.set(rec.target, (lost.get(rec.target) || 0) + 1); }
-			if (rec.edit.tag === 'rewrite' && rec.el && !rec.off) { const cur = shownRewrite.get(rec.target); if (!cur || cur.edit.t <= rec.edit.t) shownRewrite.set(rec.target, rec); }
+			if (rec.edit.tag === 'rewrite' && rec.el && !rec.off) { const cur = shownRewrite.get(rec.target); if (!cur || rank(cur) <= rank(rec)) shownRewrite.set(rec.target, rec); }
+			if (rec.edit.undone) author.set(rec.target, Math.max(author.get(rec.target) || 0, rec.edit.undone));
 		}
+		for (const [id, at] of author) if (shownRewrite.has(id) && at > rank(shownRewrite.get(id))) shownRewrite.delete(id);      // the reader went back to the author's text
+		this.shownRewrite = shownRewrite;
 		for (const rec of this.edits.values()) {
-			if (rec.edit.tag === 'rewrite' && rec.el && !rec.off && shownRewrite.get(rec.target) !== rec) rec.old = true;      // an older rewrite of the same block
+			if (rec.edit.tag === 'rewrite' && rec.el && !rec.off && shownRewrite.get(rec.target) !== rec) rec.old = true;      // another version of the same block
 			this.#show(rec, now);
 		}
 		for (const b of this.blocks) { const r = shownRewrite.get(b.id); b.el.classList.toggle('mg-replaced', !!r); b.el.classList.toggle('mg-orig', !!r?.original); }
@@ -807,6 +917,7 @@ export class DocView {
 		this.#setTicks(lost);
 		this.#markCurrent();
 		this.#placeMarker();
+		this.hooks.onEdits?.();
 		return { total: this.edits.size, hidden };
 	}
 

@@ -19,6 +19,7 @@ import { geometry, toScreen, toPage, sameScreen } from './geometry.js';
 import { runCalibration } from './screen.js';
 
 const BASE = '/vendor/mediapipe';
+const NOFILES = 'The eye-tracking files were not found. In the Margin source directory run `npm run vendor`, then `scripts/install.sh`.';
 const RATE = { read: 100, boost: 50, idle: 250 };           // ms between processed frames: reading (10/s), calibration and blink gesture (20/s), no face (4/s)
 const CAL_KEY = 'gazecal2', OLD_KEY = 'gazecal', CAL_MAX_AGE = 14 * 864e5;
 const CAPTURE = { low: [320, 240], medium: [640, 480], high: [1280, 720] };
@@ -246,7 +247,7 @@ export async function init(app) {
 			await refreshGeo();
 		} catch (e) {
 			G.source = null; setState('off');
-			const why = e?.name === 'NotAllowedError' ? 'Camera permission was denied.' : e?.name === 'NotFoundError' ? 'No camera was found.' : /fetch|404|import/i.test(String(e)) ? 'The eye-tracking files are not installed (run `npm run vendor`).' : `Eye tracking could not start: ${e?.message || e}`;
+			const why = e?.name === 'NotAllowedError' ? 'Camera permission was denied.' : e?.name === 'NotFoundError' ? 'No camera was found.' : /fetch|404|import/i.test(String(e)) ? NOFILES : `Eye tracking could not start: ${e?.message || e}`;
 			app.toast(why, 6000); return;
 		}
 		G.blink.reset(); G.lastFace = performance.now(); G.sc.reset(); G.ring = []; G.offered = false; G.gaze = null;
@@ -336,6 +337,6 @@ export async function init(app) {
 				if (G.state !== 'off' && G.source instanceof CameraSource) { stop(); start(); }
 			}
 		},
-		onStatus: st => { if (!st.eyes) { TITLE = 'Eye tracking files are not installed. Run `npm run vendor` in the Margin source directory.'; label(); } },
+		onStatus: st => { if (!st.eyes) { TITLE = NOFILES; label(); } },
 	};
 }

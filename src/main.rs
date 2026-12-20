@@ -99,6 +99,27 @@ fn start_server() -> Result<(u16, String), String> {
     Err("the server did not start; see ~/.local/state/margin/server.log".into())
 }
 
+/// stop_server() - ask the recorded server to end.
+/// @wait: how long to wait until its process is gone.
+/// Return: false when no server runs; true also when the wait ran out.
+fn stop_server(wait: Duration) -> bool {
+    let Some(pid) = util::read_json(&server::state_file()).and_then(|v: Value| v["pid"].as_i64()).filter(|_| running().is_some()) else { return false };
+    unsafe { libc::kill(pid as i32, libc::SIGTERM); }
+    let t0 = Instant::now();
+    while t0.elapsed() < wait && unsafe { libc::kill(pid as i32, 0) } == 0 { std::thread::sleep(Duration::from_millis(5)); }
+    true
+}
+
+/// outdated() - is the recorded server from another build, with nothing open that would be lost?
+///
+/// A server outlives its last window by server.lingerMinutes, so after an update the next window
+/// would open on the old program. Such a server is replaced. One with a window open, or with a
+/// command running in a terminal, is left alone: the reader's work is in it.
+fn outdated(port: u16, token: &str) -> bool {
+    let other = util::read_json(&server::state_file()).is_some_and(|v| v["build"] != util::build());
+    other && get(port, token, "/api/pages").is_some_and(|v| v["pages"].as_array().is_some_and(Vec::is_empty) && v["busy"] == false)
+}
+
 /// launch() - open one window per document, or the start page when @files is empty.
 /// @files: names as typed; made absolute here.
 ///
@@ -123,7 +144,11 @@ fn launch(files: &[String]) -> Result<bool, String> {
         }
     }
     if !files.is_empty() && docs.is_empty() { return Ok(false); }           // nothing to show: no server, no window
-    let (port, token) = match running() { Some(r) => r, None => start_server()? };
+    let (port, token) = match running() {
+        Some((p, t)) if outdated(p, &t) => { stop_server(Duration::from_secs(3)); start_server()? }
+        Some(r) => r,
+        None => start_server()?,
+    };
     let print_only = std::env::var_os("MARGIN_NO_BROWSER").is_some();
     let known = get(port, &token, "/api/pages").and_then(|v| v["pages"].as_array().cloned());
     if known.is_none() { eprintln!("margin: the running server is an earlier version; its window opens as before. `margin stop` ends it, and the next `margin FILE` starts the current one."); }
@@ -163,6 +188,9 @@ fn status() {
             Some(n) => say(format_args!("pages:    {n} connected")),
             None => say(format_args!("pages:    not known: the server is an earlier version; `margin stop`, then open again")),
         }
+        if util::read_json(&server::state_file()).is_some_and(|v| v["build"].is_string() && v["build"] != util::build()) {
+            say(format_args!("build:    the server is from another build; it is replaced once its windows are closed and a new one opens"));
+        }
     }
     let expected = shell::expected_class();
     match &expected {
@@ -187,6 +215,7 @@ fn status() {
 }
 
 fn main() {
+    util::exe_dir();                                                          // while the name still leads to this program
     let args: Vec<String> = std::env::args().skip(1).collect();
     let r: Result<bool, String> = match args.first().map(String::as_str) {
         Some("--version" | "-V") => { say(format_args!("margin {}", env!("CARGO_PKG_VERSION"))); Ok(true) }
@@ -198,10 +227,7 @@ fn main() {
                 .or_else(|| util::config()["port"].as_u64().map(|p| p as u16)).unwrap_or(DEFAULT_PORT);
             if let Some((p, _)) = running() { Err(format!("a server is already running on port {p}")) } else { server::run(port).map(|_| true) }
         }
-        Some("stop") => match util::read_json(&server::state_file()).and_then(|v: Value| v["pid"].as_i64()) {
-            Some(pid) if running().is_some() => { unsafe { libc::kill(pid as i32, libc::SIGTERM); } say(format_args!("stopped")); Ok(true) }
-            _ => { say(format_args!("not running")); Ok(true) }
-        },
+        Some("stop") => { say(format_args!("{}", if stop_server(Duration::from_secs(3)) { "stopped" } else { "not running" })); Ok(true) }
         Some("status") => { status(); Ok(true) }
         _ => {
             // Everything after "--" is a file name, whatever it starts with.

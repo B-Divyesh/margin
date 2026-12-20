@@ -10,6 +10,24 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// exe_dir() - the directory this program was started from, links resolved.
+///
+/// Read once, by main() at the start. Later it can be wrong: when the file is replaced by a new
+/// build, Linux reports the running program as "PATH (deleted)", and nothing is found beside that.
+pub fn exe_dir() -> Option<&'static Path> {
+    static D: OnceLock<Option<PathBuf>> = OnceLock::new();
+    D.get_or_init(|| std::env::current_exe().and_then(fs::canonicalize).ok()?.parent().map(Path::to_path_buf)).as_deref()
+}
+
+/// build() - names the file this process runs: device, inode, size and time of change.
+///
+/// The server records it, so a launcher from another build can tell. The link in /proc leads to
+/// the file itself, also after its name was given to another one.
+pub fn build() -> String {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata("/proc/self/exe").map(|m| format!("{:x}-{:x}-{:x}-{:x}", m.dev(), m.ino(), m.size(), m.mtime_nsec() + m.mtime() * 1_000_000_000)).unwrap_or_default()
+}
+
 pub struct Dirs {
     pub data: PathBuf,
     pub state: PathBuf,

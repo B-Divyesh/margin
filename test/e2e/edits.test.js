@@ -778,3 +778,50 @@ test('with "reduce motion" set, the view jumps instead of gliding, the pointer a
 		await r.page.close();
 	}
 });
+
+test('a rewrite of a table stands in its place; words about a table are a note and the table stays', async () => {
+	const r = await open('sample.html'), T = 'main table[data-mg]';
+	const look = () => r.doc(sel => {
+		const t = document.querySelector(sel), w = document.querySelector('.mg-rewrite'), seen = e => !!e && e.getClientRects().length > 0;
+		return { author: seen(t), table: seen(w?.querySelector('table')), cells: [...(w?.querySelectorAll('td, th') || [])].map(c => c.textContent), raised: !!w?.querySelector('sup'), label: w?.querySelector('.mg-by')?.textContent.replace(/ · .*/, ''), notes: document.querySelectorAll('.mg-note').length, nested: !!w?.closest('table') };
+	}, T);
+	await r.click(T); await r.ask('please correct the table');
+	assert.deepEqual(await look(), { author: false, table: true, cells: ['Layer', 'Weights', 'hidden', 'AT'], raised: true, label: 'Claude rewrote', notes: 0, nested: false });
+	await r.click('.mg-rewrite > .mg-orig-btn');
+	assert.deepEqual(await look().then(s => [s.author, s.table]), [true, true], 'the original shows on demand');
+	await r.reload();
+	assert.deepEqual(await look().then(s => [s.author, s.table, s.label]), [false, true, 'Claude rewrote'], 'and it is the same after a reload');
+	await r.click('.mg-rewrite'); await r.click('.mg-rewrite > .mg-x');
+	await r.frame().waitForFunction(() => !document.querySelector('.mg-rewrite'));
+	assert.equal((await look()).author, true, 'removed: the author\'s table is back');
+
+	await r.click(T); await r.ask('correct the table, in words');
+	assert.deepEqual(await look().then(s => [s.author, s.table, s.notes]), [true, false, 1], 'no table in the answer: nothing is replaced');
+	assert.equal(r.stored().at(-1).tag, 'note');
+});
+
+test('a rewrite whose passage has changed in the file becomes a note and takes no other passage\'s place', async () => {
+	const r = await open('sample.html');
+	await r.click(P, 2); await r.ask('rewrite this simpler');
+	const begins = await r.doc(() => document.querySelector('.mg-replaced').firstChild.data.trimStart().slice(0, 14));
+	const s0 = await r.doc(() => [...document.querySelectorAll('.mg-replaced')].length);
+	assert.equal(s0, 1);
+	const file = path.join(server.dir, `${seq}-sample.html`), text = fs.readFileSync(file, 'utf8');
+	assert.equal(text.split(begins).length, 2, `"${begins}" is in the file once`);
+	fs.writeFileSync(file, text.replace(begins, 'Changed by the author. ' + begins));
+	await r.reload();
+	const s = await r.doc(() => ({ hidden: document.querySelectorAll('.mg-replaced').length, rewrites: document.querySelectorAll('.mg-rewrite').length, notes: [...document.querySelectorAll('.mg-note .mg-body')].map(n => n.textContent.slice(0, 13)), paragraphs: [...document.querySelectorAll('main p[data-mg]')].filter(p => !p.getClientRects().length).length }));
+	assert.deepEqual(s, { hidden: 0, rewrites: 0, notes: ['Plain version'], paragraphs: 0 }, 'every paragraph of the file shows');
+});
+
+test('Claude is given exponents and indices as ^ and _, and the page is left as it was', async () => {
+	const file = path.join(server.dir, `${++seq}-math.html`);
+	fs.writeFileSync(file, '<!doctype html><title>M</title><main><h2>1. M</h2><p>The scores Q K<sup>T</sup> are divided by D<sub>h</sub>, and π<sub>ref</sub> is fixed<sup>[1]</sup>.</p><table><tr><td>A<sup>T</sup></td><td>2<sup>10</sup></td></tr></table><p>Plain words.</p></main>');
+	const r = await equip(await Reader.open(browser, server, file)); opened.push(r);
+	const blocks = () => { try { return fs.readFileSync(path.join(server.dir, 'data/docs', r.docId, 'blocks.txt'), 'utf8'); } catch { return ''; } };
+	for (let i = 0; i < 50 && !blocks(); i++) await sleep(40);
+	assert.match(blocks(), /The scores Q K\^T are divided by D_h, and π_\{ref\} is fixed\[1\]\./);
+	assert.match(blocks(), /A\^T\s+2\^\{10\}/);
+	assert.equal(await r.doc(() => document.querySelector('main p').textContent), 'The scores Q KT are divided by Dh, and πref is fixed[1].');
+	assert.equal(await r.doc(() => document.querySelector('main p sup').childNodes.length), 1, 'no mark is left in the page');
+});

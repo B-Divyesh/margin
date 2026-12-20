@@ -149,7 +149,7 @@ impl Ctx {
         let mut sessions = self.sessions.lock().unwrap();
         let old = sessions.get(&doc.id).cloned();
         let cfg = SessionCfg {
-            add_dirs: { let mut v = vec![doc.dir.clone(), store::doc_dir(&doc.id)]; v.retain(|d| *d != cwd); v.dedup(); v },
+            add_dirs: { let mut v = vec![doc.dir.clone(), store::doc_dir(&doc.id)]; let w = crate::work::scratch_dir(&doc.id); if w.is_dir() { v.push(w); } v.retain(|d| *d != cwd); v.dedup(); v },
             system_prompt: prompt::SYSTEM_PROMPT.to_string(),
             model: model.map(String::from).or_else(|| old.as_ref().map(|s| s.cfg.model.clone())).unwrap_or_default(),
             effort: effort.map(String::from).or_else(|| old.as_ref().map(|s| s.cfg.effort.clone())).unwrap_or_default(),
@@ -234,11 +234,9 @@ pub fn eyes_dir() -> Option<PathBuf> {
     let mut c: Vec<PathBuf> = Vec::new();
     if let Some(d) = std::env::var_os("MARGIN_EYES_DIR") { c.push(d.into()); }
     c.push(dirs().data.join("eyes"));
-    if let Ok(exe) = std::env::current_exe().and_then(fs::canonicalize) {
-        if let Some(bin) = exe.parent() {
-            c.push(bin.join("../share/margin/eyes"));
-            c.push(bin.join("../../web/vendor/mediapipe"));                    // running from target/release inside the repository
-        }
+    if let Some(bin) = crate::util::exe_dir() {
+        c.push(bin.join("../share/margin/eyes"));
+        c.push(bin.join("../../web/vendor/mediapipe"));                        // running from target/release inside the repository
     }
     c.into_iter().find(|d| d.join("face_landmarker.task").is_file() && d.join("vision_bundle.mjs").is_file())
 }
@@ -246,7 +244,7 @@ pub fn eyes_dir() -> Option<PathBuf> {
 fn static_file(ctx: &Ctx, req: &Request) -> Response {
     let path = if req.path == "/" { "/index.html" } else { req.path.as_str() };
     if let Some(rest) = path.strip_prefix("/vendor/mediapipe/") {
-        let Some(dir) = eyes_dir() else { return Response::text(404, "eye tracking files are not installed") };
+        let Some(dir) = eyes_dir() else { return Response::text(404, "the eye-tracking files were not found") };
         let file = dir.join(rest);
         if !inside(&dir, &file) { return Response::text(404, "not found"); }
         return send_file(&file, &[("Cache-Control", "public, max-age=604800, immutable")]);      // cacheable, so the browser keeps the compiled WebAssembly
@@ -349,7 +347,7 @@ fn route(ctx: &Arc<Ctx>, req: Request) -> Result<Response, Response> {
         ("GET", ["api", "pages"]) => {
             let ids: Vec<String> = ctx.pages.lock().unwrap().open.values().cloned().collect();
             let pages: Vec<Value> = ids.iter().map(|id| match store::get_doc(id) { Some(d) => json!({ "doc": d.id, "path": d.path, "title": d.title }), None => json!({ "doc": null }) }).collect();
-            Response::json(200, &json!({ "pages": pages }))
+            Response::json(200, &json!({ "pages": pages, "busy": ctx.work.busy() }))
         }
         ("GET", ["api", "events"]) => events(ctx, String::new()),
         ("GET", ["margin"]) => Response::empty(302).header("Location", &page_address(&req)).header("Cache-Control", "no-store"),
@@ -500,7 +498,7 @@ pub fn run(port: u16) -> Result<(), String> {
         work: work::Work::default(),
     });
     let record = state_file();
-    write_atomic(&record, json!({ "port": port, "token": token, "pid": std::process::id(), "started": now_ms(), "version": env!("CARGO_PKG_VERSION") }).to_string().as_bytes()).map_err(|e| e.to_string())?;
+    write_atomic(&record, json!({ "port": port, "token": token, "pid": std::process::id(), "started": now_ms(), "version": env!("CARGO_PKG_VERSION"), "build": crate::util::build() }).to_string().as_bytes()).map_err(|e| e.to_string())?;
 
     let mut fds = [0i32; 2];
     unsafe {

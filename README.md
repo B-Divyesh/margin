@@ -14,7 +14,7 @@ it does, how it is built, how to run it, and what was measured.
   only what it wrote in the last N minutes, hours, days, weeks or months.
 - Answers come from the Claude account already signed into Claude Code on this machine. Margin
   holds no Claude API key.
-- One 2.27 MB binary serves the whole interface. Idle it uses 6.1 MB of memory.
+- One 2.29 MB binary serves the whole interface. Idle it uses 6.1 MB of memory.
 
 ## Map
 
@@ -100,9 +100,14 @@ gets one line and exit status 1; the other arguments are still opened.
 
 Five windows can be open at a time; the reason is in section 11.
 
-A server started by an earlier version of the program keeps running until `margin stop`. The
-launcher notices it (that server has no page list), opens the window at the address that
-server answers, and prints how to replace it. `margin status` then prints `pages: not known`.
+A server outlives its last window (section 1.3), and can therefore be from an older build than
+the command. `margin FILE` replaces such a server first, unless a window is open or a terminal
+runs a command; it is then left alone, and `margin status` prints a `build:` line. The test is
+the program file itself: the server records its device, inode, size and time of change.
+
+A server from before this record existed, without a page list, keeps running until
+`margin stop`. The launcher opens the window at the address that server answers, and prints how
+to replace it. `margin status` then prints `pages: not known`.
 
 ### 1.2 The window
 
@@ -334,7 +339,7 @@ Edit
 | Edit | Effect |
 |------|--------|
 | note | New text after a block. |
-| rewrite | A clearer version of a block. The original is kept and shown struck through on demand. |
+| rewrite | A clearer version of a paragraph, list item, heading or table. The original is kept and shown struck through on demand. Code and figures are not replaced: there it is shown as a note. |
 | gloss | A phrase is underlined; its meaning appears beside it. |
 | draw | An inline SVG figure after a block. |
 | scene | An animated explainer after a block (section 5). |
@@ -405,7 +410,7 @@ Super: a tiling window manager owns it.
 | `Enter` | In the ask box: ask |
 | `Shift+Enter` | In the ask box: ask for a deeper answer |
 | `Up` | In the ask box: earlier questions |
-| `Esc` | Leave a box; then stop the pointer, the answer, a walk, the voice |
+| `Esc` | Leave a box or a comparison; then stop the pointer, the answer, a walk, the voice |
 | `hold Space` | Talk; release to ask (needs a speech key) |
 | `Space`, `PageDown` | Page down |
 | `Shift+Space`, `PageUp`, `b` | Page up |
@@ -420,6 +425,9 @@ Super: a tiling window manager owns it.
 | `N` | Go to the edit before |
 | `x` | Remove the edit at the marked passage |
 | `u` | Undo the last removal |
+| `v` | Compare the versions of the marked passage, before and after |
+| `Right` | In a comparison: the next change |
+| `Left` | In a comparison: the change before |
 | `a` | Read answers aloud: on or off |
 | `e` | Eye tracking: on or off |
 | `c` | Calibrate the eye tracking (while it is on) |
@@ -511,7 +519,7 @@ Scripted smooth scrolling is replaced by a jump when the system asks for reduced
 | Edit | Mark besides the colour | Label | Controls |
 |------|-------------------------|-------|----------|
 | note | rule on the left, tinted ground | `Claude · 10:47` | `×` |
-| rewrite | rule on the left, tinted ground | `Claude rewrote · 10:47` | `original`, `×` |
+| rewrite | rule on the left, tinted ground | `Claude rewrote · 10:47` | `original`, `compare`, `×` |
 | gloss | dotted underline; the words keep the author's colour | none: the meaning follows the words | the phrase is a button; `×` after the open meaning |
 | draw, scene | rule on the left, tinted ground | `Claude · 10:47`, on a line of its own | `×` |
 | command (section 7.5) | rule on the left, tinted ground | `Claude · 10:47` | `Put in terminal`, `×` |
@@ -531,7 +539,14 @@ Gloss
 
 original
 : A button on every rewrite. It shows the author's block, struck through, above the rewrite,
-  and hides it again. The state belongs to the edit and is not stored.
+  and hides it again. The state belongs to the edit and is not stored. A document narrower than
+  600 px has `compare` alone.
+
+compare
+: A button on every rewrite. It opens the versions of the block side by side (section 2.10).
+
+A rewrite belongs to the text it was written for. When the file has changed since, so that the
+block no longer exists, the rewrite is shown as a note at the old place and hides nothing.
 
 A note on a list item stands inside the item, so the list keeps its shape. A rewrite hides the
 item it replaces; while one shows, the notes of the item stand inside the rewrite.
@@ -630,6 +645,70 @@ piece of text in every kind of edit is computed from the painted colours and is 
 
 Warning: a page whose background is a picture or a gradient cannot be measured. It is judged by
 the colour of its text: light text means a dark page.
+
+### 2.10 Versions of a passage
+
+**Key points**
+
+- Every rewrite of a block is a version and is kept. Version 0 is the author's text.
+- A right click on a block lists its versions; a click on one shows it in the document.
+- `compare` renders two versions of the block side by side and marks the words that differ.
+
+    right click on a block
+    ┌─────────────────────────────────────────┐
+    │   Compare before and after            v │
+    │ ○ Author's text                         │
+    │ ○ Claude · 10:47  "make it simpler"     │
+    │ ● Claude · 10:52  "and shorter"         │   ● the version the document shows
+    │ ─────────────────────────────────────── │
+    │   Ask about this                      / │
+    │   Ask for another version               │
+    │   Copy the text                         │
+    │ ─────────────────────────────────────── │
+    │   Remove this edit                    x │
+    └─────────────────────────────────────────┘
+
+The menu key opens the same menu on the block that holds the keyboard. A selection, a link, a
+picture and a field keep the browser's menu; so does any place with `Shift` held.
+
+The comparison stands in the place of the block:
+
+    ┌ ‹  Change 2 of 2 · 3 out, 1 in · "and shorter"                 ›  [Close] ┐
+    │ BEFORE [Claude · 10:47 v] [Show this version] │ AFTER [Claude · 10:52 v]  │
+    │ the block, the words taken out struck         │ the block, the new words  │
+    │ through on a red ground                       │ underlined on a green one │
+    └───────────────────────────────────────────────┴───────────────────────────┘
+
+| Control | Effect |
+|---------|--------|
+| `‹` `›`, `Left` `Right` | The change before, the next change: each version against the one before it. |
+| The two lists | Put any version on either side. |
+| `Show this version` | Make that version the one the document shows. |
+| `Close`, `Esc`, `v` | Back to the document. |
+
+Both sides use the document's own style, so a table is compared as a table and a formula as a
+formula. Below 560 px the two sides are stacked. While the comparison is open a question is
+about its block, and a rewrite that arrives is compared at once.
+
+Difference
+: The two texts are cut into words, numbers and signs; the longest common subsequence is kept
+  and the rest is marked (`web/lib/diff.js`). A word in an exponent or an index is not the same
+  word as at full size. Other changes of type, such as italics, show in the rendering and are
+  not marked. A kept piece of one or two letters between two changes is marked with them. When
+  fewer than 20 % of the words are common, nothing is marked and the title says
+  "rewritten throughout".
+
+Choice
+: The version that shows is the one written or chosen last. A choice is a field of the stored
+  edit: `pick` (ms) on the rewrite that was chosen, `undone` (ms) on the rewrites of the block
+  when the author's text was chosen. Nothing is deleted. A rewrite asked for after a choice is
+  newer and shows. Claude is told only of the version that shows.
+
+Source files: `web/versions.js` (menu, comparison), `web/lib/diff.js` (words that differ),
+`web/doc.js` (`versions()`, `choose()`).
+
+Note: The versions are Claude's rewrites. A change made to the file itself, by an editor, is not
+a version: Margin keeps no copy of the file.
 
 ## 3. Hiding edits
 
@@ -1567,7 +1646,8 @@ mode
   scratch directory, `<data>/work/<document>/`, with one file: `scratch.py`, `scratch.js`,
   `scratch.rs` or `scratch.sh`, chosen by counting language words in the document's text. The
   **Try this code** button adds the code block in focus to that file; the terminal offers the
-  command that runs it.
+  command that runs it. Once the file exists, Claude is told its directory with every question
+  and may read it.
 
 Note: the keyword guess is replaced by Claude's reading when a map is made (7.3). The chip
 then says "Claude read it as spec".
@@ -2472,11 +2552,11 @@ All numbers are from one laptop (Intel i7-8550U, 8 GB, Linux). `scripts/measure.
 
 ### 9.1 Size and start-up (program output)
 
-    binary size:        2272648 bytes
-    web UI embedded:    915139 bytes of source, gzip-compressed inside the binary
-    process start:      1.92 ms (median of 20 runs of --version)
-    server listening:   6.65 ms after exec (median of 5)
-    server idle memory: 6100 kB resident, 4 threads
+    binary size:        2285560 bytes
+    web UI embedded:    942109 bytes of source, gzip-compressed inside the binary
+    process start:      2.11 ms (median of 20 runs of --version)
+    server listening:   8.00 ms after exec (median of 5)
+    server idle memory: 6108 kB resident, 4 threads
 
 The time to listening varied between 2.4 and 8.8 ms over four runs of the script on this day.
 
@@ -2620,16 +2700,17 @@ model for a prompt of the same kind (the script's header gives the two measureme
                                           #   document triage, index, links, credential hiding, typed paths, editor
                                           #   excerpt, plugin commands, prompts, coach filter and ceilings, window
                                           #   class, browser arguments, profile, recording storage
-    node --test test/unit/                # 112 tests: time filter, placement, scenes, marks, contrast, fuzzy match,
+    node --test test/unit/                # 116 tests: time filter, word differences, placement, scenes, marks, contrast, fuzzy match,
                                           #   highlighter, coach policy, gaze (simulator, model, learning, scroll
                                           #   rules, recording and evaluator), focus vote
-    node --test --test-concurrency=1 test/e2e/     # 186 browser, launcher and protocol tests
+    node --test --test-concurrency=1 test/e2e/     # 196 browser, launcher and protocol tests
     MARGIN_E2E_LIVE=1 node --test test/e2e/live.test.js    # 4 tests against the real services
 
 | File | Tests | Subject |
 |------|-------|---------|
 | `test/e2e/core.test.js` | 13 | open, ask, the six kinds of edit, hiding by time, security headers |
-| `test/e2e/edits.test.js` | 18 | marks and labels, gloss as a button, original of a rewrite, notes on a rewritten list item, remove and undo, an edit still being written, ticks, next edit, a folded part of the page, palette and contrast on three pages, pages with a gradient or colours in oklch, reduced motion |
+| `test/e2e/edits.test.js` | 21 | marks and labels, gloss as a button, original of a rewrite, notes on a rewritten list item, remove and undo, an edit still being written, ticks, next edit, a folded part of the page, palette and contrast on three pages, pages with a gradient or colours in oklch, reduced motion |
+| `test/e2e/versions.test.js` | 6 | the menu of a passage by mouse and key, every version listed and shown, before and after with the changed words, a table, a narrow window, versions that come and go |
 | `test/e2e/voice.test.js` | 8 | audio on and off, hold Space to talk |
 | `test/e2e/draw.test.js` | 5 | pointer, caption placement, animated scenes |
 | `test/e2e/work.test.js` | 30 | triage, code links, moved code, drafts, undo, files changed on disk, what Claude is told, pane widths 409 and 280 px, keys, terminal, failed command, ask-line chips, machine, plugins and their commands, flow card, correcting kind and project, pane memory, lesson |
@@ -2638,7 +2719,7 @@ model for a prompt of the same kind (the script's header gives the two measureme
 | `test/unit/coach.test.js` | 20 | the policy against a scripted clock (the 34 checks of the design research and a count of them), attention, places, line difference, proposals |
 | `test/e2e/coachapi.test.js` | 21 | no browser: workspace tags, the path check, coach turns, ceilings, stopping, settings files, the log, the passage lookup, `--setting-sources`. Two more tests in the file call the real service and are skipped unless `MARGIN_E2E_LIVE=1`; they have not been run. |
 | `test/e2e/ux.test.js` | 30 | the bar at tile sizes, ask line, keys and the `?` sheet, line editing, palettes, start screen, typed paths and refusals, Workspace placement, reading position, colour scheme |
-| `test/e2e/launch.test.js` | 14 | the `margin` command: own profile and arguments, already open, several files, the page limit, shared profile, a server of an earlier version, status, stop; the install script in a home of its own |
+| `test/e2e/launch.test.js` | 15 | the `margin` command: own profile and arguments, already open, several files, the page limit, shared profile, a server of an earlier version, an update under a running server, status, stop; the install script in a home of its own |
 | `test/e2e/shell.test.js` | 7 | camera and microphone allowed in advance for one address, lifetime of the server, web links, one window of another program |
 
 The browser tests drive the built binary with real mouse and key events. Claude is replaced by
