@@ -18,9 +18,6 @@ before(async () => {
 	server = await startServer({ env: { MARGIN_MISTRAL_URL: mistral.url, MISTRAL_API_KEY: 'test-key-0123456789' } });
 	browser = await startBrowser();
 	r = await Reader.open(browser, server, path.join(FIXTURES, 'sample.html'));
-	// These tests watch the pointer fly and explainers start by themselves. The test browser is started with a
-	// switch that reports "reduce motion" (harness.js), and the pointer and the explainers honour that.
-	await r.page.emulateMediaFeatures([{ name: 'prefers-reduced-motion', value: 'no-preference' }]);
 	await r.ev(() => window.__margin.statusReady);
 });
 after(async () => { await browser?.close(); await server?.stop(); await mistral?.stop(); });

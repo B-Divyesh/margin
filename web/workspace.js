@@ -435,8 +435,10 @@ export async function init(app) {
 		const cur = all.findIndex(s => ls.some(l => s.file === l.file && s.start <= l.end && s.end >= l.start));
 		for (const b of document.querySelectorAll('.flow-step')) b.classList.toggle('on', +b.dataset.i === cur);
 		const t = card.querySelector('.flow-title'); if (!t) return;
-		const away = card.classList.contains('tab');
-		t.textContent = away && cur >= 0 ? `Flow ${cur + 1}/${all.length}` : `Flow, ${all.length} step${all.length === 1 ? '' : 's'}`;
+		const away = card.classList.contains('tab'), text = away && cur >= 0 ? `Flow ${cur + 1}/${all.length}` : `Flow, ${all.length} step${all.length === 1 ? '' : 's'}`;
+		// The tab is placed by its width (placeFlow()): another text is another width, so the tab is placed again.
+		// Without that a tab that grew, "Flow 2/3" to "Flow, 3 steps", stood over the right edge of the window.
+		if (t.textContent !== text) { t.textContent = text; if (away) placeFlow(); }
 		t.title = `${W.flow.title || 'The main path this document is about'}. ${away ? 'Click to show the steps (f).' : 'A step shows its code in the Workspace.'}`;
 	}
 	/**

@@ -99,16 +99,39 @@ export async function startMistral(o = {}) {
  * startBrowser() - launch a headless browser.
  * @o: {video: .y4m or .mjpeg file for the fake camera, audio: .wav file for the fake
  *      microphone, width, height, headful}
+ *
+ * Every page of it reports "no preference" for reduced motion, as a reader's desktop does unless it is set
+ * otherwise: the smooth scroll and the pointer's flight are what a reader sees, so they are what the tests
+ * exercise. A test of the calm paths asks for "reduce" itself (page.emulateMediaFeatures). The value is set
+ * per page (motion()): the switch for the whole browser, --force-prefers-reduced-motion=0, made every page
+ * report "reduce" in this browser.
  */
 export async function startBrowser(o = {}) {
 	const exe = browserPath();
 	if (!exe) throw new Error('No Chromium-based browser found. Set MARGIN_BROWSER.');
-	const args = ['--no-first-run', '--disable-extensions', '--mute-audio', '--autoplay-policy=no-user-gesture-required', '--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream', '--force-prefers-reduced-motion=0', '--disable-features=Translate,BraveRewards', `--window-size=${o.width || 1280},${o.height || 800}`];
+	const args = ['--no-first-run', '--disable-extensions', '--mute-audio', '--autoplay-policy=no-user-gesture-required', '--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream', '--disable-features=Translate,BraveRewards', `--window-size=${o.width || 1280},${o.height || 800}`];
 	if (o.video) args.push('--use-file-for-fake-video-capture=' + o.video);
 	if (o.audio) args.push('--use-file-for-fake-audio-capture=' + o.audio);
 	if (o.args) args.push(...o.args);
 	const browser = await puppeteer.launch({ executablePath: exe, headless: o.headful ? false : 'new', args, defaultViewport: { width: o.width || 1280, height: o.height || 800 } });
+	const newPage = browser.newPage.bind(browser);
+	browser.newPage = async (...a) => motion(await newPage(...a));
 	return browser;
+}
+
+/**
+ * motion() - make @page report "no preference" for reduced motion unless a test says otherwise.
+ *
+ * emulateMediaFeatures() replaces the whole list each time it is called. So that a test which sets only the
+ * colour scheme does not fall back to what the machine of the day reports, the default is added to every call
+ * that does not name the feature.
+ * Return: the page.
+ */
+async function motion(page) {
+	const emulate = page.emulateMediaFeatures.bind(page);
+	page.emulateMediaFeatures = (features = []) => emulate(features.some(f => f.name === 'prefers-reduced-motion') ? features : [...features, { name: 'prefers-reduced-motion', value: 'no-preference' }]);
+	await page.emulateMediaFeatures([]);
+	return page;
 }
 
 /**

@@ -27,6 +27,8 @@ const inDoc = () => r.ev(() => document.activeElement === document.getElementByI
 const size = async (w, h, page = r.page) => { await page.setViewport({ width: w, height: h }); await page.evaluate(() => new Promise(f => requestAnimationFrame(() => requestAnimationFrame(f)))); await sleep(120); };
 const chord = async (mods, key, page = r.page) => { for (const m of mods) await page.keyboard.down(m); await page.keyboard.press(key); for (const m of [...mods].reverse()) await page.keyboard.up(m); };
 const scrollY = () => r.doc(() => window.scrollY);
+/** soon() - wait, at most @ms, until @fn gives something true: for what glides into place (a scroll, the mark at the passage). */
+const soon = async (fn, ms = 1500) => { for (const t0 = Date.now(); ;) { const v = await fn(); if (v || Date.now() - t0 > ms) return v; await sleep(30); } };
 const forbidden = [];
 /**
  * errors() - what went wrong in the page. Left out: the browser's own console line for a
@@ -404,7 +406,8 @@ test('Space, Shift+Space, b and the page keys page the document; Space with Ctrl
 	// without a speech key there is nothing to hold Space for: it pages at once and repeats
 	await r.page.keyboard.down('Space');
 	await sleep(40);
-	assert.ok(await scrollY() >= page - 1, 'the page turned on the press, not on the release');
+	assert.ok(await scrollY() > 0, 'the page starts to turn on the press');
+	assert.ok(await soon(async () => await scrollY() >= page - 1), 'and turns all the way while the key is still down: not on the release');
 	await r.page.keyboard.up('Space');
 	await r.settle();
 	assert.equal(await r.page.$eval('#ask-status', e => e.textContent), '', 'and nothing is said about talking');
@@ -426,7 +429,7 @@ test('reduced motion: the page keys jump; otherwise they glide', async () => {
 	assert.equal(await r.ev(() => window.__margin.calm()), true);
 	await r.page.keyboard.press('PageDown');
 	assert.ok(Math.abs(await scrollY() - page) <= 1, 'the whole page at once');
-	await r.page.emulateMediaFeatures([{ name: 'prefers-reduced-motion', value: 'no-preference' }]);
+	await r.page.emulateMediaFeatures([]);                   // as every page of the test browser: no preference
 	assert.equal(await r.ev(() => window.__margin.calm()), false);
 	const seen = r.doc(target => new Promise(done => { const ys = []; const tick = () => { ys.push(Math.round(scrollY)); if (ys.length < 90 && Math.abs(scrollY - target) > 1) requestAnimationFrame(tick); else done(ys); }; requestAnimationFrame(tick); }), 2 * page);
 	await r.page.keyboard.press('PageDown');
@@ -434,7 +437,6 @@ test('reduced motion: the page keys jump; otherwise they glide', async () => {
 	assert.ok(ys.filter(y => y > page + 1 && y < 2 * page - 1).length >= 3, `the page glides: ${ys.slice(0, 12)}`);
 	await r.settle();
 	assert.ok(Math.abs(await scrollY() - 2 * page) <= 1);
-	await r.page.emulateMediaFeatures([{ name: 'prefers-reduced-motion', value: 'reduce' }]);
 	await r.doc(() => window.scrollTo(0, 0));
 });
 
@@ -446,7 +448,8 @@ test('j and k move the mark; n and N go to Claude\'s edits; x removes the one at
 	const i = ids.indexOf(clicked.id);
 	await r.page.keyboard.press('j');
 	assert.equal(await mark(), ids[i + 1], 'j: the next passage');
-	const bar = await r.doc(id => { const m = document.getElementById('mg-focus').getBoundingClientRect(), b = document.querySelector(`[data-mg="${id}"]`).getBoundingClientRect(); return Math.abs(m.top - b.top) < 2 && getComputedStyle(document.getElementById('mg-focus')).opacity !== '0'; }, ids[i + 1]);
+	// the marker glides to the passage (0.18 s)
+	const bar = await soon(() => r.doc(id => { const m = document.getElementById('mg-focus').getBoundingClientRect(), b = document.querySelector(`[data-mg="${id}"]`).getBoundingClientRect(); return Math.abs(m.top - b.top) < 2 && getComputedStyle(document.getElementById('mg-focus')).opacity !== '0'; }, ids[i + 1]));
 	assert.ok(bar, 'the focus marker moved with it');
 	await r.page.keyboard.press('j'); await r.page.keyboard.press('j');
 	assert.equal(await mark(), ids[i + 3]);
@@ -914,7 +917,7 @@ test('Settings has a name; Esc and Cancel change nothing, Done saves', async () 
 test('the shell takes the brightness of the document it frames, not of the system', async () => {
 	const lum = c => { const [r0, g, b] = c.match(/[\d.]+/g).map(Number); return (0.2126 * r0 + 0.7152 * g + 0.0722 * b) / 255; };
 	const look = async () => ({ bar: lum(await r.page.$eval('#bar', e => getComputedStyle(e).backgroundColor)), ask: lum(await r.page.$eval('#askbar', e => getComputedStyle(e).backgroundColor)), page: lum(await r.doc(() => { const b = getComputedStyle(document.body).backgroundColor, h = getComputedStyle(document.documentElement).backgroundColor; return /, 0\)$/.test(b) ? (/, 0\)$/.test(h) ? 'rgb(255,255,255)' : h) : b; })) });
-	await r.page.emulateMediaFeatures([{ name: 'prefers-color-scheme', value: 'dark' }, { name: 'prefers-reduced-motion', value: 'reduce' }]);
+	await r.page.emulateMediaFeatures([{ name: 'prefers-color-scheme', value: 'dark' }]);
 	await sleep(150);
 	// the sample has a white page whatever the system says: the bar must not be a dark slab on it
 	let l = await look();
@@ -928,7 +931,7 @@ test('the shell takes the brightness of the document it frames, not of the syste
 	await r.page.waitForFunction(() => !document.getElementById('palette').open && !window.__margin.opening && window.__margin.doc.path.endsWith('/lesson.md'));
 	l = await look();
 	assert.ok(l.page < 0.2 && l.bar < 0.2 && l.ask < 0.2, `a dark document has a dark shell (${JSON.stringify(l)})`);
-	await r.page.emulateMediaFeatures([{ name: 'prefers-color-scheme', value: 'light' }, { name: 'prefers-reduced-motion', value: 'reduce' }]);
+	await r.page.emulateMediaFeatures([{ name: 'prefers-color-scheme', value: 'light' }]);
 	await sleep(200);
 	l = await look();
 	assert.ok(l.page > 0.8 && l.bar > 0.8, `and both turn light with the system (${JSON.stringify(l)})`);

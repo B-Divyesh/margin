@@ -30,15 +30,15 @@ const css = hex => `rgb(${rgba(hex).slice(0, 3).join(', ')})`;
 
 /**
  * open() - a reader on a fresh copy of a fixture.
- * @o: {scheme: 'light' | 'dark', motion: 'no-preference' | 'reduce'}. The test browser is started with a
- *     switch that reports "reduce motion"; a reader's desktop does not, so the default here is no preference.
+ * @o: {scheme: 'light' | 'dark', motion: 'no-preference' | 'reduce'}. Without @o.motion the page reports no
+ *     preference, as every page of the test browser does (harness.js).
  */
 async function open(file, o = {}) {
 	const copy = path.join(server.dir, `${++seq}-${file}`);
 	fs.copyFileSync(path.join(FIXTURES, file), copy);
 	const r = await Reader.open(browser, server, copy);
 	opened.push(r);
-	r.media = m => r.page.emulateMediaFeatures([{ name: 'prefers-reduced-motion', value: m.motion || o.motion || 'no-preference' }, { name: 'prefers-color-scheme', value: m.scheme || o.scheme || 'light' }]);
+	r.media = m => r.page.emulateMediaFeatures([{ name: 'prefers-color-scheme', value: m.scheme || o.scheme || 'light' }, ...(m.motion || o.motion ? [{ name: 'prefers-reduced-motion', value: m.motion || o.motion }] : [])]);
 	await r.media({});
 	return equip(r);
 }
