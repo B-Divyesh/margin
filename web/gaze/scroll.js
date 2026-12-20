@@ -130,7 +130,7 @@ export class IntentScroller {
 				// Reading pace: the pixels of this glide over the time since the follow glide before it. Exact in page pixels, whatever the estimate's gain.
 				if (g.dir > 0 && !g.chained && !g.jumped) { const gap = g.t0 - this.lastDown; if (this.lastDown > 0 && gap >= 3000 && gap < 40000) this.rate += 0.4 * (g.done / (gap / 1000) - this.rate); else if (gap >= 40000) this.rate = 0; this.lastDown = g.t0; }
 				else if (g.dir < 0 || g.jumped) { this.lastDown = 0; this.rate = 0; }
-				this.jumpT = -1e9; this.lastJumped = !!g.jumped; this.after = { y: g.y0 - g.dir * g.done, y0: g.y0 }; this.glide = null; this.v = 0; this.buf = []; this.pending = []; this.slow = NaN; this.lastDir = g.dir; this.lastEnd = t; this.arm = { dir: 0, ms: 0 };
+				this.jumpT = -1e9; this.lastJumped = !!g.jumped; this.after = { y: g.y0 - g.dir * g.done }; this.glide = null; this.v = 0; this.buf = []; this.pending = []; this.slow = NaN; this.lastDir = g.dir; this.lastEnd = t; this.arm = { dir: 0, ms: 0 };
 			}
 			return g.dir * dy;
 		}
@@ -147,15 +147,7 @@ export class IntentScroller {
 			this.home = clamp(cur + o.rehomeGain * (this.slow - cur), o.homeMin * h, o.homeMax * h); this.rehomeAt = 0; this.rehomed = t;
 		}
 		// The first level after a glide: an eye that stayed with its text is where the text went. One that is elsewhere jumped while the page moved.
-		// The first level after a glide. An eye that stayed with its text is where the text went. One that is far from
-		// there jumped while the page moved. A jump up after a glide down is then a look up from where the eye was on the
-		// SCREEN: the glide that carried the text up is not counted against it.
-		// Known limit: with a compressed estimate such a jump can be shorter than `far`; the look up then has to be
-		// repeated once the page is at rest. Accepting shorter ones made the page hunt at the assumed noise (README 6.6.6).
-		if (this.after && this.buf.length >= 8) {                              // eight estimates: five make a level, but a noisy one
-			const a = this.after; this.after = null;
-			if (Math.abs(y - a.y) > (this.far || o.jumpFrac * h)) { this.jumpT = t; if (this.lastDir > 0 && y < a.y) { this.base = a.y0 + this.S; this.baseT0 = t - o.baseMs - 1; this.awayT = t; } }
-		}
+		if (this.after) { if (Math.abs(y - this.after.y) > (this.far || o.jumpFrac * h)) this.jumpT = t; this.after = null; }
 		// The reader has just placed the text by hand: until the place they settle at is learned (or 8 s have passed
 		// without a rest) nothing moves. Following at once would undo what the hand did.
 		if (this.rehomeAt && t > this.rehomeAt + o.rehomeWaitMs) this.rehomeAt = 0;

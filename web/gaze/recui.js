@@ -43,7 +43,8 @@ export function attachRecorder(app, G) {
 	/** list() - show the recordings kept, each with its size and a Delete button. */
 	async function list() {
 		let j; try { j = await app.getJson('/api/gaze/rec'); } catch { return null; }
-		const ul = $('rec-list'); ul.textContent = '';
+		// An unchanged list is left alone: rebuilding it under the pointer loses a click that is half made.
+		const ul = $('rec-list'), sig = JSON.stringify(j); if (ul.dataset.sig === sig) return j; ul.dataset.sig = sig; ul.textContent = '';
 		for (const r of j.recs) {
 			const li = document.createElement('li'), b = document.createElement('button');
 			li.textContent = `${new Date(r.time).toLocaleString()} · ${mb(r.bytes)}${r.video ? ` + video ${mb(r.video)}` : ''}`; li.dataset.id = r.id;
