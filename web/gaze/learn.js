@@ -20,15 +20,15 @@ const soft = (v, lo, hi, margin, fall) => 1 - clamp((Math.max(lo - v, v - hi) - 
 const pctl = (a, q) => { const s = Float64Array.from(a).sort(); return s.length ? s[Math.min(s.length - 1, Math.floor(s.length * q))] : NaN; };
 
 export const LEARN = {
-	alpha: 0.3,            // rule 1: share of an anchor's residual taken into the offset
+	alpha: 0.1,            // rule 1: share of an anchor's residual taken into the offset
 	gatePx: 350,           // an anchor further than this from the present estimate was made without looking
 	gateErr: 3,            // ... or further than this many calibration errors (never under gateMin)
 	gateMin: 240,
 	fromMs: 500, toMs: 100,   // an anchor is the median of the frames this long before the click
-	perCell: 4,            // anchors kept per cell of (distance, head turn, screen region); the oldest goes
+	perCell: 4, maxAnchors: 240,            // anchors kept per cell of (distance, head turn, screen region); the oldest goes
 	distStep: 1.15,        // distance cells: steps of 15 %
 	turnStep: 8,           // head-turn cells: degrees
-	refitMin: 12, refitEvery: 4, refitGain: 0.9,   // rule 2: anchors needed; new anchors between attempts; adopt at 10 % less error
+	refitMin: 12, refitEvery: 4, refitGain: 0.9, refitShare: 0.7,   // rule 2: anchors needed; new anchors between attempts; adopt at 10 % less error
 	weight: 3,             // an anchor frame weighs this many calibration frames
 	ratioMs: 600e3,        // clicks older than this say nothing about the present state
 	sigmaPow: 1.2,         // the error grows with distance as Z to this power (fitted in simulation)
@@ -126,8 +126,9 @@ export class Gaze {
 		if (this.outside.length >= 20) f.screen = clamp(1 - (this.outside.reduce((a, o) => a + o.out, 0) / this.outside.length - 0.05) / 0.20, 0, 1);
 		if (rec.size && rec.e.face > 1e-4) { const px = rec.e.face * rec.size[1], ok = Gate.minFace(rec.size); f.face = clamp((px - 0.75 * ok) / (0.25 * ok), 0, 1); }
 		if (rec.open != null) f.eyes = clamp((rec.open - 0.5) / 0.2, 0, 1);
+		// why: the smallest factor; of equals, the one the reader can do most about
 		let conf = 1, why = 'pose', least = 2;
-		for (const k in f) { conf *= f[k]; if (f[k] < least) { least = f[k]; why = k; } }
+		for (const k of ['face', 'eyes', 'pose', 'anchors', 'screen']) { conf *= f[k]; if (f[k] < least) { least = f[k]; why = k; } }
 		return { conf, why, f };
 	}
 	/**
@@ -179,6 +180,7 @@ export class Gaze {
 		const same = this.anchors.filter(b => b.cell.join() === a.cell.join());
 		if (same.length >= LEARN.perCell) this.anchors.splice(this.anchors.indexOf(same[0]), 1);         // the store is in order of arrival: same[0] is the oldest
 		this.anchors.push(a); this.sinceTry++; this.t = t;
+		if (this.anchors.length > LEARN.maxAnchors) this.anchors.shift();
 		return { used: true, d, gate };
 	}
 	/** refitDue() - are there enough new anchors, at two distances or two head turns, to try a refit? */
@@ -189,31 +191,40 @@ export class Gaze {
 	}
 	/**
 	 * refit() - rule 2: fit every coefficient again with the anchors appended, and keep the result
-	 * only if it is better on anchors it has not seen.
+	 * only if it predicts anchors it has not seen better than the present model does.
 	 *
-	 * Three anchors in ten are held out (by arrival number, so the choice does not change). The
-	 * candidate is fitted on the calibration frames and the other anchors. It is adopted when its
-	 * median error on the held-out anchors is at most 0.9 of the present model's, with or without
-	 * the present offset, whichever is better. The offset then starts from zero: the refit has
-	 * absorbed it. The calibration frames always stay in the fit, so anchors cannot carry the
-	 * model away, and wrong anchors are dropped by the fit's own outlier step.
+	 * The anchors are split in three by arrival number. Each third is predicted by a candidate
+	 * fitted on the calibration frames and the other two thirds, so every anchor is predicted
+	 * once by a fit that has not seen it. The refit is adopted when the median of these errors is
+	 * at most 0.9 of the present model's (with or without the present offset, whichever is
+	 * better) and at least 7 anchors in 10 are predicted better. The second condition is what
+	 * keeps chance out: with a dozen anchors a median moves by 10 % on its own one time in three.
+	 * The adopted model is fitted on all anchors, and the offset starts again from zero: the
+	 * refit has absorbed it. The calibration frames always stay in the fit, so anchors cannot
+	 * carry the model away, and wrong anchors are dropped by the fit's own outlier step.
 	 *
-	 * Return: null when not tried, else {adopted, before, after, anchors}.
+	 * Return: null when not tried, else {adopted, before, after, better, anchors}.
 	 */
 	refit(t = 0) {
-		const m = this.fan.m; if (!m) return null;
+		const m = this.fan.m, A = this.anchors; if (!m || A.length < LEARN.refitMin) return null;
 		this.sinceTry = 0;
-		const hold = this.anchors.filter(a => a.seq % 10 % 3 === 2), train = this.anchors.filter(a => a.seq % 10 % 3 !== 2);
-		if (hold.length < 4 || train.length < 8) return null;
-		const cand = this.fan.fitOn([...this.samples, ...train]); if (!cand) return null;
-		const errOf = (mm, o) => median(hold.map(a => { const q = Fan.apply(mm, a.e); return Math.hypot(q.x + q.Z * o[0] - a.x, q.y + q.Z * o[1] - a.y); }));
-		const before = Math.min(errOf(m, [0, 0]), errOf(m, this.off)), after = errOf(cand, [0, 0]);
-		const adopted = after <= LEARN.refitGain * before;
-		if (adopted) {
-			for (const a of this.anchors) a.in = train.includes(a);
-			this.fan.m = cand; this.off = [0, 0]; this.refits++; this.refitT = t; this.envelope();
+		const errOf = (mm, o, a) => { const q = Fan.apply(mm, a.e); return Math.hypot(q.x + q.Z * o[0] - a.x, q.y + q.Z * o[1] - a.y); };
+		const plain = [], shifted = [], cand = [];
+		for (let f = 0; f < 3; f++) {
+			const hold = A.filter(a => a.seq % 3 === f); if (!hold.length) continue;
+			const c = this.fan.fitOn([...this.samples, ...A.filter(a => a.seq % 3 !== f)]); if (!c) return null;
+			for (const a of hold) { plain.push(errOf(m, [0, 0], a)); shifted.push(errOf(m, this.off, a)); cand.push(errOf(c, [0, 0], a)); }
 		}
-		return { adopted, before, after, anchors: this.anchors.length };
+		const now = median(shifted) < median(plain) ? shifted : plain, before = median(now), after = median(cand);
+		const better = cand.filter((e, i) => e < now[i]).length / cand.length;
+		let adopted = after <= LEARN.refitGain * before && better >= LEARN.refitShare;
+		const all = adopted ? this.fan.fitOn([...this.samples, ...A]) : null;
+		if (adopted && !all) adopted = false;
+		if (adopted) {
+			for (const a of A) a.in = true;
+			this.fan.m = all; this.off = [0, 0]; this.refits++; this.refitT = t; this.envelope();
+		}
+		return { adopted, before, after, better, anchors: A.length };
 	}
 	/** info() - what has been learned in use: {looks, distances, turns, refits, refitT}. */
 	info() { const A = this.anchors; return { looks: A.length, distances: new Set(A.map(a => a.cell[0])).size, turns: new Set(A.map(a => a.cell[1])).size, refits: this.refits, refitT: this.refitT, frames: this.samples.length, sessions: this.sessions }; }

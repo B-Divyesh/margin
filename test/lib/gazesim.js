@@ -50,14 +50,14 @@ const smooth = u => 0.5 - 0.5 * Math.cos(Math.PI * Math.max(0, Math.min(1, u)));
 export const mix = (a, b, u) => { const o = {}; for (const k of ['dist', 'dx', 'dy', 'yaw', 'pitch', 'roll']) { const d = k === 'dist' ? 60 : 0; o[k] = (a[k] ?? d) + ((b[k] ?? d) - (a[k] ?? d)) * u; } return o; };
 
 // ---------------------------------------------------------------------------------- procedures of the model comparison
-/** dots() - per dot 1 s to move and settle, then 14 frames with open eyes (4 s at most). Fills @out with {e, x, y, k, t, still}. */
+/** dots() - per dot 1 s to move and settle, then 14 frames with open eyes (4 s at most). Fills @out with {e, x, y, k, t, still, rec}. */
 export function dots(ctx, grid, seat, kBase, out) {
 	const { W, H } = ctx;
 	grid.forEach(([fx, fy], i) => {
 		const X = fx * W, Y = fy * H, off = fixOffset(ctx, seat), prev = ctx.last, t0 = ctx.t;
 		while (ctx.t - t0 < 1000) { const on = ctx.t - t0 > 300; step(ctx, on ? X + off.x : prev.x, on ? Y + off.y : prev.y, seat); }
 		const t1 = ctx.t; let got = 0;
-		while (got < 14 && ctx.t - t1 < 4000) { const tt = ctx.t, p = step(ctx, X + off.x + ctx.rng.g() * 6, Y + off.y + ctx.rng.g() * 6, seat); if (p && tt - t1 >= 100) { out.push({ e: p.e, x: X, y: Y, k: kBase + i, t: tt, still: true }); got++; } }
+		while (got < 14 && ctx.t - t1 < 4000) { const tt = ctx.t, p = step(ctx, X + off.x + ctx.rng.g() * 6, Y + off.y + ctx.rng.g() * 6, seat); if (p && tt - t1 >= 100) { out.push({ e: p.e, x: X, y: Y, k: kBase + i, t: tt, still: true, rec: p }); got++; } }
 	});
 }
 /** move() - the reader changes posture over @ms, looking at the screen centre; nothing is recorded. */
@@ -209,4 +209,36 @@ export function sitting(person, simOpts = {}, seed = 1, o = {}) {
 	}
 	ctx.frameMs = keep;
 	return { gaze, ses, result: ses.result, seconds: (ctx.t - t0) / 1000, ctx };
+}
+
+// ---------------------------------------------------------------------------------- the reader at work
+/**
+ * useSession() - the reader works for a while after calibrating: looks of one second at random
+ * places of the window; every @o.every-th look ends with a click on the place looked at.
+ * @ctx:   the sitting (the clock runs on from the calibration)
+ * @users: [{gaze, learn, refit}] estimators fed the very same frames; learn: clicks become anchors;
+ *         refit: the guarded refit runs when it is due
+ * @o.looks: how many looks (default 120).  @o.every: a click every so many looks (default 4)
+ * @o.wrong: share of the clicks made without looking: they land at a random place of the window
+ * @o.seat:  (i, n) -> the posture during look i.  @o.win: the window on the screen
+ * Return: per user {ex, ey, conf (one per look), used, ignored, tried, adopted, anchorsFactor}.
+ */
+export function useSession(ctx, users, o = {}) {
+	const { W, H } = ctx, n = o.looks || 120, every = o.every || 4, win = o.win || { x: 0, y: 0, w: W, h: H }, seatOf = o.seat || (() => ({}));
+	const out = users.map(() => ({ ex: [], ey: [], conf: [], used: 0, ignored: 0, tried: 0, adopted: 0, anchorsFactor: [] }));
+	for (let i = 0; i < n; i++) {
+		const seat = seatOf(i, n), tx = win.x + 60 + ctx.rng.u() * (win.w - 120), ty = win.y + 40 + ctx.rng.u() * (win.h - 80), off = fixOffset(ctx, seat), recs = [];
+		for (let j = 0; j < 10; j++) { const rec = frame(ctx, tx + off.x + ctx.rng.g() * 6, ty + off.y + ctx.rng.g() * 6, seat); if (rec) recs.push(rec); }
+		const click = (i + 1) % every === 0, wrong = click && ctx.rng.u() < (o.wrong || 0), t = ctx.t;
+		const cx = wrong ? win.x + ctx.rng.u() * win.w : tx + ctx.rng.g() * 8, cy = wrong ? win.y + ctx.rng.u() * win.h : ty + ctx.rng.g() * 8;
+		users.forEach((u, q) => {
+			const est = recs.slice(2).filter(r => !r.closed).map(r => u.gaze.estimate(r)).filter(Boolean), a = out[q];
+			if (est.length >= 3) { a.ex.push(Math.abs(med(est.map(e => e.x)) - tx - off.x)); a.ey.push(Math.abs(med(est.map(e => e.y)) - ty - off.y)); a.conf.push(med(est.map(e => e.conf))); a.anchorsFactor.push(u.gaze.confidence(recs[recs.length - 1], est[0].Z).f.anchors); }
+			if (!click || !u.learn) return;
+			const r = u.gaze.anchor(recs.filter(c => c.t >= t - 500 && c.t <= t - 100), cx, cy, t);
+			if (r.used) a.used++; else a.ignored++;
+			if (u.refit && u.gaze.refitDue()) { const f = u.gaze.refit(t); if (f) { a.tried++; if (f.adopted) a.adopted++; } }
+		});
+	}
+	return out;
 }
