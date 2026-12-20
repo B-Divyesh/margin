@@ -14,7 +14,6 @@ import { makePerson, sitting, testStream, SCENARIOS, GROUPS, score, newAcc, med,
 import { SCREEN13 } from '../test/lib/sim3d.js';
 import { Today } from '../test/lib/oldmodel.js';
 import { Gaze, LEARN } from '../web/gaze/learn.js';
-import { ScrollController } from '../web/gaze/core.js';
 import { Fan, head as headOf } from '../web/gaze/fan.js';
 
 if (process.argv[2] === 'frame') {
@@ -148,28 +147,5 @@ const full = table(s => { const r = sitting(makePerson(s), SIM, 1, {}); return r
 	console.log(`   ${'  at a head turn of 10 degrees on fresh looks afterwards'.padEnd(66)} ${k.turn0.toFixed(0).padStart(4)} -> ${k.turn1.toFixed(0).padStart(4)}`);
 }
 
-// ------------------------------------------------------------------ 7. the present scroll rules under this noise
-{
-	console.log('\n7. The scroll controller of web/gaze/core.js fed with these estimates: a reader reads at 40 px/s for 16 s, then stops');
-	const win = { x: 320, y: 140, w: 1280, h: 800 }, top = 40, h = win.h - top;
-	for (const [name, k] of [['assumed noise', 1], ['a third of the assumed noise', 1 / 3]]) {
-		const out = { moved: [], speed: [], lo: [], hi: [], drift: [], rest: [] }; let n = 0, bad = 0;
-		for (let q = 0; q < 24; q++) {
-			const s = 1 + q % 8, sit = sitting(makePerson(s), SIM, 1 + (q >> 3), { win }); if (!sit.result.ok) continue;
-			const { gaze, ctx } = sit, sc = new ScrollController(); Object.assign(ctx.sim.cfg, { sigmaCrop: 0.5 * k, sigmaSrc: 0.2 * k });
-			let S = 0, t = ctx.t, tNext = t, back = 0, lineDoc = h * 0.35; const t0 = t, tr = [], los = [];
-			const run = (until, look) => { for (; t < until; t += 16.7) {
-				if (t >= tNext) { const p = look(t), rec = frame(ctx, win.x + p.x, win.y + top + p.y, {}); tNext = ctx.t; const e = rec && !rec.closed && gaze.estimate(rec);
-					if (e) { const y = e.y - win.y - top, x = e.x - win.x; if (!(y > h - 70 && x > 250 && x < 1030) && y >= -20 && y <= h + 20 && x >= -40 && x <= win.w + 40) sc.sample(Math.max(0, Math.min(h, y)), t, h); } }
-				const dy = sc.step(t, h, { up: S, down: 1e5 }); if (dy < 0) back++; S += dy; tr.push({ t, S }); } };
-			run(t0 + 16000, tt => { const i = Math.floor((tt - t0) / 700); lineDoc = h * 0.35 + i * 28; if (tt > t0 + 6000) los.push((lineDoc - S) / h); return { x: 300 + ((tt - t0) % 700) / 700 * 600, y: lineDoc - S }; });
-			const S16 = S, sp = (S16 - tr.find(p => p.t > t0 + 8000).S) / 8, lo = Math.min(...los), hi = Math.max(...los), stopDoc = lineDoc, tStop = t, n0 = tr.length;
-			run(t + 17000, () => ({ x: 400, y: stopDoc - S }));
-			let rest = 0; for (let i = tr.length - 1; i >= n0 && Math.abs(tr[i].S - S) <= 1; i--) rest = (tr[i].t - tStop) / 1000;
-			n++; if (back > 0 || Math.abs(sp - 40) >= 14 || lo <= 0.15 || hi >= 0.8 || S16 <= 300) bad++;
-			out.moved.push(S16); out.speed.push(sp); out.lo.push(lo); out.hi.push(hi); out.drift.push(S - S16); out.rest.push(rest);
-		}
-		console.log(`   ${name.padEnd(30)} ${bad} of ${n} sittings miss the limits of the browser test (no step back, 26 to 54 px/s, line between 15 % and 80 % of the height, 300 px moved);`);
-		console.log(`   ${''.padEnd(30)} speed ${med(out.speed).toFixed(0)} px/s (${Math.min(...out.speed).toFixed(0)} to ${Math.max(...out.speed).toFixed(0)}); line as low as ${(100 * Math.max(...out.hi)).toFixed(0)} % of the height; after the reader stops the page moves ${med(out.drift).toFixed(0)} px more (up to ${Math.max(...out.drift).toFixed(0)}) and rests after ${med(out.rest).toFixed(1)} s`);
-	}
-}
+// ------------------------------------------------------------------ 7. scrolling under this noise
+console.log('\n7. Scrolling with these estimates: node scripts/gaze-scroll.mjs (the old and the present rules on the same simulated readers)');

@@ -5,12 +5,13 @@
  *    (or a test source)       │              │   ▲                                               │
  *                             │              │   └─ clicks: anchors (the reader looks where they click)
  *                             │              └──▶ taps (recorder), ring (the last 1.5 s of records)  ├──▶ app.gaze (focus for questions)
- *                             └──▶ BlinkDetector ── 3 blinks ──▶ pause/resume                        └──▶ ScrollController ──▶ scrollBy()
+ *                             └──▶ BlinkDetector ── 3 blinks ──▶ pause/resume                        └──▶ ScrollGate (scroll.js, scrollui.js) ──▶ scrollBy()
  *
  * States: off ─(Eyes)─▶ starting ─▶ on ◀─(3 blinks)─▶ paused ;  any ─(Eyes)─▶ off (camera released).
  * Frames never leave the page and are never stored: each is reduced to a feature record and dropped.
  */
-import { OneEuro, BlinkDetector, ScrollController } from './core.js';
+import { OneEuro, BlinkDetector } from './core.js';
+import { attachScroll } from './scrollui.js';
 import { record } from './fan.js';
 import { Gaze, LEARN } from './learn.js';
 import { geometry, toScreen, toPage, sameScreen } from './geometry.js';
@@ -89,8 +90,8 @@ export async function init(app) {
 	let TITLE = btn.title;
 	const G = {
 		state: 'off', source: null, makeSource: () => new CameraSource(app.settings.eyesDelegate, app.settings.eyesCapture), gaze: null, geo: null,
-		fx: new OneEuro(SMOOTH), fy: new OneEuro(SMOOTH), blink: new BlinkDetector(), scroll: new ScrollController(),
-		last: null, lastFrame: 0, lastFace: 0, boost: false, expectY: null, raf: 0, calibrating: null,
+		fx: new OneEuro(SMOOTH), fy: new OneEuro(SMOOTH), blink: new BlinkDetector(), sc: null,
+		last: null, lastFrame: 0, lastFace: 0, boost: false, raf: 0, calibrating: null,
 		ring: [],                 // frame records of the last 1.5 s, newest last
 		taps: [],                 // functions called with every frame record (the recorder)
 		gazeTaps: [],             // functions called with every estimate, as (app.gaze, frame record): for scroll rules that also want the unsure ones
@@ -99,20 +100,21 @@ export async function init(app) {
 		get err() { return G.gaze?.err || null; },
 	};
 	const view = app.view;
+	G.sc = attachScroll(app, G, btn);
 
 	const label = () => {
 		const s = G.state;
 		btn.textContent = s === 'paused' ? 'Eyes: paused' : s === 'starting' ? 'Eyes…' : s !== 'on' ? 'Eyes' : G.busy > performance.now() ? 'Eyes: recalibrating…' : !G.low ? 'Eyes' : G.why === 'face' || G.why === 'eyes' ? 'Eyes: low light' : 'Eyes: unsure';
 		const i = G.gaze?.ready ? G.gaze.info() : null;
 		const why = { pose: 'your head is outside the postures seen in calibration', anchors: 'recent clicks were far from the estimate', screen: 'many estimates fall outside the screen', face: 'the face is small or dark in the camera picture', eyes: 'the eyes are nearly closed' }[G.why];
-		btn.title = TITLE + (i ? `\n${learned(i)}` : '') + (s === 'on' && G.low && why ? `\nUnsure now: ${why}. The marker follows the pointer until this passes.` : '');
+		btn.title = TITLE + (i ? `\n${learned(i)}` : '') + (s === 'on' && G.low && why ? `\nUnsure now: ${why}. The marker follows the pointer until this passes.` : '') + (s === 'on' && !G.low && G.sc?.why() ? `\n${G.sc.why()}` : '');
 	};
 	const learned = i => `Learned from ${i.looks} look${i.looks === 1 ? '' : 's'} at ${i.distances} distance${i.distances === 1 ? '' : 's'}; ${i.refits ? `last refit ${new Date(i.refitT).toLocaleString()}` : 'no refit yet'}.`;
 	const setState = s => {
 		G.state = s;
 		btn.setAttribute('aria-pressed', String(s === 'on' || s === 'paused' || s === 'starting'));
 		btn.dataset.state = s; calBtn.hidden = !(s === 'on' || s === 'paused');
-		if (s !== 'on') { app.gaze = null; dot.hidden = true; G.scroll.reset(); G.fx.reset(); G.fy.reset(); G.low = false; G.conf = 1; app.refreshFocus?.(); }
+		if (s !== 'on') { app.gaze = null; dot.hidden = true; G.sc?.reset(); G.fx.reset(); G.fy.reset(); G.low = false; G.conf = 1; app.refreshFocus?.(); }
 		label();
 	};
 
@@ -129,7 +131,7 @@ export async function init(app) {
 		let win = null; try { win = await geoFn(); } catch { /* keep the browser's numbers */ }
 		const g = geometry(win, window), was = G.geo;
 		G.geo = g;
-		if (was && (was.ox !== g.ox || was.oy !== g.oy || was.k !== g.k)) { G.fx.reset(); G.fy.reset(); G.scroll.reset(); }
+		if (was && (was.ox !== g.ox || was.oy !== g.oy || was.k !== g.k)) { G.fx.reset(); G.fy.reset(); G.sc.reset(); }
 		if (G.gaze) { G.gaze.setCamera(g.cam); G.gaze.screen = { w: g.sw, h: g.sh }; }
 		geoBusy = null; return g;
 	})());
@@ -187,11 +189,10 @@ export async function init(app) {
 		app.gaze = { x: x - r.left, y: yd, t: Date.now(), sigma, inDoc: inView && !low && !typing, inView, conf: G.conf, low, why: est.why, raw: { x: p.x, y: p.y }, Z: est.Z };
 		for (const tap of G.gazeTaps) tap(app.gaze, rec);
 		if (app.settings.gazeDot) { dot.hidden = false; dot.style.opacity = low ? '.3' : ''; dot.style.transform = `translate(${Math.max(0, Math.min(r.width, x - r.left))}px,${yd}px)`; } else dot.hidden = true;
-		// Scrolling from where the gaze rests needs a trusted estimate. Unsmoothed: the controller takes its own median.
-		if (inView && !low && !blocked()) G.scroll.sample(Math.max(0, Math.min(h, p.y - r.top)), now, h, { sigma, conf: G.conf });
+		// The scroll rules take every estimate, unsmoothed and unclipped: they judge themselves what it is on (scroll.js).
+		G.sc.frame(p, now, sigma);
 		app.refreshFocus?.();
 	}
-	const blocked = () => app.settings.eyeScroll !== 'on' || !app.doc || app.pointer?.busy || document.activeElement === $('ask-input') || app.talking?.() || !!view.win.getSelection?.()?.toString();
 	let geoAt = 0;
 	function tick() {
 		G.raf = requestAnimationFrame(tick);
@@ -200,11 +201,8 @@ export async function init(app) {
 		if (now - geoAt > 4000) { geoAt = now; refreshGeo(); }                    // a tile swap moves the window without resizing it
 		try { frame(now); } catch (e) { console.error('gaze frame', e); }
 		if (G.state !== 'on' || G.calibrating || !app.doc) return;
-		const w = view.win, h = w.innerHeight, max = view.dom.documentElement.scrollHeight - h;
-		if (G.expectY !== null && Math.abs(w.scrollY - G.expectY) > 2) G.scroll.manual(now);      // the page moved and it was not us: scrollbar, find-in-page, a link
-		const dy = blocked() ? (G.scroll.manual(now - 1400), 0) : G.scroll.step(now, h, { up: w.scrollY, down: max - w.scrollY });
-		if (dy) { w.scrollBy(0, dy); G.stats.scrolled += dy; }
-		G.expectY = w.scrollY;
+		const why = G.sc.gate.why; G.sc.tick(now);
+		if (G.sc.gate.why !== why) label();
 	}
 
 	// ------------------------------------------------------------------------------ learning in use
@@ -244,7 +242,7 @@ export async function init(app) {
 			const why = e?.name === 'NotAllowedError' ? 'Camera permission was denied.' : e?.name === 'NotFoundError' ? 'No camera was found.' : /fetch|404|import/i.test(String(e)) ? 'The eye-tracking files are not installed (run `npm run vendor`).' : `Eye tracking could not start: ${e?.message || e}`;
 			app.toast(why, 6000); return;
 		}
-		G.blink.reset(); G.lastFace = performance.now(); G.expectY = null; G.ring = []; G.offered = false; G.gaze = null;
+		G.blink.reset(); G.lastFace = performance.now(); G.sc.reset(); G.ring = []; G.offered = false; G.gaze = null;
 		setState('on'); app.store.set('eyes', true);
 		cancelAnimationFrame(G.raf); G.raf = requestAnimationFrame(tick);
 		const why = loadCal();
@@ -259,7 +257,7 @@ export async function init(app) {
 	}
 	function toggle() {
 		if (G.state === 'on') { setState('paused'); app.toast('Eye tracking paused. Blink three times quickly to resume.', 4200); }
-		else if (G.state === 'paused') { setState('on'); G.expectY = null; app.toast('Eye tracking resumed.', 2200); }
+		else if (G.state === 'paused') { setState('on'); app.toast('Eye tracking resumed.', 2200); }
 	}
 
 	// ------------------------------------------------------------------------------ calibration
@@ -279,7 +277,7 @@ export async function init(app) {
 		return run.then(out => {
 			G.calibrating = null;
 			if (!out.ok) return false;
-			G.gaze = out.gaze; saveCal(); G.scroll.reset(); G.fx.reset(); G.fy.reset(); G.conf = 1; G.low = false; G.offered = false; G.lastCal = out.result; label();
+			G.gaze = out.gaze; saveCal(); G.sc.reset(); G.fx.reset(); G.fy.reset(); G.conf = 1; G.low = false; G.offered = false; G.lastCal = out.result; label();
 			return true;
 		});
 	}
@@ -311,7 +309,7 @@ export async function init(app) {
 	addEventListener('focus', () => { if (G.state !== 'off') refreshGeo(); });
 
 	app.eyes = {
-		G, start, stop, toggle, calibrate,
+		G, start, stop, toggle, calibrate, holds: G.sc.holds,   // holds: add any value to hold scrolling by gaze, delete it to release
 		useSource: make => { G.makeSource = make; },
 		/** useGeometry() - replace the function that says where the window is: () -> {x, y, w, h, screen: {w, h, mmW, mmH}} or null. */
 		useGeometry: fn => { geoFn = fn; return refreshGeo(); },
@@ -319,7 +317,7 @@ export async function init(app) {
 		get state() { return G.state; },
 	};
 	return {
-		onManualScroll: () => { if (G.state === 'on') G.scroll.manual(performance.now()); },
+		onManualScroll: () => { if (G.state === 'on') G.sc.manual(); },
 		onSettings: s => {
 			if (!s.gazeDot) dot.hidden = true;
 			const cap = $('set-capture')?.value;
