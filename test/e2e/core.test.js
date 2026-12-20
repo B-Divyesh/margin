@@ -176,9 +176,12 @@ test('a rewrite replaces the paragraph in place; hiding edits restores the origi
 	assert.equal(s.rewrite, null); assert.equal(s.originalShown, true);
 	assert.equal(await r.doc(id => document.querySelector(`[data-mg="${id}"]`).textContent, target.id), original);
 	const docId = await r.ev(() => window.__margin.doc.id);
-	const stored = JSON.parse(fs.readFileSync(path.join(server.dir, 'data/docs', docId, 'edits.json'), 'utf8'));
-	assert.equal(stored.filter(e => e.tag === 'rewrite').length, 2);
-	assert.ok(stored.filter(e => e.tag === 'rewrite').every(e => e.removed === true), 'removed edits stay in the file, marked removed');
+	// The page sends a removal to the server, which writes the file: a moment after the click, a longer one on a busy machine.
+	const read = () => JSON.parse(fs.readFileSync(path.join(server.dir, 'data/docs', docId, 'edits.json'), 'utf8')).filter(e => e.tag === 'rewrite');
+	for (let i = 0; i < 60 && !read().every(e => e.removed === true); i++) await sleep(50);
+	const stored = read();
+	assert.equal(stored.length, 2);
+	assert.ok(stored.every(e => e.removed === true), 'removed edits stay in the file, marked removed');
 });
 
 test('a gloss underlines the phrase; its definition arrives open, closes on a click and shows on hover', async () => {
