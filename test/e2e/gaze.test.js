@@ -356,7 +356,8 @@ for (const cfg of [{ name: 'graphics hardware', args: ['--use-angle=gl-egl', '--
 		try {
 			const r2 = await Reader.open(b2, server, path.join(FIXTURES, 'sample.html'));
 			await r2.ev(() => window.__margin.statusReady);
-			const t0 = Date.now();
+			const t0 = Date.now(), asked = [];
+			r2.page.on('response', x => { if (x.url().includes('/api/sys/window')) asked.push(x.status()); });
 			await r2.page.click('#eyes');
 			await r2.page.waitForFunction(() => window.__margin.eyes.G.stats.faces >= 5 || window.__margin.eyes.state === 'off', { timeout: 60e3 });
 			assert.equal(await r2.ev(() => window.__margin.eyes.state), 'on', await r2.ev(() => document.getElementById('toast').textContent));
@@ -372,6 +373,10 @@ for (const cfg of [{ name: 'graphics hardware', args: ['--use-angle=gl-egl', '--
 			assert.ok(fps > 6 && fps < 13, `${fps} frames a second`);
 			if (cfg.timed) assert.ok(s1.ms < 45, `${s1.ms} ms per frame`);
 			assert.deepEqual(s1.size, [640, 480], 'the camera is opened at 640x480 and the size it gave is recorded');
+			// this server has no /api/sys/window: the page asks once, then uses the browser's own numbers
+			const geo = await r2.ev(() => { const g = window.__margin.eyes.G.geo; return { source: g.source, sw: g.sw, sh: g.sh, w: screen.width, h: screen.height, pxCm: g.pxCm }; });
+			assert.ok(geo.source !== 'server' && geo.sw === geo.w && geo.sh === geo.h && Math.abs(geo.pxCm - 96 / 2.54) < 1e-9, JSON.stringify(geo));
+			assert.deepEqual(asked, [404], 'asked once, not every few seconds');
 			assert.ok(s1.n === 478 && ['h', 'v', 'ear', 'yaw', 'pitch', 'roll', 'iod', 'face'].every(k => Number.isFinite(s1.e[k])), 'a frame record with finite features');
 			assert.ok(s1.e.ear > 0.1 && s1.e.ear < 0.6, `eye opening ${s1.e.ear}`);
 			assert.ok(typeof s1.mt === 'number' && s1.age >= 0 && s1.age < 1000, `frames carry the camera's own time (media time ${s1.mt}, taken ${s1.age} ms ago)`);
