@@ -383,8 +383,10 @@ outline 3.43:1 (floor 3).
 
 The ask line is a row under the document, as wide as the document, separated by a rule. It
 does not cover the text. It holds the passage in focus (quoted, not shown under 420 px of
-width), the ask box, **Deeper** and **Ask**; while Claude answers, **Ask** is **Stop**. Status
-and errors appear in the same row.
+width), the chips for what goes with the question (section 7.6), the ask box, **Deeper** and
+**Ask**; while Claude answers, **Ask** is **Stop**. Status and errors appear in the same row.
+The row never wraps. Where it is short, the quoted passage is shortened first, then the chips;
+the ask box keeps room for 12 characters.
 
 `Enter` asks and returns the keys to the document. `Up` in the empty box recalls earlier
 questions. `Esc` in the box leaves the box and nothing else; the next `Esc` stops the pointer,
@@ -431,7 +433,11 @@ Super: a tiling window manager owns it.
 | `?` | This list of keys |
 
 Reading keys act while the document or the bar has the keys, not while a text box, the editor
-or the terminal has them. `Alt+Right`, `Alt+Left` and the divider keys act everywhere.
+or the terminal has them. `Alt+Right`, `Alt+Left` and the divider keys act everywhere. `Esc`
+typed in the editor, the file box or the terminal stops nothing.
+
+`n` and `N` stay at the last and the first edit and say so (`No edit further down.`). `x` on a
+passage without an edit removes nothing and says so.
 
 Text boxes take the line-editing keys of a shell.
 
@@ -450,7 +456,9 @@ Note: `Ctrl+W` in a text box deletes a word. It does not close the window.
 
 A palette is one panel near the top of the window: a line to type in and at most 12 rows.
 Typing narrows the rows by fuzzy match; the matched letters are marked. `Enter` takes the
-selected row, `Esc` closes.
+selected row, `Esc` closes. Rows that come from the server (a path) take a moment: `Enter` and
+`Tab` pressed before they are there wait for them, and never act on the rows of an earlier
+text.
 
 | Key | Rows |
 |-----|------|
@@ -1735,8 +1743,11 @@ the stand-in was started with and was sent; the examples of 7.8 and 7.9 are its 
 | `node scripts/contrast.mjs` | The contrast ratio of every pair of colours the shell uses, in both schemes. |
 | `node scripts/keys.mjs` | The key table of section 2.3. |
 
-Note: the test browser is started with a switch that makes it report reduced motion.
-`draw.test.js` and `edits.test.js` ask for normal motion where they watch something move.
+Note: every page of the test browser reports no preference for reduced motion, set per page
+in `test/e2e/harness.js`: the page glides and the pointer flies as on a reader's desktop. Two
+tests ask for reduced motion themselves: "reduced motion: the page keys jump" (`ux.test.js`)
+and "with reduce motion set" (`edits.test.js`). The switch `--force-prefers-reduced-motion=0`
+is not used: in this browser it makes every page report `reduce`.
 by a script that records its arguments, Hyprland by a socket that replays a recorded reply
 (`test/lib/hypr.js`), `xdg-open` and `grim` by scripts that record theirs. Unit tests never write to the reader's own
 directories.
