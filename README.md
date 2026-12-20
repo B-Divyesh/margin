@@ -95,7 +95,8 @@ Configuration is `~/.config/margin/config.json`; every key is optional.
 | `editor` | `"builtin"` | Command for **Open in editor**, with `{file}` and `{line}`. |
 | `follow.enabled`, `follow.maxPerHour` | `true`, `40` | Background Claude calls that link a specification to code (section 7.3). |
 | `remote.shareHosts` | `false` | Whether ssh host aliases may be named in what Claude is told. |
-| `screen.command` | `"grim -"` | Screenshot command for the opt-in screen sharing; must write a PNG to standard output. |
+| `screen.command` | `"grim -"` | Screenshot command for the `screen` switch in the ask line (section 7.6); must write a PNG to standard output. |
+| `plugins.<name>.commands` | none | Commands the plugin `<name>.js` may run through `app.run()`: `{ "<command>": ["program", "argument", ...] }` (section 7.7). |
 
 ## 2. Reading and asking
 
@@ -276,12 +277,16 @@ next to the one looked at, in 1 of 4 runs of the browser tests).
 
 - When a document opens, Margin decides what kind of document it is and which repository it
   refers to. This step is local: no Claude call, 7 to 35 ms (section 9.4). The toolbar chip shows
-  the result, for example `spec · shop`; its tooltip lists the reasons.
+  the result, for example `spec · shop`; a click on it lists the reasons and lets the reader
+  correct both (7.1).
 - With a project, the side pane shows the code a passage probably refers to and follows the
   passage in focus (click or gaze). Without one, it holds a scratch file in the language of the
   document's own code.
 - The pane also has a terminal in the project directory and the machine's load. A question asked
-  while the pane is open tells Claude what the editor and the terminal show.
+  while the pane is open tells Claude what the editor and the terminal show; the ask line names
+  each part and lets the reader leave it out (7.6).
+- Text typed into the editor is not lost: it is kept as a draft until saved or discarded, and the
+  editor does not leave a file that holds unsaved text (7.5.1).
 
     open document
          │  analyse(): keyword weights, file name, git ancestry, file paths named in the text
@@ -290,7 +295,7 @@ next to the one looked at, in 1 of 4 runs of the browser tests).
          │
          ├─ project, kind spec ──▶ pane opens on the first file the text names;
          │                         one background Claude call links passages to code (7.3)
-         ├─ project, other kind ─▶ chip only; a click opens the pane
+         ├─ project, other kind ─▶ chip only; the Workspace button opens the pane
          └─ no project ──────────▶ scratch directory: scratch file, terminal, run command
 
 ### 7.1 What a document is
@@ -323,8 +328,19 @@ mode
   **Try this code** button adds the code block in focus to that file; the terminal offers the
   command that runs it.
 
-Note: the keyword guess is replaced by Claude's reading when a map is made (7.3). The tooltip
+Note: the keyword guess is replaced by Claude's reading when a map is made (7.3). The chip
 then says "Claude read it as spec".
+
+A click on the chip opens a popover: the kind and the project as two lists, the reasons, and
+**Link to code**. A choice made there is stored with the document
+(`<data>/docs/<document>/work.json`) and replaces the guess, Claude's reading included, until
+**Use Margin's guess** removes it. The project list holds the candidates and
+`none (scratch directory)`. The chip does not open or close the pane; the **Workspace** button
+does.
+
+The pane opens by itself for a specification with a project, with two exceptions. A pane the
+reader closed for a document stays closed for that document (and one the reader opened comes
+back). In a window under 1100 px wide and under 700 px high the pane does not open by itself.
 
 ### 7.2 Code links
 
@@ -342,8 +358,11 @@ A passage links to:
 - each file path it names, at the line given (`src/main.rs:42`) or at the start.
 
 When the focus rests on a passage for 700 ms, the editor opens the first link, marks the lines
-and states the reason, for example `probably: defines cart_total (lines 3–4)`. Other links are
-one click away. The editor does not follow while the reader types in it.
+and states the range and the reason: `lines 3–4 · defines cart_total`. A link Claude made
+reads `Claude: ...`; only a guess (the first file the document names) reads `probably: ...`.
+Other links are one click away. The editor does not follow while the keyboard is in it, and it
+never leaves a file that holds unsaved text: the passage's code is then offered as a chip in the
+header.
 
 ### 7.3 The map: one Claude call per document
 
@@ -377,38 +396,123 @@ Measured on the test project with the real service (program output of the last o
 
 ### 7.4 The flow card
 
-The flow is drawn as a card of numbered steps. The step whose lines the editor shows, or with
-the pane closed the step the passage in focus refers to, is marked. A click on a step shows its
-code.
+The flow is drawn as a card of numbered rows of text. The step whose lines the editor shows, or
+with the pane closed the step the passage in focus refers to, is marked. A click on a step shows
+its code.
 
-Placement:
-
-- The card sits in the empty margin beside the text column, when that margin is at least
-  230 px wide. It never lies on the text.
-- It is in the half of the window the reader is not in. It changes half only when the reading
-  line passes 62 % (going down) or 38 % (going up) of the height, and at most once in 1.2 s.
-- With no margin wide enough, the card is not shown; the same steps sit above the code in the
-  pane.
+| Window | Card |
+|--------|------|
+| An empty margin of 230 px or more beside the text | At the top of that margin, always in the same place. It does not move with the reading line. |
+| The same, card put away (`×` or the key `f`) | A tab in the same corner: `Flow, 3 steps`, or `Flow 2/3` when a step is current. The choice is kept for the document. A click or `f` brings the card back. |
+| No such margin, pane closed | Only the tab, at the top right corner of the document. Opened from there the card lies over the text until put away again. |
+| No such margin, pane open | No card: the same steps are the first row under the Code tab's header. |
 
 ### 7.5 Editor, terminal, machine
 
 | Tab | What it is |
 |-----|------------|
-| Code | A text area over a syntax-coloured layer (`web/lib/hl.js`, 48 lines). `Ctrl+S` saves. Unsaved text is kept per file while the editor moves between files. A save is refused when the file changed on disk; **Revert** loads the file as it is. **Open in editor** runs the `editor` command, e.g. `alacritty -e nvim +{line} {file}`. |
-| Terminal | `$SHELL` on a pseudo-terminal in the project (or scratch) directory. The terminal library is loaded on first use. Commands appear as chips: those the project declares (`Cargo.toml`, `package.json` scripts, `Makefile` targets, `go.mod`, pytest) and those from the map. |
-| Machine | Processor and memory load, and each GPU that reports load (`nvidia-smi`, AMD sysfs). With no such GPU, the host aliases of `~/.ssh/config` are offered as `ssh <host>` chips. |
+| Code | A text area over a syntax-coloured layer (`web/lib/hl.js`, 48 lines). `Ctrl+S` saves; `Tab` and `Shift+Tab` indent as the file does; `Enter` keeps the indentation. **Open in editor** runs the `editor` command, e.g. `alacritty -e nvim +{line} {file}`. |
+| Terminal | `$SHELL` on a pseudo-terminal in the project (or scratch) directory. The terminal library is loaded on first use. Commands appear as chips: those the project declares (`Cargo.toml`, `package.json` scripts, `Makefile` targets, `go.mod`, pytest), those from the map, and the one that runs the scratch file. A chip shows the command itself, cut at 28 characters; the tooltip has all of it. |
+| Machine | Processor and memory load, and each GPU that reports load (`nvidia-smi`, AMD sysfs). With no such GPU, the host aliases of `~/.ssh/config` are offered as `ssh <host>` chips. Below: what the document was taken for (the popover of 7.1), and each plugin with its state. |
 
 Note: a chip, and a command Claude suggests in a note, is typed onto the prompt. It is never
 run for the reader: the reader presses Enter.
 
-When a command's output holds a sign of failure (`Traceback`, `error:`, `command not found`,
-`No such file or directory`, `CUDA out of memory`, `FAILED`, ...), the Terminal tab shows an
-**Ask about this error** chip. One click asks Claude what went wrong; the last lines of the
-terminal go with the question. Nothing is sent before that click. Only output that follows
-Enter is read, so text being typed is not taken for a failure.
+The Code tab is laid out in fixed rows, so that the code does not move when the header's
+content changes:
 
-Screen sharing is off by default. When switched on in the Machine tab, one screenshot is taken
-per question with `screen.command` (default `grim -`) and sent with it.
+    ┌ path box │ lines 3–4 · reason │ ● unsaved │ Discard │ Save ┐  row 1, 30 px
+    ├ flow steps › alternatives › files with drafts │ status │ … ┤  row 2, 28 px
+    ├ bar: the file changed on disk (only while it applies)      ┤
+    │ code                                                       │  the rest
+    ├ strip: notices, one line when empty, at most a third       ┤
+    └────────────────────────────────────────────────────────────┘
+
+Nothing in the pane is wider than the pane. This is tested at pane widths of 409 and 280 px
+(windows of 944 and 624 px).
+
+#### 7.5.1 Unsaved text
+
+draft
+: The unsaved text of one file of one document, kept in the page's storage under
+  `margin.draft.<document>.<path>`. It is written 500 ms after the last key, and at once when
+  the editor changes file, the document changes or the window closes.
+
+- A draft outlives a change of file, a change of document and the window. When its file is
+  shown again the text is back, marked unsaved, and the strip says since when.
+- The document's most recent draft is the file the Code tab shows first.
+- Other files that hold drafts are chips in row 2 (`● cart.py`); the tab carries a dot.
+- A draft is dropped by **Save** and by **Discard changes**. Discard asks once: the first press
+  arms the button, the second drops the text.
+- Editing uses the browser's own command, so undo and redo work across `Tab`, indentation and
+  **Try this code**. The browser keeps one undo history for the whole window; an undo pressed in
+  another field (the ask line, the path box) is not allowed to change the code, and the reverse.
+
+Note: no question is asked when the window closes. The draft is the protection.
+
+#### 7.5.2 A file changed by another program
+
+While the Code tab is shown, the file's modification time is read every 2 s (one small request;
+none while another tab or no pane is shown).
+
+| State of the editor | What happens |
+|---------------------|--------------|
+| Nothing unsaved | The new text is loaded in place. The scroll position stays, the mark follows its line, the strip says `cart.py changed on disk and was reloaded.` |
+| Unsaved text, or a save refused for this reason | A bar that stays: **Keep mine (overwrite)**, **Take theirs (reload)**, **Show both** (their text, read-only, under the reader's). |
+| The file was removed | The text stays in the editor; the bar offers **Keep mine (write it again)**. |
+
+#### 7.5.3 The strip under the code
+
+The strip holds the editor's own notices. Other modules add lines to it:
+
+    // JavaScript, web/workspace.js: W is app.extensions.find(x => x.workspace).workspace
+    const id = W.strip.add({ kind: 'coach', text: 'This loop never ends.', line: 12,
+                             actions: [{ label: 'Explain', run: id => { /* ... */ } }] });
+    W.strip.remove(id);
+    W.strip.clear('coach');          // every line of one kind; clear() removes all
+
+    /**
+     * add() - put a line into the strip under the code.
+     * @kind: a word that styles the line and names it for clear(); 'notice' and 'warn' are the editor's.
+     * @text: the line.
+     * @line: a line of the file; shown as a link that puts the cursor there.
+     * @actions: buttons, [{label, title, run(id)}].
+     *
+     * Return: the id of the line, for remove().
+     */
+
+The strip is `aria-live="polite"`, one line high when empty, and scrolls within a third of the
+pane.
+
+#### 7.5.4 Keys
+
+| Where | Key | Goes to |
+|-------|-----|---------|
+| Terminal | every key but the three below, readline's included (`Ctrl+A`, `Ctrl+W`, `Ctrl+R`) | the shell |
+| Terminal, editor | `Alt+Left`, `Alt+Right`, `F6`, `Ctrl+Shift+letter` | the window, untouched (`Ctrl+Shift+C` also copies the terminal's selection) |
+| Tab row | `Left`, `Right` | the next tab; the row is one `Tab` stop |
+| Anywhere but a text field | `f` | puts the flow card away or brings it back |
+
+`app.showPane(id, { focus: true })` shows a tab and puts the keyboard into it: the text in Code,
+the shell in Terminal, the first control elsewhere.
+
+Warning: `Ctrl+W` in a real application window is the browser's key for closing the window.
+The tests send keys through the browser's debugging interface, which does not apply such
+shortcuts; that `Ctrl+W` reaches the shell in the installed application is not covered by a
+test (section 11).
+
+#### 7.5.5 A command that failed
+
+When a command's output holds a sign of failure (`Traceback`, `error:`, `command not found`,
+`No such file or directory`, `CUDA out of memory`, `FAILED`, ...), a bar appears under the
+terminal: `The last command failed.` and **Ask Claude**. One click asks what went wrong; the
+last lines of the terminal go with the question. Nothing is sent before that click. Only output
+that follows Enter is read, so text being typed is not taken for a failure.
+
+The answer appears under the terminal, in at most two fifths of the pane, with the command it
+suggests as a chip. The document is not written to. **Add to document** keeps the answer as a
+note after the passage in focus. A command that came from a note in the document is answered
+in the document, beside that note.
 
 ### 7.6 What Claude is told
 
@@ -416,7 +520,7 @@ With the pane open, each question carries a `<workspace>` section (program outpu
 `scripts/workspace-sample.mjs`):
 
     <workspace>
-    project: shop at /home/me/src/shop (document kind: spec)
+    project: shop at ~/src/shop (document kind: spec)
     the editor shows shop/cart.py, lines 1-4 of 4:
         1  import math
         2  
@@ -426,48 +530,115 @@ With the pane open, each question carries a `<workspace>` section (program outpu
     sh-5.3$ python -c "import shop.cart as c; print(c.cart_total([]))"
     0
     sh-5.3$
-    machine: cpu 17.0% of 8 cores; memory 3458 of 7679 MB; gpu: none that reports load
+    machine: cpu 23.5% of 8 cores; memory 5760 of 7679 MB; gpu: none that reports load
     </workspace>
+
+The editor's part is the text on screen, not the file on disk. With unsaved text the lines come
+from the editor (at most 80 lines of 200 characters), and once the keyboard has been in the
+text the caret line is named (program output of the same script, after one line was typed):
+
+    the editor shows shop/cart.py (unsaved changes), lines 1-5 of 5:
+        1  import math
+        2  
+        3  def cart_total(items):
+        4      return sum(i.price * i.qty for i in items)
+        5  TAX = 0.2
+    the caret is on line 5
+
+The ask line shows what will go with the next question, one chip per part, after the chip of
+the passage:
+
+    "The total is computed by…"  [+ cart.py 1-4 ×] [+ terminal 3 lines ×] [ screen ] [+ blender ×]
+
+| Chip | Sent | The `×` |
+|------|------|---------|
+| `+ cart.py 1-4` | the lines the editor shows | leaves it out of the next question only |
+| `+ terminal 3 lines` | the last lines of the terminal, at most 40 | the same |
+| `screen` | one picture of the screen, taken with `screen.command` when the question is asked | a switch: off by default, stays on until switched off, and is off again in the next document. Shown only when the capture program is installed. |
+| `+ <name>` | what a plugin adds (7.7) | leaves it out of the next question only |
 
 Host aliases are not included unless `remote.shareHosts` is true. Text that looks like a
 credential is replaced by `[hidden]` before it is sent: a word with a well-known key prefix
 (`sk-`, `ghp_`, `AKIA`, ...), the word after `Bearer`, the password in `scheme://user:password@host`,
 and, in terminal output and settings files, the value after a name such as `API_KEY=` or
-`password:`.
+`password:`. This applies to unsaved text in the editor as well.
 
-Warning: this hiding is a pattern match, not a guarantee. The last 40 lines of the terminal go
-with every question asked while the pane is open. Close the pane to send none of it.
+Warning: this hiding is a pattern match, not a guarantee. Look at the chips before asking; an
+`×` or a closed pane sends none of that part.
 
 ### 7.7 Plugins
 
 A plugin is a JavaScript module in `~/.config/margin/plugins/`. The page loads each one after
-its own modules and calls `init(app)`. A plugin that fails to start is reported and skipped.
+its own modules and calls `init(app)`. The example is `share/plugins/blender.js` (the tests
+load it); its core:
 
-    // ~/.config/margin/plugins/blender.js                    JavaScript
+    // share/plugins/blender.js                                JavaScript
     export function init(app) {
-        app.addPane({ id: 'blender', title: 'Blender',        // a tab in the side pane
-                      mount: host => { host.textContent = 'scene: Cube, Light, Camera'; } });
+        let state = null;
+        const pane = app.addPane({
+            id: 'blender', title: 'Blender',                   // a tab in the side pane
+            empty: 'Nothing from Blender yet.',                // shown while the pane holds nothing
+            when: doc => doc.work?.kind !== 'ops',             // no tab beside a runbook
+            mount: host => {},
+            onShow: () => read(),
+        });
+        async function read() {
+            const r = await app.run('state');                  // a command listed in config.json
+            state = r.ok ? JSON.parse(r.stdout) : null;
+            if (state) { pane.el.textContent = `object: ${state.object}`; pane.badge(true); }
+        }
         return {
-            onDoc: doc => { /* a document opened: doc.title, doc.work.kind, doc.work.project */ },
-            onFocus: block => { /* the passage in focus changed */ },
-            onAsk: () => ({ extra: [{ name: 'blender', text: 'active object: Cube; mode: EDIT' }] }),
+            onDoc: () => { read(); },
+            onAsk: () => state ? { extra: [{ name: 'blender', text: `active object: ${state.object}` }] } : null,
         };
     }
+
+    /**
+     * app.addPane() - add a tab to the side pane.
+     * @id, @title: the tab's name in code and on screen.
+     * @mount: called once with the pane's element, when the tab is first shown.
+     * @onShow, @onHide: called when the tab comes forward and when it goes back.
+     * @when: the tab is offered only for documents for which when(doc) is true.
+     * @empty: text shown, centred and muted, while the pane holds nothing.
+     * @pad: false for a pane that lays out its whole area itself. Default: padding, and it scrolls.
+     * @focus: puts the keyboard on the pane's main control. Default: its first control.
+     *
+     * Return: {el, show(how), badge(n), setTitle(text), setEmpty(text)}. badge(3) writes a count
+     * on the tab, badge(true) a ring, badge(null) removes it; showing the tab removes it too.
+     */
 
 | Hook | Called when | May return |
 |------|-------------|------------|
 | `onDoc(doc)` | a document opens | |
 | `onFocus(block, source)` | the passage in focus changes (`click`, `gaze`, ...) | |
-| `onAsk()` | a question is sent | `{ extra: [{ name, text }] }`: text Claude is told with the question (3,000 characters per entry, 6 entries) |
+| `onAsk(off, send)` | a question is sent (`send`), or the ask line is drawn | `{ extra: [{ name, text }] }`: text Claude is told with the question (3,000 characters per entry, 6 entries). Each entry is a chip in the ask line. |
 | `onRun(cmd)` | the reader presses a command Claude suggested | `true` if handled |
 | `onCodeLink(link)` | Claude points at code | |
 | `onEvent(ev)` | the server sends an event for this document | |
+| `onKey(e)` | a key is pressed outside a text field | |
+
+A plugin that fails to start, or a hook that throws, does not stop the reader or the other
+plugins. It is named once: in the console (`plugin flaky.js: onDoc failed: ...`), in a toast,
+and in the Machine tab, which lists every plugin as `loaded`, `did not start: ...` or
+`<hook> failed: ...`.
+
+The command bridge lets a plugin read the state of another program without giving the page a
+shell. `app.run(name)` runs a command the reader listed for that plugin:
+
+    // ~/.config/margin/config.json                            JSON
+    "plugins": { "blender": { "commands": { "state": ["cat", "/tmp/margin-blender.json"] } } }
+
+| Rule | Value |
+|------|-------|
+| What runs | exactly the listed words; nothing the page sends is added. No shell: a string is split at spaces. |
+| Who may run it | the plugin whose file name is the key (`blender.js` → `blender`) |
+| A name that is not listed | refused with status 403 |
+| Time | stopped after 2 s (`timedOut: true`) |
+| Output | standard output, cut at 64 kB = 65,536 bytes (`truncated: true`) |
+| Result | `{ok, code, stdout, truncated, timedOut}` |
 
 Warning: a plugin runs with the page's rights. It can read the open document and send
 requests to the local server. Install only plugins you wrote or read.
-
-No Blender plugin is included. The example above is the one the tests load; it shows the
-parts such a plugin needs: a pane, text added to every question, and the screenshot option.
 
 ## 8. Design and security
 
@@ -547,10 +718,11 @@ The background map call (section 7.3) took 11.8, 9.8 and 10.8 s with the real se
 
 ## 10. Tests
 
-    cargo test                            # 34 tests: HTTP parser, reply parser, store, speech text,
-                                          #   terminal, document triage, index, links, credential hiding
+    cargo test                            # 39 tests: HTTP parser, reply parser, store, speech text,
+                                          #   terminal, document triage, index, links, credential hiding,
+                                          #   editor excerpt, plugin commands, the reader's corrections
     node --test test/unit/                # 42 tests: time filter, placement, scenes, gaze simulation, focus vote, highlighter
-    node --test --test-concurrency=1 test/e2e/     # 56 browser and launcher tests
+    node --test --test-concurrency=1 test/e2e/     # 67 browser and launcher tests
     MARGIN_E2E_LIVE=1 node --test test/e2e/live.test.js    # 4 tests against the real services
 
 | File | Tests | Subject |
@@ -559,7 +731,7 @@ The background map call (section 7.3) took 11.8, 9.8 and 10.8 s with the real se
 | `test/e2e/voice.test.js` | 8 | audio on and off, hold Space to talk |
 | `test/e2e/draw.test.js` | 5 | pointer, caption placement, animated scenes |
 | `test/e2e/gaze.test.js` | 9 | calibration, gaze focus, scrolling, triple blink, camera path |
-| `test/e2e/work.test.js` | 16 | triage, code links, moved code, editor, terminal, failed command, machine, plugins, flow card, lesson |
+| `test/e2e/work.test.js` | 27 | triage, code links, moved code, drafts, undo, files changed on disk, what Claude is told, pane widths 409 and 280 px, keys, terminal, failed command, ask-line chips, machine, plugins and their commands, flow card, correcting kind and project, pane memory, lesson |
 | `test/e2e/launch.test.js` | 5 | the `margin` command: start, reuse, errors, stop; the install script in a home of its own |
 
 The browser tests drive the built binary with real mouse and key events. Claude is replaced by
@@ -577,6 +749,10 @@ directories.
 - Linux only. The window is the user's Chromium-based browser in app mode, not a native window.
 - The kind of a document is a keyword guess until Claude has read it. Definitions are found by
   the first word of a line, not by parsing: a definition written in another form is not indexed.
+- Not verified in the installed application window: that `Ctrl+W`, `Ctrl+N` and `Ctrl+T` typed
+  in the terminal reach the shell and not the browser (section 7.5.4).
+- Drafts live in the page's storage (about 5 MB for all of them). When it is full the strip
+  says so, and the text stays in memory until the window closes.
 - Not verified: a real screenshot command on a desktop, a GPU that reports load, an ssh
   connection to a remote machine, any plugin for a third-party program such as Blender. The
   tests use a stand-in screenshot command and a stand-in editor.
