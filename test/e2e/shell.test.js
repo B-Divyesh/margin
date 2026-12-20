@@ -27,10 +27,11 @@ function recorder(name, tail = '') {
 	return { file, calls: () => { try { return fs.readFileSync(log, 'utf8').split('----\n').filter(Boolean).map(c => c.replace(/\n$/, '').split('\n')); } catch { return []; } } };
 }
 /** serverWith() - a server with its own directories and the given config.json. */
-async function serverWith(name, config, env = {}) {
+async function serverWith(name, config, env = {}, plugins = []) {
 	const d = path.join(dir, name);
-	fs.mkdirSync(path.join(d, 'config'), { recursive: true });
+	fs.mkdirSync(path.join(d, 'config/plugins'), { recursive: true });
 	fs.writeFileSync(path.join(d, 'config/config.json'), JSON.stringify(config));
+	for (const p of plugins) fs.copyFileSync(p, path.join(d, 'config/plugins', path.basename(p)));
 	const s = await startServer({ dir: d, env: { XDG_RUNTIME_DIR: emptyRt, SHELL: '/bin/sh', PS1: '$ ', ENV: '', ...env } });
 	s.exited = new Promise(r => s.proc.once('exit', code => r(code)));
 	s.pages = async () => (await (await s.api('/api/pages')).json()).pages;
@@ -221,13 +222,14 @@ test('a web link in a document opens in the default browser, not inside Margin',
 	} finally { await server.stop(); }
 });
 
-test('windows of other programs are listed, and one of them is photographed for Claude', async () => {
+test('windows of other programs are listed, and the one the reader chooses is photographed for Claude', async () => {
 	const png = path.join(dir, 'window.png');
 	fs.writeFileSync(png, Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAFklEQVQImWP8z8Dwn4EIwESMolGFNFQIAIZtAg7QF5wLAAAAAElFTkSuQmCC' + 'A'.repeat(120), 'base64'));
 	const mode = path.join(dir, 'grim-mode');
 	// stands for grim: writes a PNG; in mode "no-T" it cannot capture a window by identifier, as on a compositor without that protocol
 	const grim = recorder('grim', `if [ "$(cat ${mode} 2>/dev/null)" = no-T ] && [ "$1" = -T ]; then echo "cannot find toplevel" >&2; exit 1; fi\ncat ${png}`);
-	const server = await serverWith('windows', { screen: { command: `${grim.file} -s 1 -` } }, { XDG_RUNTIME_DIR: hypr.rt });
+	// the plugin shipped in share/plugins/ is the picker: a tab that lists the windows
+	const server = await serverWith('windows', { screen: { command: `${grim.file} -s 1 -` } }, { XDG_RUNTIME_DIR: hypr.rt }, [path.join(ROOT, 'share/plugins/window.js')]);
 	try {
 		const list = await (await server.api('/api/sys/windows')).json();
 		assert.deepEqual(list, { hyprland: true, windows: [
@@ -238,43 +240,59 @@ test('windows of other programs are listed, and one of them is photographed for 
 		] }, 'the window focused last comes first; Margin\'s own windows and unmapped ones are left out');
 		const r = await Reader.open(browser, server, SAMPLE);
 		const id = await r.ev(() => window.__margin.doc.id);
-		const errors = [];
+		const pictures = () => server.mockLog().filter(l => l.turn).pop().images;
+		const rows = () => r.ev(() => [...document.querySelectorAll('#pane-window label')].map(l => l.textContent.trim()));
+		const choose = async text => { const n = (await rows()).indexOf(text); assert.ok(n >= 0, text); await r.page.click(`#pane-window label:nth-of-type(${n + 1}) input`); };
+		// the reader opens the Workspace, goes to the Window tab and picks a window
+		await r.page.click('#side-toggle');
+		await r.page.click('#side-tabs button[data-id="window"]');
+		await r.page.waitForFunction(() => document.querySelectorAll('#pane-window label').length === 5, { timeout: 5000 });
+		assert.deepEqual(await rows(), ['None', 'Scheduling notes - Mozilla Firefox (firefox, workspace 2)', 'sh (Alacritty, workspace 2)', 'Blender [untitled.blend] (blender, workspace 5)', 'Dashboard (brave-127.0.0.1__-Default, workspace 6)']);
+		await r.click('p');
+		await r.ask('what do you see');
+		assert.equal(await pictures(), 0, 'nothing is photographed until a window is chosen');
+		assert.deepEqual(grim.calls(), []);
+		await choose('Scheduling notes - Mozilla Firefox (firefox, workspace 2)');
+		await r.ask('what does that window show');
+		assert.equal(await pictures(), 1, 'one picture went with the question');
+		assert.deepEqual(grim.calls(), [['-T', '18000011', '-']], 'the program of screen.command, with the window identifier as its own argument');
+		// the compositor cannot capture by identifier: the rectangle of the window, because it is on the workspace that is shown
+		fs.writeFileSync(mode, 'no-T');
+		await r.ask('and now');
+		assert.equal(await pictures(), 1);
+		assert.deepEqual(grim.calls().slice(1), [['-T', '18000011', '-'], ['-s', '1', '-g', '958,50 944x1020', '-']], 'the geometry is one argument, spaces included');
+		// a window on a workspace that is not shown has no rectangle on screen: nothing is sent, and the reader is told why
+		await choose('Blender [untitled.blend] (blender, workspace 5)');
+		await r.ask('and the model');
+		assert.equal(await pictures(), 0);
+		assert.deepEqual(grim.calls().slice(3), [['-T', '1800000f', '-']], 'never the whole screen instead');
+		assert.equal(await r.ev(() => document.getElementById('toast').textContent), 'No picture was sent: the window "Blender [untitled.blend]" is on a workspace that is not shown; nothing was sent');
+		// back to None: no picture, no capture
+		fs.writeFileSync(mode, '');
+		await choose('None');
+		const calls = grim.calls().length;
+		await r.ask('just the text');
+		assert.equal(await pictures(), 0);
+		assert.equal(grim.calls().length, calls);
+		// what a page could send besides: Margin's own window, a window that is gone, something that is not an identifier
 		await r.ev(() => { window.__screenErrors = []; window.__margin.extensions.push({ onEvent: ev => { if (ev.type === 'screen_error') window.__screenErrors.push(ev.error); } }); });
-		const screenErrors = () => r.ev(() => window.__screenErrors);
-		/** ask() - a question with `screen` set as the page would send it; Return: how many pictures went with it. */
 		const ask = async screen => {
 			const n = server.mockLog().filter(l => l.turn).length;
 			assert.equal((await post(server, `/api/doc/${id}/ask`, { question: 'what does that window show', screen })).status, 200);
 			assert.ok(await until(() => server.mockLog().filter(l => l.turn).length > n, 10e3) >= 0, 'the question reached Claude');
-			return server.mockLog().filter(l => l.turn).pop().images;
+			return pictures();
 		};
-		// one window, by its identifier
-		assert.equal(await ask('18000011'), 1);
-		assert.deepEqual(grim.calls(), [['-T', '18000011', '-']], 'the program of screen.command, with the window identifier as its own argument');
-		// the compositor cannot capture by identifier: the rectangle of the window, because it is on the workspace that is shown
-		fs.writeFileSync(mode, 'no-T');
-		assert.equal(await ask('18000011'), 1);
-		assert.deepEqual(grim.calls().slice(1), [['-T', '18000011', '-'], ['-s', '1', '-g', '958,50 944x1020', '-']], 'the geometry is one argument, spaces included');
-		// a window on a workspace that is not shown has no rectangle on screen: nothing is sent, and the page is told why
-		assert.equal(await ask('1800000f'), 0);
-		assert.deepEqual(grim.calls().slice(3), [['-T', '1800000f', '-']], 'never the whole screen instead');
-		assert.ok(await until(async () => (await screenErrors()).length === 1) >= 0);
-		assert.match((await screenErrors())[0], /^the window "Blender \[untitled\.blend\]" is on a workspace that is not shown; nothing was sent$/);
-		// Margin's own window, a window that is gone, and something that is not an identifier
-		fs.writeFileSync(mode, '');
-		const calls = grim.calls().length;
 		assert.equal(await ask('1800000c'), 0, 'Margin does not photograph itself');
 		assert.equal(await ask('18009999'), 0);
 		assert.equal(await ask('-o eDP-1'), 0);
 		assert.equal(grim.calls().length, calls, 'the capture program was not started for any of them');
-		assert.ok(await until(async () => (await screenErrors()).length === 4) >= 0);
-		assert.deepEqual((await screenErrors()).slice(1), ['that window is no longer open', 'that window is no longer open', 'not a window identifier']);
+		assert.ok(await until(async () => (await r.ev(() => window.__screenErrors.length)) === 3) >= 0);
+		assert.deepEqual(await r.ev(() => window.__screenErrors), ['that window is no longer open', 'that window is no longer open', 'not a window identifier']);
 		// the whole screen, as before: the command as configured (the default is now `grim -s 1 -`, logical pixels)
 		assert.equal(await ask(true), 1);
 		assert.deepEqual(grim.calls().pop(), ['-s', '1', '-']);
-		assert.equal(await ask(undefined), 0, 'and nothing unless the reader switched it on');
 		assert.ok(hypr.requests().every(q => q === 'j/clients' || q === 'j/monitors'), 'the compositor was only asked, never told');
-		assert.deepEqual(r.errors.concat(errors), []);
+		assert.deepEqual(r.errors, []);
 	} finally { await server.stop(); }
 	// without Hyprland the list is empty and says so
 	const plain = await serverWith('nohypr', {});
