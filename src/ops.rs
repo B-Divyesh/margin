@@ -12,6 +12,15 @@
 //!     <codelink block="b12" file="a.py" start="3" end="9">why</codelink>
 //!     <run>shell command</run>                 suggestion, never executed automatically
 //!     <ask>question for the reader</ask>
+//!     <open tab="code" file="a.py" line="3"/>  open the workspace pane, a tab, a file (void)
+//!     <propose file="a.py" at="end">code</propose>   code offered in the editor, raw text
+//!     <hint file="a.py" line="3" level="1">text</hint>   one line under the code
+//!     <goto block="b12" phrase="x"/>           show a passage (void)
+//!     <step block="b12" file="a.py" start="3" end="9">caption</step>   one step of a walk
+//!     <none why="..."/>                        nothing to add (void)
+//!
+//! A void tag never holds content. It ends at its opening tag, written "<open .../>" or
+//! "<open ...>"; a closing tag that follows at once ("</open>") is swallowed.
 //!
 //! Text outside any tag is collected and returned by end() as stray text, so a reply that
 //! ignores the protocol is still shown (as a note).
@@ -20,7 +29,9 @@
 //! an unfinished opening tag outside an op, a possible prefix of the closing tag inside one.
 use serde_json::{json, Map, Value};
 
-pub const TAGS: [&str; 9] = ["note", "rewrite", "gloss", "draw", "scene", "point", "codelink", "run", "ask"];
+pub const TAGS: [&str; 15] = ["note", "rewrite", "gloss", "draw", "scene", "point", "codelink", "run", "ask", "open", "propose", "hint", "goto", "step", "none"];
+/// Tags that never hold content: closed at once, whether or not they are written self-closing.
+pub const VOID: [&str; 3] = ["open", "goto", "none"];
 /// An opening tag longer than this is not a tag; the text is released as it is.
 const MAX_OPEN_TAG: usize = 600;
 
@@ -153,6 +164,8 @@ pub struct OpParser {
     cur: Option<Cur>,
     n: u32,
     stray: String,
+    /// A void tag written without "/" has just ended: its closing tag may still follow.
+    after_void: bool,
 }
 
 impl Default for OpParser {
@@ -161,7 +174,7 @@ impl Default for OpParser {
 
 impl OpParser {
     pub fn new() -> Self {
-        OpParser { buf: String::new(), cur: None, n: 0, stray: String::new() }
+        OpParser { buf: String::new(), cur: None, n: 0, stray: String::new(), after_void: false }
     }
 
     /// feed() - consume one chunk of reply text, calling @emit for each event it completes.
@@ -194,6 +207,20 @@ impl OpParser {
                 return;
             }
             // Outside an op: look for the next opening tag.
+            if self.after_void {
+                // "</open>", "</goto>" or "</none>" directly after its void tag: swallow it. Hold back while it may still arrive.
+                let t = self.buf.trim_start();
+                let lead = self.buf.len() - t.len();
+                let (mut wait, mut swallow) = (false, 0);
+                for v in VOID {
+                    let close = format!("</{v}>");
+                    if t.starts_with(&close) { swallow = lead + close.len(); break; }
+                    if !t.is_empty() && close.starts_with(t) { wait = true; }
+                }
+                if swallow == 0 && (t.is_empty() || wait) { return; }            // only white space, or part of a closer, so far
+                self.buf.drain(..swallow);
+                self.after_void = false;
+            }
             let mut from = 0;
             let mut found = None;
             let mut keep_from = self.buf.len();
@@ -216,8 +243,9 @@ impl OpParser {
             let id = format!("op{}", self.n);
             let attrs = parse_attrs(&attrs);
             emit(Event::Start { id: id.clone(), tag, attrs: attrs.clone() });
-            if selfclose {
+            if selfclose || VOID.contains(&tag) {
                 emit(Event::End { id, tag, attrs, content: String::new(), truncated: false });
+                self.after_void = !selfclose;
             } else {
                 self.cur = Some(Cur { id, tag, attrs, content: String::new(), close: format!("</{tag}>") });
             }
@@ -366,6 +394,130 @@ mod tests {
             vec![("block".into(), "b1".into()), ("phrase".into(), "the \"sum\"".into()), ("n".into(), "3".into()), ("q".into(), "a & b < c".into())]);
         assert_eq!(parse_attrs("AFTER = \"b2\" stray after='b3'"), vec![("after".into(), "b3".into())]);
         assert!(parse_attrs("").is_empty());
+    }
+
+    /// A direct reply that uses every new tag next to old ones.
+    const DIRECT: &str = r#"<open tab="code" file="01_mlp_backprop.py" line="40" end="52"/>
+<propose file="01_mlp_backprop.py" at="end" label="starter for backward()">def backward(x, y, cache):
+    # if a < b and b > c: the parser must not treat this as a tag
+    s = "</propos" + "e-like text, </note> inside code, <hint> too"
+    dz2 = cache["a2"] - y          # &lt; stays as typed
+    return dz2
+</propose>
+<step block="b3k9f2" phrase="chain rule" file="01_mlp_backprop.py" start="40" end="44" title="Backward pass in 3 steps">The loss gradient enters here.</step>
+<step block="b7aa10" file="01_mlp_backprop.py" start="45" end="52">Each layer multiplies by its local derivative.</step>
+<step block="b91c3d">The update subtracts lr times the gradient.</step>
+<note after="b3k9f2"><p>dz2 = a2 &minus; y for softmax with cross-entropy.</p></note>
+<run>python 01_mlp_backprop.py</run>"#;
+    /// A coach reply: at most a hint and a goto.
+    const COACH: &str = r#"<hint file="01_mlp_backprop.py" line="47" level="1" block="b7aa10">Check the shape of a1 here: (4, 3) times (4, 2) cannot multiply.</hint>
+<goto block="b7aa10" phrase="a1.T"/>"#;
+
+    /// Split @text at random places @n times (seeded), every third time into pieces of 1 to 3 characters.
+    fn chunkings(text: &str, n: usize, mut f: impl FnMut(&[&str])) {
+        let bounds: Vec<usize> = text.char_indices().map(|(i, _)| i).chain([text.len()]).collect();
+        let mut seed: u32 = 42;
+        let mut rnd = move || { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); seed as f64 / 4294967296.0 };
+        for k in 0..n {
+            let mut chunks = Vec::new();
+            let mut i = 0;
+            while i < bounds.len() - 1 {
+                let m = 1 + (rnd() * if k % 3 == 0 { 3.0 } else { 40.0 }) as usize;
+                let j = (i + m).min(bounds.len() - 1);
+                chunks.push(&text[bounds[i]..bounds[j]]);
+                i = j;
+            }
+            f(&chunks);
+        }
+    }
+    fn by_char(text: &str) -> (Vec<Op>, String) {
+        let chars: Vec<String> = text.chars().map(String::from).collect();
+        let (ops, stray, _) = collect(&chars.iter().map(String::as_str).collect::<Vec<_>>());
+        (ops, stray)
+    }
+
+    #[test]
+    fn the_six_new_tags_from_a_whole_reply() {
+        let (ops, stray, _) = collect(&[DIRECT]);
+        assert_eq!(ops.iter().map(|o| o.0).collect::<Vec<_>>(), ["open", "propose", "step", "step", "step", "note", "run"]);
+        assert_eq!(stray, "");
+        assert_eq!(ops[0].1, vec![("tab".into(), "code".into()), ("file".into(), "01_mlp_backprop.py".into()), ("line".into(), "40".into()), ("end".into(), "52".into())]);
+        assert_eq!((ops[0].2.as_str(), ops[0].3), ("", false), "a void tag has no content and is not truncated");
+        assert_eq!(attr(&ops[1], "label"), "starter for backward()");
+        // code is kept as typed: "<" in a comparison, a closing tag of another op, an opening tag, an entity
+        assert!(ops[1].2.starts_with("def backward(x, y, cache):\n    # if a < b and b > c:"));
+        assert!(ops[1].2.contains("\"</propos\" + \"e-like text, </note> inside code, <hint> too\""));
+        assert!(ops[1].2.contains("# &lt; stays as typed") && ops[1].2.ends_with("    return dz2\n"));
+        assert_eq!((attr(&ops[2], "title"), ops[2].2.as_str()), ("Backward pass in 3 steps", "The loss gradient enters here."));
+        assert_eq!(ops[4].1, vec![("block".to_string(), "b91c3d".to_string())]);
+        let (ops, stray, _) = collect(&[COACH]);
+        assert_eq!(stray, "");
+        assert_eq!(ops.iter().map(|o| o.0).collect::<Vec<_>>(), ["hint", "goto"]);
+        assert_eq!((attr(&ops[0], "line"), attr(&ops[0], "level"), attr(&ops[0], "block")), ("47", "1", "b7aa10"));
+        assert_eq!(ops[0].2, "Check the shape of a1 here: (4, 3) times (4, 2) cannot multiply.");
+        assert_eq!(ops[1].1, vec![("block".to_string(), "b7aa10".to_string()), ("phrase".to_string(), "a1.T".to_string())]);
+    }
+
+    #[test]
+    fn new_tags_survive_any_chunking() {
+        // a void tag written without "/" is in the third text: the tag list alone would let it swallow the hint
+        let bare = "<open file=\"01_mlp_backprop.py\" line=\"40\">\n<hint file=\"01_mlp_backprop.py\" line=\"47\">Check the shape.</hint>";
+        for text in [DIRECT, COACH, bare, "<none>\n</none>\n<goto block=\"b1\"></goto> <note after=\"b1\">x</note>"] {
+            let (want, want_stray, _) = collect(&[text]);
+            let mut n = 0;
+            chunkings(text, 2000, |c| { let (ops, stray, _) = collect(c); assert_eq!((&ops, &stray), (&want, &want_stray), "split {n} of {text:?}"); n += 1; });
+            assert_eq!(n, 2000);
+            assert_eq!(by_char(text), (want, want_stray), "one character at a time: {text:?}");
+        }
+    }
+
+    #[test]
+    fn void_tags() {
+        let (ops, stray, _) = collect(&["<open file=\"01_mlp_backprop.py\" line=\"40\">\n<hint file=\"01_mlp_backprop.py\" line=\"47\">Check the shape.</hint>"]);
+        assert_eq!(stray, "");
+        assert_eq!(ops.iter().map(|o| (o.0, o.2.as_str(), o.3)).collect::<Vec<_>>(), [("open", "", false), ("hint", "Check the shape.", false)], "written without \"/\", the tag still ends at once");
+        for s in ["<none/>", "<none>", "<none></none>", "<none why=\"the reader is typing steadily\"/>", "<none>\n</none>\n", "<none />", "<goto block=\"b1\"></goto>", "<open tab=\"term\"> </open>"] {
+            let (ops, stray, _) = collect(&[s]);
+            assert_eq!((ops.len(), stray.as_str()), (1, ""), "{s}");
+            assert_eq!(by_char(s), (ops, stray), "{s}");
+        }
+        let (ops, _, _) = collect(&["<none why=\"the reader is typing steadily\"/>"]);
+        assert_eq!(attr(&ops[0], "why"), "the reader is typing steadily");
+        // a closing tag is swallowed only directly after its void tag
+        let (ops, stray, _) = collect(&["<goto block=\"b1\"> </got", " it"]);
+        assert_eq!((ops.len(), stray.as_str()), (1, "</got it"));
+        let (ops, stray, _) = collect(&["<none/> text </none>"]);
+        assert_eq!((ops.len(), stray.as_str()), (1, "text </none>"));
+        // content after a void tag belongs to nothing: it is stray, and the next op is intact
+        let (ops, stray, _) = collect(&["<goto block=\"b1\">see here</goto><note after=\"b1\">x</note>"]);
+        assert_eq!((ops.iter().map(|o| o.0).collect::<Vec<_>>(), stray.as_str()), (vec!["goto", "note"], "see here</goto>"));
+        // unquoted attribute values
+        let (ops, _, _) = collect(&["<open file=src/a.py line=3/>"]);
+        assert_eq!(ops[0].1, vec![("file".to_string(), "src/a.py".to_string()), ("line".to_string(), "3".to_string())]);
+    }
+
+    #[test]
+    fn no_tag_name_starts_another() {
+        // scan_open() gives up at the first name that matches as a prefix, so "<notes>" can never become a tag after "<note>"
+        for a in TAGS { for b in TAGS { assert!(a == b || !b.starts_with(a), "{a} is a prefix of {b}"); } }
+        assert_eq!(TAGS.len(), 15);
+        for v in VOID { assert!(TAGS.contains(&v)); }
+        let (ops, _, _) = collect(&["<opened> <stepper>x</stepper> <hints> <nonesuch/> <gotos>"]);
+        assert_eq!(ops.len(), 0);
+    }
+
+    #[test]
+    fn limits_of_a_proposal() {
+        // code that holds the literal closing tag ends the proposal there
+        let (ops, stray, _) = collect(&["<propose file=\"a.py\" at=\"end\">print(\"</propose>\")\nmore = 1\n</propose>"]);
+        assert_eq!((ops.len(), ops[0].2.as_str(), stray.as_str()), (1, "print(\"", "\")\nmore = 1\n</propose>"));
+        // an opening tag over 600 bytes is not a tag
+        let long = format!("<step block=\"b1\" phrase=\"{}\">caption</step>", "x".repeat(600));
+        let (ops, stray, _) = collect(&[&long]);
+        assert_eq!((ops.len(), stray.len()), (0, long.len()));
+        // a proposal cut off by Stop arrives marked truncated
+        let (ops, _, _) = collect(&["<propose file=\"a.py\" at=\"end\">def f():\n    return"]);
+        assert_eq!(ops, vec![("propose", vec![("file".to_string(), "a.py".to_string()), ("at".to_string(), "end".to_string())], "def f():\n    return".to_string(), true)]);
     }
 
     #[test]

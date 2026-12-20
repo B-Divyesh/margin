@@ -139,7 +139,9 @@ const KINDS: &[(&str, &[(&str, f64)])] = &[
 ///   +2  the text names the repository directory
 /// A folder that is no repository is a candidate too when it is the document's directory or one
 /// of the two above it (never the home directory): the lesson files beside a course document.
-/// It scores only by the files named, and needs two of them.
+/// It scores by the files named and needs two code files, or one named three times; see
+/// coach::folder_points() and coach::refused(). A document that names no project takes the
+/// folder of its directory (coach::inherited_root()).
 pub fn analyse(doc: &Doc) -> Space {
     let text = store::doc_text(doc, 300_000);
     let low = text.to_lowercase();
@@ -165,7 +167,7 @@ pub fn analyse(doc: &Doc) -> Space {
     for _ in 0..3 {
         let Some(p) = up else { break };
         if p.parent().is_none() || home.as_deref().is_some_and(|h| h.starts_with(p)) { break; }
-        if !cands.iter().any(|c| c == p) { cands.push(p.to_path_buf()); }
+        if !cands.iter().any(|c| c == p) && crate::coach::refused(p).is_empty() { cands.push(p.to_path_buf()); }
         up = p.parent();
     }
     let mut best: Option<(f64, PathBuf, Vec<String>, Vec<Value>)> = None;
@@ -174,14 +176,15 @@ pub fn analyse(doc: &Doc) -> Space {
         let (mut pts, mut why, mut found) = (0.0, Vec::new(), Vec::new());
         if inside_repo.as_deref() == Some(&root) { pts += 5.0; why.push("the document is inside this repository".to_string()); }
         for (p, line) in &refs { if found.len() < 10 && root.join(p).is_file() { found.push(json!({ "path": p, "line": line })); } }
-        if folder && found.len() < 2 { continue; }
+        if folder { match crate::coach::folder_points(&root, &doc.dir, &refs, &text, &mut found) { Some((extra, reasons)) => { pts += extra; why.extend(reasons); } None => continue } }
         if !found.is_empty() { pts += 2.0 * found.len() as f64; why.push(format!("{} file path{} named in the text exist{} {}", found.len(), if found.len() == 1 { "" } else { "s" }, if found.len() == 1 { "s" } else { "" }, if folder { "in this folder" } else { "here" })); }
         let remote = remote_of(&root);
         if remote.contains('/') && low.contains(&format!("github.com/{}", remote.to_lowercase())) { pts += 6.0; why.push(format!("the text links to github.com/{remote}")); }
         let dir_name = root.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
         if dir_name.len() >= 4 && low.split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_').any(|w| w == dir_name) { pts += 2.0; why.push(format!("the text names \"{dir_name}\"")); }
-        if pts >= 3.0 && best.as_ref().is_none_or(|b| pts > b.0) { best = Some((pts, root, why, found)); }
+        if (pts >= 3.0 || folder) && best.as_ref().is_none_or(|b| pts > b.0) { best = Some((pts, root, why, found)); }
     }
+    let best = best.or_else(|| crate::coach::inherited_root(doc).map(|(root, why)| (0.0, root, vec![why], Vec::new())));
 
     let score_list: Vec<Value> = scores.iter().map(|(k, v)| json!([k, (v * 10.0).round() / 10.0])).collect();
     // A scratch file in the language the document's code is written in, and the command that runs it.
@@ -191,6 +194,7 @@ pub fn analyse(doc: &Doc) -> Space {
     let mut reasons = vec![if kind == "other" { "no kind stands out".to_string() } else { format!("reads as {kind} ({:.0} % of keyword weight)", confidence * 100.0) }];
     match best {
         Some((pts, root, why, found)) => {
+            crate::coach::remember_root(&doc.dir, &root);
             reasons.extend(why);
             let (branch, head) = head_of(&root);
             // The files the text names say more about the language than its words do.
@@ -586,7 +590,7 @@ impl Work {
         let files: Vec<&str> = ix.files.iter().take(400).map(String::as_str).collect();
         let prompt = format!("<document title=\"{}\" kind=\"{}\">\n{}\n</document>\n<project root=\"{}\">\n{}\n</project>", html_escape(&doc.title), s.kind.lock().unwrap(), blocks, s.root.display(), files.join("\n"));
         let schema: Value = serde_json::from_str(MAP_SCHEMA).unwrap();
-        let (v, _) = claude::once(&prompt, &OnceOpts { cwd: Some(s.root.clone()), add_dirs: vec![], system_prompt: MAP_PROMPT, schema: Some(&schema), model: "", effort: "low", tools: "Read,Grep,Glob", timeout: Duration::from_secs(240) })?;
+        let (v, _) = claude::once(&prompt, &OnceOpts { cwd: Some(s.root.clone()), add_dirs: vec![], system_prompt: MAP_PROMPT, schema: Some(&schema), model: "", effort: "low", tools: "Read,Grep,Glob", timeout: Duration::from_secs(240), ..Default::default() })?;
         let check = |l: &Value| -> Option<Value> {
             let file = l["file"].as_str()?.trim_start_matches("./");
             let path = s.root.join(file);
@@ -696,6 +700,7 @@ pub fn route(ctx: &Arc<Ctx>, req: &Request, segs: &[&str]) -> Option<Result<Resp
                 }
                 ok(json!({ "links": links }))
             }
+            ("POST", ["work", "passage"]) => crate::coach::passage_route(&doc, &s, &req.json()?),
             ("POST", ["work", "map"]) => {
                 if s.mode != "project" { return fail(409, "no project is connected to this document"); }
                 if req.json().map(|q| q["auto"] == true).unwrap_or(false) {
@@ -759,6 +764,48 @@ pub fn route(ctx: &Arc<Ctx>, req: &Request, segs: &[&str]) -> Option<Result<Resp
             _ => fail(404, "no such route"),
         }
     })())
+}
+
+// ------------------------------------------------------------------------------------ for coach.rs
+
+/// is_code() - true for a path with the extension of a source file.
+pub(crate) fn is_code(path: &str) -> bool { CODE_EXT.contains(&ext_of(path)) }
+/// is_listed() - true for a path the index would list: source, text or build file.
+pub(crate) fn is_listed(path: &str) -> bool { let e = ext_of(path); CODE_EXT.contains(&e) || TEXT_EXT.contains(&e) || BUILD_FILES.contains(&path.rsplit('/').next().unwrap_or(path)) }
+/// settings_file() - holds_settings(), for the coach: such a file never starts a coach turn.
+pub(crate) fn settings_file(file: &str) -> bool { holds_settings(file) }
+/// definitions_around() - the definitions that enclose line @at (1-based), innermost first.
+/// @lines: the file or a part of it; @first: the line number of lines[0].
+///
+/// Return: [(name, first line, last line)]. A definition counts when it starts at @at or is
+/// indented less than @at and, by indentation, has not ended before it.
+pub(crate) fn definitions_around(lines: &[&str], first: usize, at: usize) -> Vec<(String, usize, usize)> {
+    let indent = |l: &str| l.len() - l.trim_start().len();
+    let mut out = Vec::new();
+    if at < first || at >= first + lines.len() { return out; }
+    let here = at - first;
+    // a blank line takes the indentation of the code above it
+    let mut level = (0..=here).rev().map(|i| lines[i]).find(|l| !l.trim().is_empty()).map(indent).unwrap_or(0) + 1;
+    for i in (0..=here).rev() {
+        let l = lines[i];
+        if l.trim().is_empty() || indent(l) >= level { continue; }
+        level = indent(l);
+        if let Some(name) = def_name(l) { let end = def_end(lines, i + 1); if end > here || i == here { out.push((name.to_string(), first + i, first + end - 1)); } }
+        if level == 0 { break; }
+    }
+    out
+}
+/// map_links() - the links Claude's map stored for a document, each brought up to date with its file.
+pub(crate) fn map_links(doc_id: &str, root: &Path) -> Vec<Value> {
+    read_json(&store::doc_dir(doc_id).join("map.json")).and_then(|m| m["links"].as_array().cloned()).unwrap_or_default().into_iter().filter_map(|mut l| fresh(root, &mut l).then_some(l)).collect()
+}
+impl Space {
+    /// term_tail() - the last @lines lines the terminal shows, or "" with no terminal.
+    pub(crate) fn term_tail(&self, lines: usize) -> String { self.term.lock().unwrap().as_ref().map(|t| t.text_tail(lines)).unwrap_or_default() }
+}
+impl Work {
+    /// listed() - the files of an index built earlier for @root; None if none was built. Never reads the disk.
+    pub(crate) fn listed(&self, root: &Path) -> Option<Arc<Index>> { self.indexes.lock().unwrap().get(root).cloned() }
 }
 
 #[cfg(test)]
@@ -904,7 +951,7 @@ mod tests {
         assert_eq!(s.analysis["scratch"], "@scratch/scratch.py", "trying code does not write into the lesson folder");
         assert!(s.analysis["reasons"].to_string().contains("3 file paths named in the text exist in this folder"));
         let s = at("one.md", "# Note\n\nSee 01_mlp.py.\n");
-        assert_eq!(s.mode, "learning", "one named file is not enough to call a folder the project");
+        assert_eq!((s.mode.as_str(), s.root.as_path()), ("project", d.join("course").as_path()), "one named file is not enough by itself, but the document shares its directory with the lesson and takes its folder");
         fs::remove_dir_all(&d).unwrap();
     }
 

@@ -101,7 +101,8 @@ pub fn read_json(file: &Path) -> Option<Value> {
 fn default_config() -> Value {
     json!({
         // Claude Code CLI. model "" means the CLI's own default model.
-        "claude": { "command": "claude", "model": "", "effort": "low", "idleMinutes": 10, "prewarm": false },
+        // settingSources is passed as --setting-sources: "" loads no settings file, hook or CLAUDE.md; null leaves the flag out.
+        "claude": { "command": "claude", "model": "", "effort": "low", "idleMinutes": 10, "prewarm": false, "settingSources": "" },
         // Speech. envFiles are searched for MISTRAL_API_KEY when the variable is not in the environment.
         "voice": { "envFiles": ["~/.config/margin/env"], "ttsModel": "voxtral-mini-tts-2603", "sttModel": "voxtral-mini-latest", "voice": "Paul - Neutral", "language": "en" },
         // Directories searched for git repositories when a document is matched to a project.
@@ -112,6 +113,8 @@ fn default_config() -> Value {
         "browser": "",
         // Code following: look up the code a passage refers to while the reader dwells on it.
         "follow": { "enabled": true, "maxPerHour": 40 },
+        // Coach: short Claude calls nobody asked for, while the reader types code. The page decides when; these are the ceilings.
+        "coach": { "enabled": true, "model": "haiku", "maxPerHour": 20, "minGapSeconds": 15, "timeoutSeconds": 20 },
         // Remote hosts: whether ssh host aliases may be named in what Claude is told.
         "remote": { "shareHosts": false },
         // Screen capture command for the opt-in "look at my screen" plugin. Must write a PNG to stdout.

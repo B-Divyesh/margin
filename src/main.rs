@@ -9,6 +9,7 @@
 //! is running, then opens a browser window on it.
 mod assets;
 mod claude;
+mod coach;
 mod http;
 mod ops;
 mod prompt;

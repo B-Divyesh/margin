@@ -230,18 +230,21 @@ fn ask(ctx: &Arc<Ctx>, doc: store::Doc, q: Value) -> Response {
     let effort = q["effort"].as_str();
     if model.is_some_and(|m| !ok_model(m)) || effort.is_some_and(|e| !ok_effort(e)) { return fail(400, "bad model or effort"); }
     let turn = q["turn"].as_str().filter(|t| !t.is_empty() && t.len() <= 40).map(String::from).unwrap_or_else(|| format!("t{}", random_hex(5)));
+    crate::coach::stop(&doc.id, "question");                             // the reader asked: a coach turn in flight ends, without waiting for it
     let blocks = ctx.state.lock().unwrap().get(&doc.id).and_then(|s| s.blocks_file.clone());
     let workspace = ctx.work.context(ctx, &doc, &q);
     let kind = ctx.work.kind_of(&doc.id);
     let text = prompt::build_turn(&doc.title, &doc.path.to_string_lossy(), &kind, &q, blocks.as_deref(), &workspace, now_ms());
+    let text = prompt::with_state(text, &crate::coach::state_line(&ctx.work, &doc, &q));      // one line about the workspace goes with every question
     let mut images: Vec<(String, String)> = q["images"].as_array().map(|a| a.iter().filter_map(|i| Some((i["mediaType"].as_str()?.to_string(), i["base64"].as_str()?.to_string()))).take(4).collect()).unwrap_or_default();
     if q["screen"] == true { if let Some(img) = work::screenshot() { images.push(img); } }      // only when the reader switched screen sharing on
     let session = ctx.session_for(&doc, model, effort);
     let timeout = Duration::from_secs(if effort.is_some_and(|e| e != "low" && !e.is_empty()) { 420 } else { 180 });
     let (ctx2, id, turn2) = (ctx.clone(), doc.id.clone(), turn.clone());
     ctx.hub.push(&doc.id, &json!({ "kind": "claude", "turn": turn, "type": "turn_start", "question": q["question"] }));
+    let mut guard = crate::coach::Guard::new(&ctx.work, &doc);                // drops an <open> or <propose> whose path leaves the workspace
     std::thread::spawn(move || {
-        let mut emit = |mut e: Value| { e["kind"] = json!("claude"); e["turn"] = json!(turn2); ctx2.hub.push(&id, &e); };
+        let mut emit = |e: Value| { let Some(mut e) = guard.check(e) else { return }; e["kind"] = json!("claude"); e["turn"] = json!(turn2); ctx2.hub.push(&id, &e); };
         let mut done = session.ask(&text, &images, timeout, &mut emit);
         done["kind"] = json!("claude");
         done["turn"] = json!(turn2);
@@ -335,6 +338,7 @@ fn route(ctx: &Arc<Ctx>, req: Request) -> Result<Response, Response> {
             Ok(()) => Response::json(200, &json!({ "ok": true })),
             Err(voice::VoiceError(status, msg)) => fail(status, msg),
         },
+        (_, ["api", "doc", id, "coach", rest @ ..]) => { let doc = doc_or_404(id)?; crate::coach::route(ctx, &req, &doc, rest)? }
         ("GET", ["plugins", ..]) => match work::route(ctx, &req, &segs) { Some(r) => r?, None => fail(404, "no such route") },
         ("GET", _) if !req.path.starts_with("/api/") => static_file(ctx, &req),
         _ => match work::route(ctx, &req, &segs) { Some(r) => r?, None => fail(404, "no such route") },
