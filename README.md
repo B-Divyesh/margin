@@ -164,8 +164,10 @@ Gloss
 
 original
 : A button on every rewrite. It shows the author's block, struck through, above the rewrite,
-  and hides it again. The state belongs to the edit and is not stored. A note of Claude's on
-  a list item stands inside that item; it is not struck.
+  and hides it again. The state belongs to the edit and is not stored.
+
+A note on a list item stands inside the item, so the list keeps its shape. A rewrite hides the
+item it replaces; while one shows, the notes of the item stand inside the rewrite.
 
 The `×` is a target of 24 × 24 px. It shows on the edit under the pointer, on the edit under the
 focus marker and on the edit that holds the keyboard. An edit that is still being written has
@@ -185,7 +187,7 @@ The key table of the interface calls three functions.
 
 | Function | Effect | Return |
 |----------|--------|--------|
-| `view.nextEdit(dir)` | Moves the focus marker and the keyboard to the next (`dir` = 1) or the previous (-1) edit in page order and scrolls it into view. While a filter hides edits, the ticks are stops too (section 3). | `false` at the last or first stop |
+| `view.nextEdit(dir)` | Moves the focus marker and the keyboard to the next (`dir` = 1) or the previous (-1) edit in page order and scrolls it into view. While a filter hides edits, the ticks are stops too (section 3). An edit in a folded part of the page is not a stop. | `false` at the last or first stop |
 | `app.removeEdit(id)` | Removes an edit. Without `id`: the edit under the focus marker, `view.editAtFocus()`. | a promise of `true`, or of `false` when there is no such edit or it is still being written |
 | `app.undoRemove()` | Brings back the edit removed last in this document. | a promise of `true`, or of `false` when none is left |
 
@@ -196,7 +198,9 @@ declares: a page that is dark by its own style sheet declares nothing.
 
 `measureTone()` walks up from the content to the first opaque background and computes its
 relative luminance. A page that paints no background stands on the browser's canvas, whose
-colour is read. The measurement is repeated when the colour scheme of the desktop changes.
+colour is read. A colour the page wrote in another colour space (`oklch()`, `lab()`,
+`color(display-p3 ...)`) is converted to sRGB by the browser first. The measurement is repeated
+when the colour scheme of the desktop changes.
 
 Relative luminance states how light a colour is, from 0 (black) to 1 (white).
 
@@ -277,6 +281,9 @@ Tick
 : Three accent dots in the left gutter of a block that holds hidden edits, titled
   "2 edits by Claude hidden". A click on it shows the edits of that block; so do `Enter` and
   `Space` while it holds the keyboard. They stay shown until the filter changes.
+
+A block in a folded part of the page (a closed `<details>`) shows its tick when that part is
+opened.
 
 The ticks lie outside the text flow. Under "Hide all" the text of the page, and the position and
 size of every block, are the author's; `test/e2e/edits.test.js` compares them block by block
@@ -701,13 +708,13 @@ The background map call (section 7.3) took 11.8, 9.8 and 10.8 s with the real se
     cargo test                            # 36 tests: HTTP parser, reply parser, store, speech text,
                                           #   terminal, document triage, index, links, credential hiding
     node --test test/unit/                # 48 tests: time filter, placement, scenes, gaze simulation, focus vote, highlighter, marks
-    node --test --test-concurrency=1 test/e2e/     # 72 browser and launcher tests
+    node --test --test-concurrency=1 test/e2e/     # 74 browser and launcher tests
     MARGIN_E2E_LIVE=1 node --test test/e2e/live.test.js    # 4 tests against the real services
 
 | File | Tests | Subject |
 |------|-------|---------|
 | `test/e2e/core.test.js` | 13 | open, ask, the six kinds of edit, hiding by time, security headers |
-| `test/e2e/edits.test.js` | 16 | marks and labels, gloss as a button, original of a rewrite, remove and undo, an edit still being written, ticks, next edit, palette and contrast on three pages, a page with a gradient, reduced motion |
+| `test/e2e/edits.test.js` | 18 | marks and labels, gloss as a button, original of a rewrite, notes on a rewritten list item, remove and undo, an edit still being written, ticks, next edit, a folded part of the page, palette and contrast on three pages, pages with a gradient or colours in oklch, reduced motion |
 | `test/e2e/voice.test.js` | 8 | audio on and off, hold Space to talk |
 | `test/e2e/draw.test.js` | 5 | pointer, caption placement, animated scenes |
 | `test/e2e/gaze.test.js` | 9 | calibration, gaze focus, scrolling, triple blink, camera path |

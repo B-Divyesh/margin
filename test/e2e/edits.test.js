@@ -40,6 +40,10 @@ async function open(file, o = {}) {
 	opened.push(r);
 	r.media = m => r.page.emulateMediaFeatures([{ name: 'prefers-reduced-motion', value: m.motion || o.motion || 'no-preference' }, { name: 'prefers-color-scheme', value: m.scheme || o.scheme || 'light' }]);
 	await r.media({});
+	return equip(r);
+}
+/** equip() - what the tests ask of a reader besides its gestures: the stored edits, a look into the view, a reload. */
+async function equip(r) {
 	r.docId = await r.ev(() => window.__margin.doc.id);
 	r.stored = () => JSON.parse(fs.readFileSync(path.join(server.dir, 'data/docs', r.docId, 'edits.json'), 'utf8'));
 	r.view = (fn, ...args) => r.ev(new Function('...a', `return (${fn})(window.__margin.view, ...a)`), ...args);
@@ -354,22 +358,48 @@ test('an edit that is still being written is not removed: the hook behind x refu
 	assert.deepEqual(r.errors, []);
 });
 
-test('the original of a rewritten list item is struck through; a note of Claude\'s on that item is not', async () => {
+test('notes on a list item stay in view when the item is rewritten and are not struck with its original; the keys reach only edits that are on the page', async () => {
 	const r = await open('sample.html');
-	const LI = 'main ul > li[data-mg]';
+	const LI = 'main ul > li[data-mg]', list = () => r.doc(() => document.querySelector('main ul').innerText);
+	const pristine = await list();
 	await r.click(LI, 0); await r.ask('why is this so');
 	await r.click(LI, 0); await r.ask('rewrite this simpler');
-	await r.click('.mg-orig-btn');
-	const s = await r.doc(sel => {
-		const li = document.querySelector(sel), note = li.querySelector(':scope > .mg-note'), a = li.getBoundingClientRect(), b = note.getBoundingClientRect();
-		return { original: { shown: li.getClientRects().length > 0, struck: getComputedStyle(li).textDecorationLine }, rewrite: li.nextElementSibling.className.split(' ').slice(0, 2).join(' '),
-			note: { shown: note.getClientRects().length > 0, display: getComputedStyle(note).display, inside: b.top >= a.top && b.bottom <= a.bottom + 0.5 && b.left >= a.left, wide: b.width > a.width * 0.9 } };
+	const state = () => r.doc(sel => {
+		const li = document.querySelector(sel), w = li.nextElementSibling;
+		return { original: { shown: li.getClientRects().length > 0, struck: getComputedStyle(li).textDecorationLine }, rewrite: w.classList.contains('mg-rewrite') && w.getClientRects().length > 0,
+			notes: [...document.querySelectorAll('main ul .mg-note')].map(n => ({ text: n.querySelector('.mg-body').textContent.slice(0, 24), shown: n.getClientRects().length > 0, in: n.parentElement === li ? 'item' : n.parentElement === w ? 'rewrite' : 'elsewhere', struck: !!n.closest('.mg-orig') })) };
 	}, LI);
+	const first = { text: 'Mock answer to why is th', shown: true, in: 'rewrite', struck: false };
+	let s = await state();
+	assert.deepEqual([s.original.shown, s.rewrite], [false, true], 'the rewrite stands for the item');
+	assert.deepEqual(s.notes, [first], 'the note that was on the item shows, inside the rewrite');
+	// a question about the rewritten item: its answer is on the page too
+	await r.click('.mg-rewrite'); await r.ask('and how does that follow');
+	const second = { ...first, text: 'Mock answer to and how d' };
+	assert.deepEqual((await state()).notes, [first, second], 'the answer to a question about a rewritten item shows, after the first');
+	await r.click('.mg-rewrite > .mg-orig-btn');
+	s = await state();
 	assert.deepEqual(s.original, { shown: true, struck: 'line-through' }, 'the author\'s item shows struck through');
-	assert.equal(s.rewrite, 'mg mg-rewrite', 'above the rewrite');
-	// The line through a block is drawn across every block inside it, and a child cannot switch it off; it is not
-	// drawn across an inline block. So this is what keeps the line off Claude's words.
-	assert.deepEqual(s.note, { shown: true, display: 'inline-block', inside: true, wide: true }, 'the note stands in the item at full width, outside the line that strikes the author\'s words');
+	assert.deepEqual(s.notes, [first, second], 'Claude\'s notes are not inside what is struck');
+
+	// what the keys reach is what the reader sees: an edit that is not laid out is neither a stop nor under the marker
+	const seen = await r.doc(() => [...document.querySelectorAll('[data-edit]')].filter(e => e.getClientRects().length > 0).map(e => e.dataset.edit));
+	assert.equal(seen.length, 3);
+	await r.click('main h1');
+	const walked = [];
+	for (let i = 0; i < 5 && await r.view(v => v.nextEdit(1)); i++) { walked.push(await r.view(v => v.focus.edit)); assert.equal(await r.view(v => v.editAtFocus()), walked.at(-1)); }
+	assert.deepEqual(walked, seen, 'the stops are the edits on the page, in page order');
+
+	// the rewrite removed: the notes are back in the author's item; undone: in the rewrite again
+	await r.click('.mg-rewrite'); await r.click('.mg-rewrite > .mg-x');
+	await r.frame().waitForFunction(() => !document.querySelector('.mg-rewrite'));
+	assert.deepEqual(await r.doc(sel => [...document.querySelector(sel).querySelectorAll(':scope > .mg-note')].map(n => n.checkVisibility()), LI), [true, true], 'without the rewrite the notes stand in the item again');
+	await r.page.click('#toast button');
+	await r.frame().waitForFunction(() => !!document.querySelector('.mg-rewrite'));
+	assert.deepEqual((await state()).notes, [first, second], 'with the rewrite back, in the rewrite');
+	// Hide all: the list reads as the author wrote it
+	await r.click(P, 6); await r.page.keyboard.press('h');
+	assert.equal(await list(), pristine, 'Hide all: the list is the author\'s');
 	assert.deepEqual(r.errors, []);
 });
 
@@ -470,19 +500,46 @@ for (const [name, file, scheme, tone] of [['a light page', 'sample.html', 'light
 	});
 }
 
+/** styled() - a reader on a small page with the style sheet @style; @more: markup after its two paragraphs. */
+async function styled(style, more = '') {
+	const file = path.join(server.dir, `${++seq}-styled.html`);
+	fs.writeFileSync(file, `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>A page of its own</title><style>${style}</style></head><body><main><h1>A page of its own</h1><p>The weighted sum is z = w1*x1 + w2*x2 + b. Each weight states how much one input matters.</p><p>A second paragraph, long enough to be a block of its own.</p>${more}</main></body></html>`);
+	const r = await Reader.open(browser, server, file);
+	opened.push(r);
+	return equip(r);
+}
+/** written() - ask for a note and return the colours it is written in. */
+async function written(r) {
+	await ask(r, 1, 'why is this so');
+	return r.doc(() => { const cs = getComputedStyle(document.querySelector('.mg-note')); return { ink: cs.color, ground: cs.backgroundColor }; });
+}
+
 test('a page whose background is a picture or a gradient is judged by the colour of its text', async () => {
-	const body = '<main><h1>A gradient</h1><p>The weighted sum is z = w1*x1 + w2*x2 + b. Each weight states how much one input matters.</p><p>A second paragraph, long enough to be a block of its own.</p></main>';
 	for (const [name, style, tone] of [['dark gradient', 'body{background:linear-gradient(#101020,#202040);color:#e0e0e0}', 'dark'], ['light gradient', 'body{background:linear-gradient(#ffffff,#e8e8f0);color:#222222}', 'light']]) {
-		const file = path.join(server.dir, `${++seq}-gradient.html`);
-		fs.writeFileSync(file, `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>${name}</title><style>${style}</style></head><body>${body}</body></html>`);
-		const r = await Reader.open(browser, server, file);
-		opened.push(r);
+		const r = await styled(style);
 		assert.equal(await r.doc(() => getComputedStyle(document.body).backgroundColor), 'rgba(0, 0, 0, 0)', 'the page paints no colour that could be measured');
 		assert.equal(await r.ev(() => window.__margin.view.tone), tone, `a ${name} with ${tone === 'dark' ? 'light' : 'dark'} text measures ${tone}`);
-		await ask(r, 1, 'why is this so');
-		const note = await r.doc(() => { const cs = getComputedStyle(document.querySelector('.mg-note')); return { ink: cs.color, ground: cs.backgroundColor }; });
-		assert.deepEqual(note, { ink: css(PALETTE[tone].ink), ground: css(PALETTE[tone].bg) }, `Claude writes in the ${tone} palette`);
+		assert.deepEqual(await written(r), { ink: css(PALETTE[tone].ink), ground: css(PALETTE[tone].bg) }, `Claude writes in the ${tone} palette`);
 		assert.deepEqual(r.errors, []);
+	}
+});
+
+test('a page that writes its colours in another colour space (oklch, lab, display-p3) is measured as it is painted', async () => {
+	const pages = [
+		['oklch(0.2 0.02 260)', 'oklch(0.92 0 0)', 'dark'], ['oklch(0.98 0.01 90)', 'oklch(0.25 0 0)', 'light'], ['lab(10 0 0)', 'lab(90 0 0)', 'dark'],
+		['color(display-p3 0.08 0.08 0.1)', 'color(display-p3 0.9 0.9 0.9)', 'dark'], ['color-mix(in oklab, black 90%, blue)', '#eeeeee', 'dark'],
+	];
+	for (const [ground, ink, tone] of pages) {
+		const r = await styled(`body{background:${ground};color:${ink}}`);
+		const seen = await r.doc(() => getComputedStyle(document.body).backgroundColor);
+		assert.doesNotMatch(seen, /^rgb/, `the browser reports ${ground} in its own colour space: ${seen}`);
+		const m = await r.ev(() => { const v = window.__margin.view; return { tone: v.tone, ground: v.ground }; });
+		assert.equal(m.tone, tone, `${ground} measures ${tone}`);
+		assert.ok(m.ground.every(v => Number.isInteger(v) && v >= 0 && v <= 255), `the ground is told as sRGB bytes: ${m.ground}`);
+		assert.ok(tone === 'dark' ? contrast(m.ground, [255, 255, 255]) > 12 : contrast(m.ground, [0, 0, 0]) > 12, `and is the colour that is painted: ${m.ground}`);
+		assert.deepEqual(await written(r), { ink: css(PALETTE[tone].ink), ground: css(PALETTE[tone].bg) }, `Claude writes in the ${tone} palette on ${ground}`);
+		assert.deepEqual(r.errors, []);
+		await r.page.close();
 	}
 });
 
@@ -587,6 +644,35 @@ test('while a filter hides edits the author\'s page is exactly as written, and e
 	await r.reload();
 	assert.deepEqual(await shown(), [], 'after a reload the filter hides it like the others');
 	assert.equal((await ticks()).length, 7, 'one tick per passage with stored edits');
+	assert.deepEqual(r.errors, []);
+});
+
+test('edits in a part of the page that is folded away (a closed details) are neither stops nor ticked until it is opened', async () => {
+	const r = await styled('body{font:17px/1.6 Georgia,serif;margin:0}main{max-width:44rem;margin:0 auto;padding:2rem 3rem 30rem}summary{cursor:pointer}',
+		'<details><summary>More on the weights</summary><p>Each weight is one number. A positive weight raises the sum when its input rises.</p></details><p>A last paragraph that follows the folded part of the page.</p>');
+	const FOLDED = 'details p[data-mg]';
+	await ask(r, 1, 'why is this so');                                        // a note on the open page
+	await r.click('summary');                                                 // the reader unfolds the part, asks there, folds it again
+	await r.click(FOLDED); await r.ask('and why is that');
+	const [outer, inner] = (await r.edits()).map(e => e.id);
+	await r.click('summary');
+	assert.equal(await r.doc(() => document.querySelector('details').open), false);
+	const rendered = () => r.doc(() => [...document.querySelectorAll('[data-edit]')].filter(e => e.checkVisibility()).map(e => e.dataset.edit));
+	assert.deepEqual(await rendered(), [outer], 'folded, the note inside is not on the page');
+	assert.equal(await r.doc(() => document.querySelector('details [data-edit]').getClientRects().length), 1, 'although it still reports a box');
+	// the walk passes it by, and a remove key on its passage takes nothing
+	await r.click('main h1');
+	const walked = [];
+	for (let i = 0; i < 3 && await r.view(v => v.nextEdit(1)); i++) walked.push(await r.view(v => v.focus.edit));
+	assert.deepEqual(walked, [outer], 'the only stop is the note that shows');
+	assert.equal(await r.view((v, sel) => { v.setFocus(v.dom.querySelector(sel).dataset.mg, 'click'); return v.editAtFocus(); }, FOLDED), null, 'no edit is under a marker on the folded passage');
+	// hidden by the filter: one tick shows, for the passage on the page; the folded passage gets its tick when it is unfolded
+	const ticks = () => r.doc(() => [...document.querySelectorAll('.mg-tick')].map(t => { const b = t.getBoundingClientRect(), p = document.querySelector(`[data-mg="${t.dataset.block}"]`).getBoundingClientRect(); return { shown: t.checkVisibility(), beside: Math.abs(b.top + 12 - (p.top + Math.min(p.height, 28) / 2)) < 1 }; }));
+	await r.page.click('#edits-group [data-mode="none"]');
+	assert.deepEqual((await ticks()).map(t => t.shown), [true, false], 'the folded passage shows no tick');
+	await r.click('summary');
+	await r.frame().waitForFunction(() => [...document.querySelectorAll('.mg-tick')].every(t => t.checkVisibility()), { timeout: 3000 });
+	assert.deepEqual(await ticks(), [{ shown: true, beside: true }, { shown: true, beside: true }], 'unfolded, its tick stands beside it');
 	assert.deepEqual(r.errors, []);
 });
 

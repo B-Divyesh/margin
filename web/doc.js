@@ -54,9 +54,6 @@ const KEYBOARD = { preventScroll: true, focusVisible: true };
 // The label of an edit (.mg-by) floats at the start of the edit, so it costs no line. It is set smaller than
 // the text; a zero-width space at the size of the text (.72 x 1.3889 = 1) gives the float the line box of the
 // first line, so label and text share a baseline in any face and at any line height.
-//
-// An original that is shown is struck through. A note of Claude's on a list item stands inside that item; it is
-// laid out there as an inline block, because a line through a block is not drawn across an inline block inside it.
 const STYLE = `
 :root{${vars(PALETTE.light)}}
 :root[data-mg-tone="dark"]{${vars(PALETTE.dark)}}
@@ -94,8 +91,6 @@ li>.mg-note,dd>.mg-note{margin:8px 0 6px}
 .mg:focus-visible,.mg-x:focus-visible,.mg-btn:focus-visible,.mg-tick:focus-visible{outline:2px solid var(--mg-accent);outline-offset:2px}
 .mg-off:not(.mg-gloss),.mg-replaced:not(.mg-orig){display:none !important}
 .mg-replaced.mg-orig{text-decoration:line-through;text-decoration-color:var(--mg-accent);text-decoration-thickness:1px;opacity:.8}
-.mg-replaced.mg-orig>:is(.mg-note,.mg-draw,.mg-scene,.mg-run){display:inline-block;box-sizing:border-box;width:100%;vertical-align:top}
-.mg-replaced.mg-orig>.mg-run{display:inline-flex}
 .mg-gloss.mg-off{border:0;cursor:auto}
 .mg-gloss.mg-off::before,.mg-gloss.mg-off+.mg-def{display:none}
 #mg-focus{position:absolute;width:2px;border-radius:1px;background:var(--mg-mark);opacity:.9;pointer-events:none;z-index:9;transition:top .18s ease,height .18s ease,left .18s ease,opacity .3s}
@@ -215,7 +210,8 @@ export class DocView {
 	/**
 	 * measureTone() - choose Claude's palette from the page as it is painted.
 	 *
-	 * Walks up from the content to the first opaque background and takes its relative luminance.
+	 * Walks up from the content to the first opaque background and takes its relative luminance,
+	 * in whatever colour space the page wrote that colour.
 	 * A page that paints none stands on the browser's canvas, whose colour is read; a page that
 	 * paints a picture is judged by the colour of its text. The declared colour scheme is not
 	 * asked: many dark pages set a background and a colour and nothing else, and light-dark()
@@ -226,17 +222,21 @@ export class DocView {
 	measureTone() {
 		const d = this.dom, w = this.win;
 		const root = d.querySelector('main') || d.querySelector('article') || d.body;
+		// The browser reports a colour in the colour space the page wrote it in. One that is not sRGB (oklch, lab,
+		// display-p3) is given back to the browser to mix in sRGB, which converts it.
+		const probe = d.createElement('div'); d.documentElement.appendChild(probe);
+		const ask = s => { probe.style.backgroundColor = ''; probe.style.backgroundColor = s; return rgba(w.getComputedStyle(probe).backgroundColor); };
+		const read = s => rgba(s) || ask(`color-mix(in srgb, ${s} 100%, transparent)`);
+		const bytes = c => c.slice(0, 3).map(v => Math.round(Math.min(255, Math.max(0, v))));
 		let ground = null, picture = false;
 		for (let e = root; e && !ground && !picture; e = e.parentElement) {
-			const cs = w.getComputedStyle(e), c = rgba(cs.backgroundColor);
-			if (c && c[3] > 0.5) ground = c.slice(0, 3);
+			const cs = w.getComputedStyle(e), c = read(cs.backgroundColor);
+			if (c && c[3] > 0.5) ground = bytes(c);
 			else picture = cs.backgroundImage !== 'none';                   // a gradient or a picture: its colour cannot be read here
 		}
-		if (!ground && !picture) {                                          // nothing is painted: the browser's canvas, light or dark by the scheme the page allows
-			const probe = d.createElement('div'); probe.style.backgroundColor = 'Canvas'; d.documentElement.appendChild(probe);
-			ground = rgba(w.getComputedStyle(probe).backgroundColor)?.slice(0, 3) || null; probe.remove();
-		}
-		if (!ground) { const ink = rgba(w.getComputedStyle(root).color); ground = ink && toneOf(luminance(ink)) === 'light' ? [18, 18, 18] : [255, 255, 255]; }
+		if (!ground && !picture) { const c = ask('Canvas'); ground = c && bytes(c); }      // nothing is painted: the browser's canvas, light or dark by the scheme the page allows
+		if (!ground) { const ink = read(w.getComputedStyle(root).color); ground = ink && toneOf(luminance(ink)) === 'light' ? [18, 18, 18] : [255, 255, 255]; }
+		probe.remove();
 		const L = luminance(ground), tone = toneOf(L);
 		d.documentElement.dataset.mgTone = tone;
 		const changed = tone !== this.tone;
@@ -383,7 +383,9 @@ export class DocView {
 	}
 	clearFocus() { this.focus = null; this.marker.style.opacity = 0; this.#markCurrent(); }
 
-	#shown(rec) { return !!rec?.el?.isConnected && !rec.off && !rec.old; }
+	// An edit shows when the filter lets it and it is rendered: one inside a closed <details> is not. Such an
+	// element still reports a box, the one it would have; checkVisibility() tells.
+	#shown(rec) { return !!rec?.el?.isConnected && !rec.off && !rec.old && rec.el.checkVisibility(); }
 
 	#placeMarker() {
 		if (!this.focus) return;
@@ -574,13 +576,16 @@ export class DocView {
 		host.appendChild(x);
 	}
 
-	/** #insertAfter() - place a block edit made at time @t: after its block, in the order the edits were written. */
+	/**
+	 * #insertAfter() - place a block edit made at time @t: after its block, in the order the edits were written.
+	 * On a list item it goes inside the item, so that the list keeps its shape: see #rehome().
+	 */
 	#insertAfter(el, where, t) {
 		const { block, before } = where;
 		const host = block.el;
 		if (before) { host.before(el); return; }
 		const later = n => n.matches(BLOCK_EDIT) && +n.dataset.t > t;         // an edit that is brought back takes its old place among the others
-		if (host.matches('li, dd')) { host.insertBefore(el, [...host.children].find(later) || null); return; }
+		if (host.matches('li, dd')) { const home = this.#visibleEl(block); home.insertBefore(el, [...home.children].find(later) || null); return; }
 		let ref = host;                                                       // stack after earlier edits on the same block; rewrites stay next to it
 		while (ref.nextElementSibling?.classList.contains('mg-rewrite')) ref = ref.nextElementSibling;
 		while (ref.nextElementSibling?.classList.contains('mg') && !later(ref.nextElementSibling)) ref = ref.nextElementSibling;
@@ -770,10 +775,28 @@ export class DocView {
 			this.#show(rec, now);
 		}
 		for (const b of this.blocks) { const r = shownRewrite.get(b.id); b.el.classList.toggle('mg-replaced', !!r); b.el.classList.toggle('mg-orig', !!r?.original); }
+		this.#rehome(shownRewrite);
 		this.#setTicks(lost);
 		this.#markCurrent();
 		this.#placeMarker();
 		return { total: this.edits.size, hidden };
+	}
+
+	/**
+	 * #rehome() - keep the block edits of a list item where the reader sees them.
+	 * @shownRewrite: block id -> the rewrite that stands for that block now.
+	 *
+	 * A note on a list item stands inside the item. A rewrite of the item hides the item and all
+	 * that is in it, so while one shows, the notes stand inside the rewrite; they go back when it
+	 * is hidden or removed.
+	 */
+	#rehome(shownRewrite) {
+		for (const rec of this.edits.values()) {
+			const b = this.byId.get(rec.target), from = rec.el?.parentElement;
+			if (!from || !b?.el.matches('li, dd') || rec.edit.tag === 'rewrite' || !rec.el.matches(BLOCK_EDIT)) continue;
+			const home = shownRewrite.get(b.id)?.el || b.el;
+			if (from !== home && (from === b.el || from.classList.contains('mg-rewrite'))) home.insertBefore(rec.el, [...home.children].find(n => n.matches(BLOCK_EDIT) && +n.dataset.t > rec.edit.t) || null);
+		}
 	}
 
 	/** #show() - bring one edit's element in line with its state: hidden or not, its label, its buttons. */
@@ -809,9 +832,9 @@ export class DocView {
 	#placeTicks() {
 		if (!this.ticks.size) return;
 		const w = this.win, at = [];
-		for (const [id, tick] of this.ticks) at.push([tick, this.#visibleEl(this.byId.get(id)).getBoundingClientRect()]);      // read every box before moving any tick
-		for (const [tick, r] of at) {
-			tick.hidden = !r.width && !r.height;                                // the passage is folded away (a closed <details>)
+		for (const [id, tick] of this.ticks) { const el = this.#visibleEl(this.byId.get(id)); at.push([tick, el.getBoundingClientRect(), el.checkVisibility()]); }      // read every box before moving any tick
+		for (const [tick, r, rendered] of at) {
+			tick.hidden = !rendered;                                            // the passage is folded away (a closed <details>)
 			Object.assign(tick.style, { left: Math.max(0, r.left + w.scrollX - 30) + 'px', top: r.top + w.scrollY + Math.min(r.height, 28) / 2 - 12 + 'px' });
 		}
 	}
