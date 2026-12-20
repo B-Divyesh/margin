@@ -85,6 +85,7 @@ export function initCoach(app, E) {
 		if (C.P) C.P.c = { ...C.P.c, ...C.cfg };
 		Object.assign(C.A.c, { typingMs: C.cfg.typingMs, awayMs: C.cfg.awayMs });
 		if (app.guide) app.guide.backMs = C.cfg.backMs;
+		if (mode() === 'off') app.view?.markBlock('at', null);
 		C.sig = ''; drawState(); drawLog();
 	}
 	sel.addEventListener('change', () => {
@@ -104,6 +105,7 @@ export function initCoach(app, E) {
 		const r = await app.postJson(`/api/doc/${id}/work/passage`, { file, caret: line, from, lines }).catch(() => null);
 		if (!r || id !== C.docId || file !== W.file) return;
 		C.passage = r.passage && app.view.block(r.passage.block) ? r.passage : null;
+		app.view.markBlock('at', C.passage && mode() !== 'off' ? C.passage.block : null);          // a thin outline, no scroll: the scroll has its own rule
 		drawPassage(); follow();
 	}
 	const lookSoon = (ms = C.cfg.passageMs) => { clearTimeout(C.passTimer); C.passTimer = setTimeout(lookUp, ms); };
@@ -210,6 +212,12 @@ export function initCoach(app, E) {
 	row.querySelector('.ed-hintbtn').addEventListener('click', hintNow);
 
 	// ------------------------------------------------------------------------------ a proposal: shown under the code, in the text only after Keep
+	/** seeLine() - scroll the code so that line @n is in view, unless the reader is typing there. The caret stays where it is. */
+	function seeLine(n) {
+		const w = where(); if (!n || (w.typing && w.surface === 'editor')) return;
+		const y = (n - 1) * LH + 4, h = body.clientHeight;
+		if (y < body.scrollTop + LH || y + LH > body.scrollTop + h) body.scrollTop = Math.max(0, y - Math.max(LH, h - 2 * LH));
+	}
 	/** planNow() - what Keep would do to the text as it is now, or null when the lines the proposal replaces are no longer as they were. */
 	function planNow(p) {
 		const r = p.range;
@@ -242,6 +250,7 @@ export function initCoach(app, E) {
 			for (const [sign, text] of rows) pre.appendChild(el('span', sign === '+' ? 'add' : sign === '-' ? 'del' : '', `${sign} ${text}`));
 		}
 		prop.querySelector('.ed-keep').disabled = !plan;
+		if (p.see && plan && body.clientHeight) { p.see = false; requestAnimationFrame(() => seeLine(plan.start)); }
 		if (plan) { const m = el('div', 'ed-pmark ' + (plan.del.length ? 'del' : 'ins')); m.style.top = (plan.start - 1) * LH + 4 + 'px'; if (plan.del.length) m.style.height = plan.del.length * LH + 'px'; cmarks.appendChild(m); }
 	}
 	/** keep() - the reader pressed Keep: one edit, which one Ctrl+Z takes back. Nothing is saved and nothing is run. */
@@ -272,7 +281,7 @@ export function initCoach(app, E) {
 	async function propose(op) {
 		const a = op.attrs || {}, file = a.file || W.file; if (!file) return;
 		const p = { file, at: String(a.at || 'end'), replace: a.replace || '', label: a.label || '', code: String(op.content || ''), cut: !!op.truncated };
-		C.props.set(file, p);
+		C.props.set(file, p); p.see = true;          // its place is brought into view once, when the code is on screen
 		if (await bring(file, p.at === 'new')) { strip.remove('prop-' + file); drawProp(); return; }
 		// The reader is typing in another file: the proposal waits there, one click away.
 		strip.add({ id: 'prop-' + file, kind: 'coach', file: null, text: `A proposal for ${file}${p.label ? `: ${p.label}` : ''}`, actions: [{ label: 'Show', title: 'Show the file and the proposal', run: () => openFile(file) }] });

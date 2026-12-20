@@ -741,6 +741,20 @@ test('at 944 x 504, one part at a time: the pane does not open by itself, and th
 		assert.ok(l2.y >= b2r.y && l2.b <= b2r.b + 0.5, `line ${l2.n} is still in view (${l2.b} of ${b2r.b})`);
 		assert.equal((await edState()).caret, c0, 'the caret was not moved');
 		assert.ok((await edState()).top >= top0);
+		// a proposal for a place that is out of view, asked from the document: the code scrolls to the place, the caret stays
+		await r.page.click('.ed-hint-x');
+		await key('Alt', 'ArrowLeft');
+		await askBox('propose the next lines');
+		await until(() => window.__margin.coach.C.props.size === 1, 'the proposal');
+		await r.page.click('#one-strip');
+		await until(() => !document.querySelector('.ed-prop').hidden && document.querySelector('.ed-pmark'), 'its row and its mark');
+		await frame();
+		const m = await rect('.ed-pmark'), b3 = await rect('.ed-body');
+		assert.match(await ev(() => document.querySelector('.ed-prop .where').textContent), /^at the end of 03_long\.py/);
+		assert.ok(m.y >= b3.y && m.b <= b3.b + 1, `the place of the proposal is in view (${m.y} in ${b3.y}..${b3.b})`);
+		assert.equal((await edState()).caret, c0, 'the caret stayed');
+		await shot('proposal-944x504');
+		await r.page.click('.ed-discard');
 		assert.deepEqual(r.errors, []);
 	} finally { await b2.close(); r = keep; fs.rmSync(path.join(c.root, '03_long.py'), { force: true }); }
 });
