@@ -9,8 +9,8 @@
  *
  * Note: the three tests of the scroll controller (reading, a held look, pause and resume) run with
  * a third of the landmark noise the simulator assumes. The controller's rules date from the flat
- * synthetic face, whose eye was three times easier to read. With the assumed noise 14 of 24
- * simulated sittings miss the limits of the reading test (README 6.7); the scroll rules are
+ * synthetic face, whose eye was three times easier to read. With the assumed noise 15 of 24
+ * simulated sittings miss the limits of the reading test (README 6.8); the scroll rules are
  * being rewritten for that. Everything else here runs at the assumed noise.
  *
  * Part 2 runs the real camera path on a video of a still face: model loading under the page's
@@ -190,17 +190,21 @@ test('in a posture calibration never saw, the state is shown quietly, the pointe
 	await r.ev(() => window.__sim.sit({ yaw: 32 }, 1500));                    // turned well away, e.g. towards a second screen
 	await r.page.waitForFunction(() => document.getElementById('eyes').textContent === 'Eyes: unsure', { timeout: 6000 });
 	const low = await r.ev(() => { const g = window.__margin.gaze; return { conf: g.conf, low: g.low, inDoc: g.inDoc, why: g.why, focus: window.__margin.view.pickFocus(g)?.source, title: document.getElementById('eyes').title }; });
-	console.log(`  [sim 3-D] head turned 32 degrees: confidence ${low.conf.toFixed(2)} (${low.why}); focus comes from "${low.focus}"`);
+	await sleep(800);
+	const conf = await r.ev(() => window.__margin.gaze.conf);
+	console.log(`  [sim 3-D] head turned 32 degrees: confidence ${low.conf.toFixed(2)} when the button changes, ${conf.toFixed(2)} a moment later (${low.why}); focus comes from "${low.focus}"`);
+	assert.ok(conf < 0.2, `confidence ${conf}`);
 	assert.ok(low.low && low.conf < 0.5 && !low.inDoc && low.why === 'pose', JSON.stringify(low));
 	assert.notEqual(low.focus, 'gaze');
 	assert.match(low.title, /Unsure now: your head is outside the postures seen in calibration/);
 	// the reader looks at the bottom of the page: in a known posture this scrolls
 	await mode({ type: 'point', x: 600, y: 700 });
+	await sleep(1200);                                        // whatever was moving when confidence fell comes to rest within half a second
 	const y0 = await r.doc(() => scrollY); await sleep(4300);
 	assert.equal(await r.doc(() => scrollY), y0, 'no scrolling while unsure');
 	assert.match(await r.ev(() => document.getElementById('toast').textContent), /unsure in this posture\. Calibrate offers a 10 second top-up/);
 	// the top-up, in the posture the reader actually works in
-	await r.ev(() => window.__sim.sit({ yaw: 17 }, 800));
+	await r.ev(() => window.__sim.sit({ yaw: 29 }, 800));
 	await mode({ type: 'calib' });
 	await sleep(1200);
 	await r.page.click('#eyes-cal');
@@ -216,7 +220,7 @@ test('in a posture calibration never saw, the state is shown quietly, the pointe
 	await mode({ type: 'text', x: 420, docY: tgt.y });
 	await sleep(1500);
 	const after = await r.ev(() => ({ conf: window.__margin.gaze.conf, label: document.getElementById('eyes').textContent, info: window.__margin.eyes.G.gaze.info() }));
-	console.log(`  [sim 3-D] top-up at 17 degrees took ${secs.toFixed(1)} s: "${text.slice(0, 96)}…"; confidence there now ${after.conf.toFixed(2)}; ${after.info.frames} frames from ${after.info.sessions} sessions`);
+	console.log(`  [sim 3-D] top-up at 29 degrees took ${secs.toFixed(1)} s: "${text.slice(0, 96)}…"; confidence there now ${after.conf.toFixed(2)}; ${after.info.frames} frames from ${after.info.sessions} sessions`);
 	assert.ok(secs > 6 && secs < 16, `top-up in ${secs} s`);
 	assert.match(text, /Calibrated/);
 	assert.ok(after.conf > 0.7 && after.label === 'Eyes', JSON.stringify(after));
@@ -253,7 +257,7 @@ test('reading down the page scrolls it smoothly, with no hand on the mouse', asy
 test('a look held on one place stops the page; the mouse wheel always wins', async () => {
 	const y = await r.doc(() => scrollY + innerHeight * 0.42);
 	await mode({ type: 'text', x: 400, docY: y });
-	// The reader was reading until now. The page may glide on for a few seconds (README 6.4), then it must rest.
+	// The reader was reading until now. The page may glide on for a few seconds (README 6.8), then it must rest.
 	const y0 = await r.doc(() => scrollY), ys = [];
 	for (let i = 0; i < 34; i++) { await sleep(500); ys.push(await r.doc(() => scrollY)); }          // 17 s
 	const b = ys[ys.length - 1];

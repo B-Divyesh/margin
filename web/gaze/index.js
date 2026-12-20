@@ -93,6 +93,7 @@ export async function init(app) {
 		last: null, lastFrame: 0, lastFace: 0, boost: false, expectY: null, raf: 0, calibrating: null,
 		ring: [],                 // frame records of the last 1.5 s, newest last
 		taps: [],                 // functions called with every frame record (the recorder)
+		gazeTaps: [],             // functions called with every estimate, as (app.gaze, frame record): for scroll rules that also want the unsure ones
 		conf: 1, low: false, why: '', lowSince: 0, offered: false, busy: 0,
 		stats: { frames: 0, faces: 0, blinks: 0, triples: 0, scrolled: 0, anchors: 0, ignored: 0, refits: 0 },
 		get err() { return G.gaze?.err || null; },
@@ -184,6 +185,7 @@ export async function init(app) {
 		// conf, low, why, raw (unsmoothed, window pixels) and Z are there for the scroll rules.
 		const typing = document.activeElement === $('ask-input');
 		app.gaze = { x: x - r.left, y: yd, t: Date.now(), sigma, inDoc: inView && !low && !typing, inView, conf: G.conf, low, why: est.why, raw: { x: p.x, y: p.y }, Z: est.Z };
+		for (const tap of G.gazeTaps) tap(app.gaze, rec);
 		if (app.settings.gazeDot) { dot.hidden = false; dot.style.opacity = low ? '.3' : ''; dot.style.transform = `translate(${Math.max(0, Math.min(r.width, x - r.left))}px,${yd}px)`; } else dot.hidden = true;
 		// Scrolling from where the gaze rests needs a trusted estimate. Unsmoothed: the controller takes its own median.
 		if (inView && !low && !blocked()) G.scroll.sample(Math.max(0, Math.min(h, p.y - r.top)), now, h, { sigma, conf: G.conf });

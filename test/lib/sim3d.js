@@ -26,7 +26,7 @@
  * Angles of a direction in the head frame (Fick): theta about the vertical axis, positive towards
  * -x (the reader's right); phi positive downwards.
  *
- * Origin: written for the comparison of gaze models that preceded the fan model (README 6.6); the
+ * Origin: written for the comparison of gaze models that preceded the fan model (README 6.8); the
  * closed-form checks are in test/unit/gaze-sim3d.test.js.
  */
 

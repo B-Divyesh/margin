@@ -163,22 +163,189 @@ picture waits for the voice.
 
 ## 6. Eye tracking
 
-**Eyes** opens the camera at 320×240 and reduces each frame to ten numbers: the position of the
-irises in the eyes, the eye opening, and stand-ins for head pose. Frames are not stored and do
-not leave the page.
+Key points:
 
-    camera frame ─▶ face landmarks ─▶ 10 numbers ─▶ calibration ─▶ point on the page
-                                         │                             ├─▶ focus for questions
-                                         └─▶ blink detector            └─▶ scroll controller
+- The estimate is a point on the SCREEN, computed from eye and head features by a model that
+  scales with the reader's distance. Leaning, sliding, turning and nodding are followed after
+  one calibration of about 40 seconds.
+- Every click on a word or a button is taken as a look at that place and corrects the estimate.
+- Each estimate carries its own expected error and a confidence. When confidence is low the
+  page stops scrolling from gaze and says so on the **Eyes** button.
+
+**Eyes** opens the camera at 640×480 and reduces each frame to a record of seven numbers: the
+position of the irises in the eyes, the eye opening, three head-pose measures and the distance
+between the eyes in the picture. Frames are not stored and do not leave the page.
+
+    camera frame ─▶ face landmarks ─▶ frame record ─▶ fan model + offset ─▶ point on the screen ─▶ point in the window
+      640×480        (MediaPipe,        h v ear          learn.js             ± expected error          ├─▶ focus for questions
+      10 per s        unsmoothed)       yaw pitch roll                        confidence 0..1           └─▶ scroll controller
+                           │            iod                    ▲
+                           └─▶ blink detector                  └── clicks (anchors), calibration frames
+
+Signal chain:
+
+Camera size
+:   **Settings ▸ Camera detail**: low 320×240, medium 640×480 (default), high 1280×720. The
+    size the camera actually gave is recorded with the calibration.
+
+No smoothing in the face model
+:   MediaPipe low-passes its landmarks when frames arrive at video rate. Margin stamps frames
+    100 s apart, which switches that filter off and keeps face tracking. Program output,
+    `MARGIN_BIN=target/debug/margin node scripts/gaze-step.mjs` (measured in a headless browser
+    on a still portrait, no camera; share of an iris jump visible in the first frame after it):
+
+    | Iris jump | Video timestamps 100 ms apart | As Margin stamps frames | Single images |
+    |-----------|------------------------------:|------------------------:|--------------:|
+    | 0.71 px sideways (about 1°) | 35 % | 90 % | 118 % |
+    | 0.71 px up or down | 55 % | 107 % | 111 % |
+    | 2.13 px sideways (about 3°) | 64 % | 85 % | 105 % |
+    | 2.13 px up or down | 79 % | 107 % | 98 % |
+
+    Values above 100 % are noise: one frame scatters by 0.1 to 0.4 of a 1° jump. Other runs of
+    the first row gave 40 to 43 % and 91 to 98 %.
+
+Frame times
+:   Each record carries the time the camera took the frame (`requestVideoFrameCallback`).
+
+Pose matrix and blendshapes
+:   Not computed while reading. `G.source.detail(true)` switches them on for a test recording.
 
 ### 6.1 Calibration
 
-Nine dots are shown in turn, about 20 seconds in all. Ridge regression maps the ten numbers to
-screen coordinates. The model is then tested on each dot with that dot left out, and the median
-error is shown to the reader ("about ±36 px up and down"). The calibration is kept for 14 days
-and for the same window size.
+Three steps, about 40 seconds (`web/gaze/calib.js`; the screen is `web/gaze/screen.js`).
 
-### 6.2 Scrolling
+    1. nine dots, 1 s to settle + 1 s sampled each           where the eyes point
+    2. one dot at the centre; the reader moves the head:      how the picture changes when the head moves
+       lean in, lean back, slide left, slide right,
+       turn left, turn right, chin up, chin down
+       (four bars fill: in and back, left and right, turn, nod; ends when full or after 20 s)
+    3. four other dots                                        measures the error, shown to the reader
+
+Step 2 can be skipped (key S); the result then says that leaning is followed and turning is
+not. Frames are dropped within 150 ms of a blink, when the face is under 60 px wide, in the
+first second after a dot moves, when the head moves fast, and when they lie more than three
+median deviations from their dot's median. A dot needs 8 frames, a calibration 7 dots.
+
+The result is given in the reader's units (here for a simulated reader):
+
+    Calibrated
+    Single estimates scatter by about ±97 px up and down (3 lines of text, 10 % of the window
+    height) and ±121 px sideways; held for a second the position is about 0.6 of that.
+
+Above 15 % of the window height it reads "Calibrated, but roughly".
+
+**Calibrate** later adds to what is stored. It offers a top-up of 10 seconds (head movement on
+one dot, then three dots), the full procedure, or **Start over**, which clears everything. A
+calibration is kept for 14 days after its last extension and for the same screen. One stored by
+an earlier version is not used; the calibration screen says why in one line.
+
+### 6.2 The model
+
+The gaze point is where a ray from the eye meets the screen. Seen from the camera, the same eye
+rotation moves that point further the further away the reader sits: the rays fan out. The model
+states this directly, so distance is not something the regression has to discover.
+
+    x = cx + Z · ( cos ρ · (wx·b) + sin ρ · (wy·b) )
+    y = cy + Z · ( −sin ρ · (wx·b) + cos ρ · (wy·b) )
+
+where
+
+- (x, y): the estimate, logical pixels from the top-left corner of the screen;
+- (cx, cy): the point all rays start from, fitted; held near the camera's place above the screen;
+- Z = iodRef / iodc: the reader's distance relative to the calibration distance;
+- iodc = iod / cos(atan(1.571 · yaw)): distance between the eyes in the picture, with the
+  shortening by a head turn taken out; iodRef is its median during calibration;
+- ρ: the tilt of the head (roll), radians: tilting the head turns the answer with it;
+- b = [1, h, v, ear, yaw, pitch]: iris offset sideways and up-down in eye widths, eye opening,
+  nose offset sideways and down in eye distances; each minus its calibration mean, over its spread;
+- wx, wy: six fitted coefficients each; wx·b = Σⱼ wxⱼ·bⱼ, the sum over the six entries.
+
+Fourteen numbers are fitted (wx, wy, cx, cy) by one ridge system of 14 × 14 = 196 numbers, on
+averages per dot and per 300 ms of head movement. Frames whose residual exceeds three times the
+median are dropped and the fit repeated once. The error shown to the reader comes from the
+check dots, which the fit has not seen.
+
+Program output, `node scripts/gaze-sim.mjs frame`:
+
+    SIMULATION. One frame: person 1, 75 cm from the screen, looking at screen pixel (1400, 300).
+    features   h -0.0142  v 0.0045  ear 0.2946  yaw 0.0218  pitch 0.5759  roll 0.0646 rad  iod 0.0848 image heights
+    distance   iodc = 0.0848 / cos(atan(1.571 x 0.0218)) = 0.0849;  Z = iodRef / iodc = 0.1036 / 0.0849 = 1.221   (true: 75 / 60 = 1.25)
+    b          [1, -0.57, -1.36, 0.18, 0.05, -0.57]   (each feature minus its calibration mean, over its spread)
+    wx         [-3.3, -426.3, 27.7, 22.4, -113.2, -7.0]
+    wy         [628.2, -14.3, 161.9, -115.3, -5.3, 73.3]
+    wx . b     -3.3 x 1.00 + -426.3 x -0.57 + 27.7 x -1.36 + 22.4 x 0.18 + -113.2 x 0.05 + -7.0 x -0.57 = 205.3
+    wy . b     352.6
+    x          cx + Z (cos(roll) wx.b + sin(roll) wy.b) = 938.3 + 1.221 x (0.9979 x 205.3 + 0.0646 x 352.6) = 1216
+    y          cy + Z (-sin(roll) wx.b + cos(roll) wy.b) = -94.1 + 1.221 x (-0.0646 x 205.3 + 0.9979 x 352.6) = 319
+    estimate   (1216, 319); the reader looks at (1400, 300): off by -184 px sideways, 19 px vertically
+    posture    turn 2.0 degrees, nod measure 51.8 degrees; seen in calibration: turn -7.4 to 10.4, nod 45.8 to 56.3, ln Z -0.18 to 0.17
+    fit        322 frames in 46 groups, 14 coefficients; one 14 x 14 system of 196 numbers
+    cost       one estimate 14 microseconds; one fit 1.2 ms; the fit with its leave-one-out error 24 ms (Node, one core)
+
+The old model (ten features, plain regression to pixels) had no Z. In simulation its error
+after leaning back to 85 cm is 1869/1071 px per look where this model has 105/97 (section 6.8).
+
+### 6.3 Learning in use
+
+A click is a look: the reader looks where they click (assumed for four clicks in five).
+
+Rule 1, at once
+:   The frames 500 to 100 ms before the click give the estimate e for that look. A click
+    further than 350 px or three calibration errors from e is ignored. Otherwise an offset o,
+    in pixels at Z = 1, moves a tenth of the way:
+
+        o ← o + 0.1 · ((click − e) / Z − o)         estimate = model + Z · o
+
+Rule 2, later
+:   The look is stored in a cell by distance, head turn and region of the screen (four per
+    cell, 240 in all; the oldest is replaced; stored with the calibration). When 12 looks span
+    two distances or two head turns, the model is fitted again with the looks appended. Every
+    look is predicted by a fit that has not seen it (three folds). The refit is adopted only if
+    the median error falls by 10 % and 7 looks in 10 are predicted better.
+
+The **Eyes** tooltip and Settings show "Learned from N looks at M distances; last refit …".
+
+Note: two rules differ from the first design, on the evidence of section 6.8. The offset
+takes 0.1 of a residual, not 0.3: with a click every 8th look, 0.3 made the error worse than
+not learning (105 → 113 px) where 0.1 does not (105 → 104). And a refit is not judged on a
+held-out 30 % of the looks: of a dozen looks that is four, and the median of four moves by
+10 % by chance. Every look is predicted once, and 7 in 10 must improve.
+
+### 6.4 Confidence
+
+Each estimate carries a confidence: the product of five factors between 0 and 1.
+
+| Factor | Falls when |
+|--------|-----------|
+| pose | the head is outside the distances, turns and nods the fit has seen; the edge is wider the more it has seen |
+| anchors | five of the last six clicks (within ten minutes) missed the estimate by 2.5 calibration errors |
+| screen | more than 5 % of the last 30 s of estimates fell 100 px off the screen to the sides or above |
+| face | the face is under 60 px wide in the picture (45 px at 320×240) |
+| eyes | the lids are open less than 0.7 of the reader's usual |
+
+Below 0.5 (and until it is back above 0.6) the page does not scroll from gaze, the passage in
+focus follows the pointer, the gaze dot fades, and the button reads "Eyes: unsure" or
+"Eyes: low light". The tooltip gives the reason. After 4 s a top-up is offered once. Nothing
+is recalibrated without the reader asking.
+
+### 6.5 Where the window is
+
+The model and every stored sample are relative to the screen, so moving the window to another
+tile or resizing it needs no new calibration: only the window's origin changes
+(`web/gaze/geometry.js`).
+
+    screen x = ox + k · window x        ox, oy: the window's top-left corner on the screen
+    screen y = oy + k · window y        k: screen pixels per page pixel (1 unless zoomed)
+
+The page asks `GET /api/sys/window` → `{x, y, w, h, screen: {w, h, mmW, mmH}}` on start, on
+resize, on focus and every 4 s. `app.eyes.useGeometry(fn)` replaces that source.
+
+Warning: without that route the page falls back to the browser's own numbers and assumes
+96 px per inch. On Wayland a page cannot see where its window is: the window is then taken to
+be centred on the screen, which is exact only when it fills the screen. After moving such a
+window, calibrate again; the page says so once.
+
+### 6.6 Scrolling
 
 The window is divided into three zones. Gaze resting between 25 % and 55 % of the height moves
 nothing. Below it the page scrolls down, above it up.
@@ -195,17 +362,91 @@ where
 - turning the wheel, pressing a scroll key or dragging the scrollbar silences the controller
   for 1.5 s. Manual scrolling always works.
 
-### 6.3 Triple blink
+### 6.7 Triple blink
 
 Three blinks whose first and third onsets lie within 1000 ms pause every eye feature; three
 more resume them. While paused the camera stays on, only to see the next gesture. The **Eyes**
 button switches the camera off.
 
-### 6.4 Measured on simulated eyes
+### 6.8 Simulated accuracy
 
-Warning: the numbers below come from a synthetic face (`test/lib/simeye.js`) driven by a
-simulated reader. They show that the arithmetic is stable. They do not show accuracy on a real
-face, which was not measured.
+Warning: every figure in this section is SIMULATION, with the noise level ASSUMED. The
+simulator (`test/lib/sim3d.js`) is a geometric head with two eyeballs, lids and a camera; its
+landmark noise is set to 0.5 px of the face model's 256 px crop plus 0.2 px of the camera
+picture, with a slow drift of 0.3 of that. No real face was measured. Published accuracy for
+webcam trackers on real faces: WebGazer 4.2° (175 px on its screens); landmark features with
+a regression fitted at a still head, 4° to 8°; the best calibrated systems with free head
+movement, 2° to 3°. On this screen 4° is 272 px. The simulation gives 1.6° per frame, two to
+five times better. Expect a real camera to be nearer the published range. The reader's own
+recording decides (the recorder and evaluator of this release); these figures show what the
+model does when the head moves, not what a webcam delivers.
+
+Program output, `node scripts/gaze-sim.mjs` (16 simulated people, 59 s). Errors are medians in
+pixels, sideways/vertical, on a 1920×1080 screen of 29.4 × 16.5 cm at 60 cm (1° = 68 px).
+
+    1. Check of the port: 320x240 picture, 34.5 x 19.4 cm screen, nine dots + 16 s of head movement, 16 people
+       same posture: one frame 127/112 (research program: 127/112), look of 1 s 69/71 (69/71)
+       45 cm: look 51/67 (51/67)    85 cm: look 125/124 (125/124)
+
+    2. After calibration, the reader changes posture (640x480 picture)
+    posture                                     same     45 cm     55 cm     70 cm     85 cm    side 8   up/dn 5  turn 10°  turn 15°   nod 10°    slouch
+    old model, nine dots, one frame          138/166   566/936   221/291   924/551 1862/1067   686/977   759/439   308/337   426/472   173/280   716/567
+    old model, nine dots, look of 1 s         95/136   565/943   199/284   909/543 1869/1071   674/971   762/412   296/319   416/445   142/260   712/553
+    new model, three steps, one frame        112/103     84/80    102/94   138/128   182/163   111/103   110/105   112/106   116/112   115/110   123/115
+    new model, three steps, look of 1 s        66/66     54/51     63/57     80/83    105/97     68/65     60/66     70/67     71/82     72/71     63/68
+      head movement skipped, one frame       121/115     89/87   109/102   152/148   214/192   124/119   125/121   182/174   226/240   210/153   164/143
+      head movement skipped, look of 1 s       75/75     59/54     71/63     93/98   137/132     80/79     83/76   132/158   161/237   183/117    114/92
+      head moved half as far, one frame      111/101     83/80     98/91   141/123   178/157   112/100   107/103   113/102   118/109   117/116   122/113
+      head moved half as far, look of 1 s      62/62     52/56     59/54     84/75     96/93     69/61     61/66     73/60     75/73     72/84     65/67
+    confidence, three steps                     1.00      1.00      1.00      1.00      1.00      1.00      1.00      1.00      1.00      1.00      1.00
+    confidence, movement skipped                1.00      0.94      1.00      1.00      0.84      1.00      1.00      0.32      0.00      0.00      1.00
+    confidence, moved half as far               1.00      1.00      1.00      1.00      1.00      1.00      1.00      1.00      0.57      0.67      1.00
+    new model, look, 95 % under              185/196   174/158   176/161   230/231   327/286   188/186   184/190   193/196   199/220   211/211   204/209
+       in degrees at 60 cm, same posture: one frame 1.6 / 1.5, look of 1 s 1.0 / 1.0
+
+    3. The calibration itself
+       duration 40.6 s (39.5 to 43.1); skipped: 26.1 s; moving half as far: 48.7 s
+       frames kept: 117 on nine dots, 136 while the head moves, 57 on four check dots
+       error shown to the reader (check dots): ±113 px sideways, ±98 px vertical; measured afterwards on 40 looks: ±112 / ±103
+       coverage bars full at the end: 16 of 16 people; moving half as far: 0 of 16
+
+    4. Head movement on one dot or on two (320x240 picture, 34.5 x 19.4 cm screen; look of 1 s)
+    procedure                                      same pose     45 cm     85 cm  turn 10°   nod 10°
+    one dot at the centre, 16 s                        69/71     51/67   125/124     93/82     75/75
+    two dots, 8 s each                                 67/71     52/63   130/125     97/82     74/76
+    two dots, 16 s each (32 s)                         67/73     55/58   123/116     80/78     68/71
+    one dot, no tilting, 13.6 s                        70/75     52/64   128/115     81/86     77/77
+
+Two dots give nothing that one dot does not at equal time; the step uses one dot and no tilt.
+
+    5. Camera picture size (new model, three steps; look of 1 s / one frame, both axes together)
+       low, 320x240       same posture  116 /  201    85 cm  210 /  360    45 cm   90 /  139
+       medium, 640x480    same posture   93 /  153    85 cm  142 /  245    45 cm   74 /  116
+       high, 1280x720     same posture   83 /  138    85 cm  125 /  210    45 cm   71 /  111
+
+    6. Learning from clicks: error per look of 1 s, both axes together, without learning -> with learning
+       one click in five at a random place; a click every 3rd look         108 ->   96   (112 of 640 clicks refused by the gate)
+         the next sitting, offset set back to zero -> offset kept          109 ->  108
+         a click every 8th look                                            105 ->  104
+           the same if the offset took 0.3 of a residual instead of 0.1    105 ->  113
+         posture changing every 10 looks (0, +11, -11 degrees, 50 cm)      106 ->   96
+         iris picture shifted by 0.25 / 0.3 crop px after calibration      145 ->   98
+           the next sitting, offset set back to zero -> offset kept        149 ->  109
+         no click is wrong                                                 107 ->   95
+         every click at a random place                                     108 ->  115   (refits adopted: 0 of 0 tried)
+       head movement skipped, then work in changing postures               159 ->  117   (refits adopted: 12 of 187 tried)
+         at a head turn of 10 degrees on fresh looks afterwards            238 ->  102
+
+    7. The scroll controller of web/gaze/core.js fed with these estimates: a reader reads at 40 px/s for 16 s, then stops
+       assumed noise                  15 of 24 sittings miss the limits of the browser test (no step back, 26 to 54 px/s, line between 15 % and 80 % of the height, 300 px moved);
+                                      speed 37 px/s (19 to 53); line as low as 90 % of the height; after the reader stops the page moves 196 px more (up to 339) and rests after 14.8 s
+       a third of the assumed noise   0 of 24 sittings miss the limits of the browser test (no step back, 26 to 54 px/s, line between 15 % and 80 % of the height, 300 px moved);
+                                      speed 41 px/s (38 to 45); line as low as 79 % of the height; after the reader stops the page moves 142 px more (up to 191) and rests after 9.7 s
+
+The scroll rules date from the flat synthetic face and do not hold at the assumed noise. They
+are being rewritten; until then the three browser tests of the controller run at a third of the
+noise, and say so. The table below is that controller on the flat face (`test/lib/simeye.js`,
+old model): it shows that its arithmetic is stable, nothing about accuracy.
 
 Program output, `node --test test/unit/gaze.test.js`, 5 seeds × 4 minutes per row, 10 frames/s:
 
@@ -236,17 +477,27 @@ Before the controller learned the pace, the same test gave 13 to 18 stop-starts 
 | Reader stops (3 s per line) | page drifts 60 px more, at rest after 9.3 s |
 | Reader stops (1.5 s per line) | page drifts 106 px more, at rest after 12 s |
 
-The same pipeline in the real page, with the synthetic face as the camera (program output,
-`test/e2e/gaze.test.js`):
+The whole pipeline in the real page, the simulated reader as the camera (program output,
+`test/e2e/gaze.test.js`; simulation):
 
-    calibration took 22.5 s; the page reports ±17 px vertical, ±21 px horizontal
-    16 s of reading at 40 px/s: page moved 391 px by itself; steady speed 39 px/s; backward steps 0;
-      largest step in one frame 1 px; line being read stayed between 63 % and 69 % of the height
-    the reader stops and looks at one line: the page drifts 95 px more and is at rest after 3.5 s
+    calibration took 39.6 s (nine dots 21.1 s); coverage bars dist 100 %, side 100 %, turn 100 %, nod 92 %;
+      the page reports ±96 px vertical (3 lines, 12 % of the height), ±122 px horizontal
+    stored: 334 frames, 53926 bytes, screen 1920x1080
+    the reader looks at 314 px; the estimate says 316 px and gives its own scatter as ±96 px
+    4 s of looking 8 px inside a passage: the passage in focus changed 2 time(s) among 2 passage(s)
+    the typed question went with the passage 31 px from the one looked at (stated scatter ±96 px)
+    window at 600,240: estimate off by 57 px sideways, 75 px vertically;
+      after the move to 20,40 (580 px left, 200 px up): 56 px, 52 px
+    a click where the reader looks moved the offset to -11.0, 10.6 px; a click 895 px from the look was ignored
+    head turned 32 degrees: confidence 0.47 when the button changes, 0.08 a moment later (pose); focus comes from "click"
+    top-up at 29 degrees took 11.7 s; confidence there now 1.00; 458 frames from 2 sessions
+    [noise ÷3] 16 s of reading at 40 px/s: page moved 423 px by itself; steady speed 41 px/s; backward steps 0;
+      largest step in one frame 2 px; line being read stayed between 57 % and 66 % of the height
+    [noise ÷3] the reader stops and looks at one line: the page drifts 78 px more and is at rest after 4.5 s
 
-### 6.5 Which passage is in focus
+### 6.9 Which passage is in focus
 
-One estimate alone picks the block nearest to it. With ±17 px of noise the nearest block
+One estimate alone picks the block nearest to it. With noise the nearest block
 changes from frame to frame, most of all near the boundary between two blocks. Each estimate
 therefore only votes: the weights of recent estimates are added, with a time constant of
 450 ms, and the block in focus changes only when another block's sum is 1.3 times higher
@@ -262,8 +513,13 @@ estimates per second, mean of 5 runs of 1 minute.
 | 8 | 266.2 | 6.8 | 67 % | 95 % |
 | 3 | 295.4 | 20.0 | 57 % | 76 % |
 
-A real move to another block is followed after 300 to 400 ms (median 300 ms, 20 runs). In the
-real page, 4 s of looking 8 px inside a passage changed the focus 0 times.
+A real move to another block is followed after 300 to 400 ms (median 300 ms, 20 runs).
+
+Note: ±17 px is the noise of the flat synthetic face. With the physical simulator's noise
+(±90 to ±100 px per estimate, section 6.8) 4 s of looking 8 px inside a passage changed the
+focus 2 times between 2 passages in the browser test, and a typed question went with a
+passage 31 px from the one looked at. While the caret is in the question box
+gaze does not pick the passage: the one in focus when the box was entered is kept.
 
 Note: the first column is the estimate fed straight to the choice. In the page the estimate
 is smoothed first, so the page before this change flickered less than the table's middle
@@ -519,13 +775,19 @@ build of the same probe was 7.1 MB on disk and 10.3 MB resident. Rust was chosen
 | Measurement | Value |
 |-------------|-------|
 | Frames processed while reading | 10 per second (20 for half a second after a blink, 4 with no face) |
-| Model time per frame, graphics hardware | 20 to 24 ms |
-| Model time per frame, software renderer | 36 to 40 ms |
+| Model time per frame at 640×480, graphics hardware | 27 to 32 ms (5 runs of `test/e2e/gaze.test.js`, headless) |
+| Model time per frame at 640×480, software renderer | 40 to 50 ms |
+| Model time per frame at 320×240 | 20 to 24 ms and 36 to 40 ms (before the camera size was raised) |
 | Processor time of the whole browser, eyes off | 14.8 % of one core |
-| The same, eyes on, graphics hardware | 36.8 to 40.8 % |
-| The same, eyes on, software renderer path | 47.5 to 49.9 % |
+| The same, eyes on at 320×240, graphics hardware | 36.8 to 40.8 % |
+| The same, eyes on at 320×240, software renderer path | 47.5 to 49.9 % |
+| One estimate; one fit of 322 frames; the fit with its leave-one-out error | 14 µs; 1.2 ms; 24 ms (`node scripts/gaze-sim.mjs frame`, Node) |
+| Stored calibration | 334 frames in 53,926 bytes of JSON (161 bytes a frame) |
 
-Eye tracking therefore costs about a quarter of one core on this laptop. It costs nothing when
+Note: the whole-browser figures were measured at 320×240 and not again at 640×480, where the
+model takes about 9 ms longer per frame, that is 9 % of one core more at 10 frames per second.
+
+Eye tracking therefore costs a quarter to a third of one core on this laptop. It costs nothing when
 **Eyes** is off: the model is not loaded.
 
 ### 9.4 Workspace (program output of `scripts/worktime.mjs`)
@@ -549,8 +811,9 @@ The background map call (section 7.3) took 11.8, 9.8 and 10.8 s with the real se
 
     cargo test                            # 34 tests: HTTP parser, reply parser, store, speech text,
                                           #   terminal, document triage, index, links, credential hiding
-    node --test test/unit/                # 42 tests: time filter, placement, scenes, gaze simulation, focus vote, highlighter
-    node --test --test-concurrency=1 test/e2e/     # 56 browser and launcher tests
+    node --test test/unit/                # 68 tests: time filter, placement, scenes, gaze (simulator, model, learning,
+                                          #   scroll controller), focus vote, highlighter
+    node --test --test-concurrency=1 test/e2e/     # 61 browser and launcher tests
     MARGIN_E2E_LIVE=1 node --test test/e2e/live.test.js    # 4 tests against the real services
 
 | File | Tests | Subject |
@@ -558,22 +821,30 @@ The background map call (section 7.3) took 11.8, 9.8 and 10.8 s with the real se
 | `test/e2e/core.test.js` | 13 | open, ask, the six kinds of edit, hiding by time, security headers |
 | `test/e2e/voice.test.js` | 8 | audio on and off, hold Space to talk |
 | `test/e2e/draw.test.js` | 5 | pointer, caption placement, animated scenes |
-| `test/e2e/gaze.test.js` | 9 | calibration, gaze focus, scrolling, triple blink, camera path |
+| `test/e2e/gaze.test.js` | 14 | three-step calibration, gaze focus, tile change, clicks, unsure state and top-up, scrolling, triple blink, old stored calibration, camera path, the face model's smoothing |
 | `test/e2e/work.test.js` | 16 | triage, code links, moved code, editor, terminal, failed command, machine, plugins, flow card, lesson |
 | `test/e2e/launch.test.js` | 5 | the `margin` command: start, reuse, errors, stop; the install script in a home of its own |
 
 The browser tests drive the built binary with real mouse and key events. Claude is replaced by
 `test/mock-claude.js`, the speech service by a local server, the microphone by a WAV file, the
-camera by a video of a still face or by the synthetic face, the browser of the launcher test
+camera by a video of a still face or by a simulated reader (`test/lib/simreader.js` on the
+physical simulator `test/lib/sim3d.js`), the browser of the launcher test
 by a script that records its arguments. Unit tests never write to the reader's own
 directories.
 
 ## 11. Limits
 
-- Eye tracking was not tested on a real face. Webcam gaze estimation is typically accurate to
-  a paragraph, not to a line.
-- The scroll controller keeps gliding for a few seconds after a reader stops (section 6.4).
-- Face-model inference runs on the page's main thread and blocks it for 20 to 40 ms per frame.
+- Eye tracking was not tested on a real face: every accuracy figure is simulation with an
+  assumed noise level (section 6.8). Webcam gaze estimation is accurate to a paragraph, not to
+  a line.
+- The scroll rules do not hold at the simulator's assumed noise (section 6.8, part 7).
+- Without a window position from the system (Wayland, no `/api/sys/window`), a window that
+  does not fill the screen is taken to be centred (section 6.5).
+- A posture where the estimate is off by more than 350 px is not corrected by clicks, which are
+  then refused as looks elsewhere; it needs the top-up that the unsure state offers.
+- The face-model library tries to send a usage log to its maker when a model is closed. The
+  page's security policy refuses the connection (a line in the browser console).
+- Face-model inference runs on the page's main thread and blocks it for 30 to 50 ms per frame.
 - Linux only. The window is the user's Chromium-based browser in app mode, not a native window.
 - The kind of a document is a keyword guess until Claude has read it. Definitions are found by
   the first word of a line, not by parsing: a definition written in another form is not indexed.
@@ -586,5 +857,8 @@ directories.
 - Casiez, Roussel, Vogel. "1€ Filter: A Simple Speed-based Low-pass Filter for Noisy Input in
   Interactive Systems." CHI 2012.
 - MediaPipe Face Landmarker. https://ai.google.dev/edge/mediapipe/solutions/vision/face_landmarker
+- Papoutsaki, Sangkloy, Laskey, Daskalova, Huang, Hays. "WebGazer: Scalable Webcam Eye Tracking
+  Using User Interactions." IJCAI 2016. (4.17° in the laboratory, 175 px online; clicks as
+  calibration points.)
 - Claude Code headless mode. https://code.claude.com/docs/en/headless
 - Mistral audio API. https://docs.mistral.ai/api/

@@ -4,7 +4,7 @@
  * Ten features per frame (iris offset in each eye in eye widths, lid opening, three pose stand-ins,
  * face centre, eye distance) mapped to pixels by ridge regression, with the gains divided out
  * after a leave-one-target-out pass. It has no notion of distance: once the head moves its error
- * grows several times (README 6.4). The scroll-controller tests still run on it with the flat
+ * grows several times (README 6.8). The scroll-controller tests still run on it with the flat
  * synthetic face (simeye.js); scripts/gaze-sim.mjs and the evaluator use it as the baseline.
  */
 import { LM, solve } from '../../web/gaze/core.js';
