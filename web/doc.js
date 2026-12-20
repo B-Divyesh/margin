@@ -63,7 +63,6 @@ html.mg-hide-all .mg-gloss::before,html.mg-hide-all .mg-gloss::after,.mg-gloss.m
 #mg-focus[data-source="gaze"]{opacity:.35;width:4px}
 [data-mg]{scroll-margin-top:90px}
 .mg-flash{animation:mg-flash 1.6s ease-out 1}
-.stack td[data-l]::before{content:attr(data-l)}
 @keyframes mg-blink{50%{opacity:0}}
 @keyframes mg-flash{0%{background-color:var(--mg-bg);box-shadow:0 0 0 6px var(--mg-bg)}100%{background-color:transparent;box-shadow:0 0 0 6px transparent}}
 @media (prefers-reduced-motion:reduce){.mg-live::after,.mg-flash{animation:none}#mg-focus{transition:none}}

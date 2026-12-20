@@ -64,6 +64,9 @@ pub struct Work {
 // ------------------------------------------------------------------------------------ analysis
 
 fn count(hay: &str, needle: &str) -> usize { hay.matches(needle).count() }
+/// SCRATCH - prefix of file names that live in the document's scratch directory instead of the project.
+pub const SCRATCH: &str = "@scratch/";
+pub fn scratch_dir(doc_id: &str) -> PathBuf { dirs().data.join("work").join(doc_id) }
 fn ext_of(p: &str) -> &str { p.rsplit_once('.').map(|(_, e)| e).filter(|e| !e.contains('/')).unwrap_or("") }
 
 /// path_refs() - file paths the text names, with an optional line: `src/a.rs`, `shop/cart.py:12`.
@@ -134,6 +137,9 @@ const KINDS: &[(&str, &[(&str, f64)])] = &[
 ///   +2  per file path named in the text that exists there (at most 10 files)
 ///   +6  the text holds a github.com URL of its origin remote
 ///   +2  the text names the repository directory
+/// A folder that is no repository is a candidate too when it is the document's directory or one
+/// of the two above it (never the home directory): the lesson files beside a course document.
+/// It scores only by the files named, and needs two of them.
 pub fn analyse(doc: &Doc) -> Space {
     let text = store::doc_text(doc, 300_000);
     let low = text.to_lowercase();
@@ -153,12 +159,23 @@ pub fn analyse(doc: &Doc) -> Space {
     if let Some(roots) = config()["projectRoots"].as_array() { for r in roots.iter().filter_map(Value::as_str) { cands.extend(repos_under(&expand(r))); } }
     if let Some(parent) = doc.dir.parent() { cands.extend(repos_under(&doc.dir)); cands.extend(repos_under(parent)); }
     cands.sort(); cands.dedup();
+    let repos = cands.len();
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let mut up = Some(doc.dir.as_path());
+    for _ in 0..3 {
+        let Some(p) = up else { break };
+        if p.parent().is_none() || home.as_deref().is_some_and(|h| h.starts_with(p)) { break; }
+        if !cands.iter().any(|c| c == p) { cands.push(p.to_path_buf()); }
+        up = p.parent();
+    }
     let mut best: Option<(f64, PathBuf, Vec<String>, Vec<Value>)> = None;
-    for root in cands {
+    for (i, root) in cands.into_iter().enumerate() {
+        let folder = i >= repos;
         let (mut pts, mut why, mut found) = (0.0, Vec::new(), Vec::new());
         if inside_repo.as_deref() == Some(&root) { pts += 5.0; why.push("the document is inside this repository".to_string()); }
         for (p, line) in &refs { if found.len() < 10 && root.join(p).is_file() { found.push(json!({ "path": p, "line": line })); } }
-        if !found.is_empty() { pts += 2.0 * found.len() as f64; why.push(format!("{} file path{} named in the text exist{} here", found.len(), if found.len() == 1 { "" } else { "s" }, if found.len() == 1 { "s" } else { "" })); }
+        if folder && found.len() < 2 { continue; }
+        if !found.is_empty() { pts += 2.0 * found.len() as f64; why.push(format!("{} file path{} named in the text exist{} {}", found.len(), if found.len() == 1 { "" } else { "s" }, if found.len() == 1 { "s" } else { "" }, if folder { "in this folder" } else { "here" })); }
         let remote = remote_of(&root);
         if remote.contains('/') && low.contains(&format!("github.com/{}", remote.to_lowercase())) { pts += 6.0; why.push(format!("the text links to github.com/{remote}")); }
         let dir_name = root.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
@@ -167,22 +184,33 @@ pub fn analyse(doc: &Doc) -> Space {
     }
 
     let score_list: Vec<Value> = scores.iter().map(|(k, v)| json!([k, (v * 10.0).round() / 10.0])).collect();
+    // A scratch file in the language the document's code is written in, and the command that runs it.
+    let lang = [("python", ["import ", "def ", "numpy", "torch"]), ("javascript", ["const ", "function ", "=> ", "console.log"]), ("rust", ["fn ", "let mut ", "impl ", "cargo "])].iter()
+        .map(|(l, ws)| (*l, ws.iter().map(|w| count(&low, w)).sum::<usize>())).filter(|x| x.1 >= 3).max_by_key(|x| x.1).map(|x| x.0).unwrap_or("shell");
+    let scratch_of = |lang: &str| match lang { "python" => ("scratch.py", "python"), "javascript" => ("scratch.js", "node"), "rust" => ("scratch.rs", "rustc"), _ => ("scratch.sh", "sh") };
     let mut reasons = vec![if kind == "other" { "no kind stands out".to_string() } else { format!("reads as {kind} ({:.0} % of keyword weight)", confidence * 100.0) }];
     match best {
         Some((pts, root, why, found)) => {
             reasons.extend(why);
             let (branch, head) = head_of(&root);
+            // The files the text names say more about the language than its words do.
+            let by_ext = |exts: &[&str]| found.iter().filter(|f| exts.contains(&ext_of(f["path"].as_str().unwrap_or("")))).count();
+            let named = [("python", by_ext(&["py"])), ("javascript", by_ext(&["js", "mjs", "ts", "tsx", "jsx"])), ("rust", by_ext(&["rs"]))];
+            let lang = named.iter().filter(|x| x.1 > 0).max_by_key(|x| x.1).map(|x| x.0).unwrap_or(lang);
+            let (file, run) = scratch_of(lang);
+            // The scratch file of a project lives outside it, under the name "@scratch/…": trying something must not litter the project.
+            let outside = scratch_dir(&doc.id).join(file);
+            let cmd = if lang == "rust" { format!("rustc {0} -o {1} && {1}", outside.display(), outside.with_extension("").display()) } else { format!("{run} {}", outside.display()) };
             let analysis = json!({ "kind": kind, "confidence": confidence, "scores": score_list, "mode": "project", "reasons": reasons, "score": pts, "refs": found,
-                "project": { "name": root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), "root": root, "remote": remote_of(&root), "branch": branch, "head": head } });
+                "lang": lang, "scratch": format!("{SCRATCH}{file}"), "commands": [{ "label": "run the scratch file", "cmd": cmd }],
+                "project": { "name": root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), "root": root, "remote": remote_of(&root), "branch": branch, "head": head, "git": root.join(".git").exists() } });
             Space { kind: Mutex::new(kind.into()), mode: "project".into(), root, analysis, term: Mutex::new(None), mapping: AtomicBool::new(false) }
         }
         None => {
-            let lang = [("python", ["import ", "def ", "numpy", "torch"]), ("javascript", ["const ", "function ", "=> ", "console.log"]), ("rust", ["fn ", "let mut ", "impl ", "cargo "])].iter()
-                .map(|(l, ws)| (*l, ws.iter().map(|w| count(&low, w)).sum::<usize>())).filter(|x| x.1 >= 3).max_by_key(|x| x.1).map(|x| x.0).unwrap_or("shell");
-            let root = dirs().data.join("work").join(&doc.id);
+            let root = scratch_dir(&doc.id);
+            let (file, run) = scratch_of(lang);
             reasons.push("no project matches: a scratch directory is used".to_string());
-            // A scratch file in the language the document's code is written in, and the command that runs it.
-            let (file, run) = match lang { "python" => ("scratch.py", "python scratch.py"), "javascript" => ("scratch.js", "node scratch.js"), "rust" => ("scratch.rs", "rustc scratch.rs && ./scratch"), _ => ("scratch.sh", "sh scratch.sh") };
+            let run = if lang == "rust" { "rustc scratch.rs && ./scratch".to_string() } else { format!("{run} {file}") };
             let analysis = json!({ "kind": kind, "confidence": confidence, "scores": score_list, "mode": "learning", "reasons": reasons, "refs": [], "lang": lang, "scratch": file, "commands": [{ "label": "run", "cmd": run }], "project": Value::Null });
             Space { kind: Mutex::new(kind.into()), mode: "learning".into(), root, analysis, term: Mutex::new(None), mapping: AtomicBool::new(false) }
         }
@@ -623,15 +651,19 @@ pub fn route(ctx: &Arc<Ctx>, req: &Request, segs: &[&str]) -> Option<Result<Resp
         let Some(doc) = store::get_doc(id) else { return fail(404, "no such document") };
         let s = ctx.work.space(&doc);
         let file_arg = |p: &str| -> Result<PathBuf, Response> {
-            let path = s.root.join(p.trim_start_matches('/'));
-            if p.is_empty() || !inside(&s.root, &path) { return Err(Response::error(403, "outside the workspace")); }
+            let (base, rel) = match p.strip_prefix(SCRATCH) { Some(r) => (scratch_dir(&doc.id), r), None => (s.root.clone(), p) };
+            let path = base.join(rel.trim_start_matches('/'));
+            if rel.is_empty() || !inside(&base, &path) { return Err(Response::error(403, "outside the workspace")); }
             Ok(path)
         };
+        // The scratch file exists from the first look at the workspace.
+        let scratch = || { let name = s.analysis["scratch"].as_str().unwrap_or("scratch.sh"); let d = scratch_dir(&doc.id); mkdirs(&d); let f = d.join(name.strip_prefix(SCRATCH).unwrap_or(name)); if !f.exists() { let _ = fs::write(&f, ""); } name.to_string() };
         match (m, rest) {
             ("GET", ["work"]) => ok(ctx.work.summary(ctx, &doc)),
             ("GET", ["work", "tree"]) => {
-                if s.mode == "learning" { mkdirs(&s.root); let f = s.root.join(s.analysis["scratch"].as_str().unwrap_or("scratch.sh")); if !f.exists() { let _ = fs::write(&f, ""); } }
+                let name = scratch();
                 let mut files = ctx.work.index(&s.root).files.clone(); files.truncate(2000);
+                if !files.contains(&name) { files.insert(0, name); }
                 ok(json!({ "root": s.root, "files": files }))
             }
             ("GET", ["work", "file"]) => {
@@ -856,6 +888,24 @@ mod tests {
         assert_eq!(relocate(&after, 3, 4, "def gone():"), None, "the line no longer exists");
         assert_eq!(relocate(&after, 3, 4, ""), Some((3, 4)), "no anchor recorded: lines are taken as they are");
         assert_eq!(relocate(&after, 40, 44, ""), None);
+    }
+
+    #[test]
+    fn a_folder_of_lesson_files_is_the_project() {
+        let d = std::env::temp_dir().join(format!("margin-folder-{}", random_hex(6)));
+        mkdirs(&d.join("course/docs")); mkdirs(&d.join("course/kernels"));
+        for f in ["01_mlp.py", "02_gpt.py", "kernels/matmul.c"] { fs::write(d.join("course").join(f), "x = 1\n").unwrap(); }
+        let at = |name: &str, text: &str| { let dir = d.join("course/docs"); fs::write(dir.join(name), text).unwrap(); analyse(&Doc { id: short_id(name), path: dir.join(name), dir, name: name.to_string(), kind: "md", title: name.to_string() }) };
+        let s = at("lesson.md", "# Lessons\n\nRun `python 01_mlp.py`, then 02_gpt.py. The C version is kernels/matmul.c.\n");
+        assert_eq!(s.mode, "project");
+        assert_eq!(s.root, d.join("course"), "the folder that holds the named files, one above the document");
+        assert_eq!(s.analysis["project"]["git"], false);
+        assert_eq!(s.analysis["refs"].as_array().unwrap().len(), 3);
+        assert_eq!(s.analysis["scratch"], "@scratch/scratch.py", "trying code does not write into the lesson folder");
+        assert!(s.analysis["reasons"].to_string().contains("3 file paths named in the text exist in this folder"));
+        let s = at("one.md", "# Note\n\nSee 01_mlp.py.\n");
+        assert_eq!(s.mode, "learning", "one named file is not enough to call a folder the project");
+        fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
