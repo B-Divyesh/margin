@@ -10,7 +10,7 @@
  *
  * Each test reads its own copy of a fixture, so no test sees the edits of another.
  */
-import test, { before, after } from 'node:test';
+import test, { before, after, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -18,8 +18,12 @@ import { startServer, startBrowser, Reader, FIXTURES, sleep } from './harness.js
 import { PALETTE, rgba, contrast } from '../../web/lib/mark.js';
 
 let server, browser, seq = 0;
+const opened = [];
 before(async () => { server = await startServer(); browser = await startBrowser(); });
 after(async () => { await browser?.close(); await server?.stop(); });
+// A reader holds connections to the server for as long as its page lives, and a browser opens only a few
+// to one host: the page of a failed test must not starve the tests after it.
+afterEach(async () => { for (const r of opened.splice(0)) await r.page.close().catch(() => {}); });
 
 const P = 'main p[data-mg]';
 const css = hex => `rgb(${rgba(hex).slice(0, 3).join(', ')})`;
@@ -33,6 +37,7 @@ async function open(file, o = {}) {
 	const copy = path.join(server.dir, `${++seq}-${file}`);
 	fs.copyFileSync(path.join(FIXTURES, file), copy);
 	const r = await Reader.open(browser, server, copy);
+	opened.push(r);
 	r.media = m => r.page.emulateMediaFeatures([{ name: 'prefers-reduced-motion', value: m.motion || o.motion || 'no-preference' }, { name: 'prefers-color-scheme', value: m.scheme || o.scheme || 'light' }]);
 	await r.media({});
 	r.docId = await r.ev(() => window.__margin.doc.id);
@@ -74,10 +79,11 @@ const sweep = r => r.doc(() => {
 	for (const host of document.querySelectorAll('[data-edit]:not(.mg-gloss), .mg-def, .mg-replaced.mg-orig')) {
 		if (!host.getClientRects().length) continue;
 		for (const el of [host, ...host.querySelectorAll('*')]) {
-			if (![...el.childNodes].some(n => n.nodeType === 3 && n.data.trim()) || !el.getClientRects().length) continue;
+			const cross = el.matches('.mg-x');                                  // its cross is drawn by ::before
+			if (!(cross || [...el.childNodes].some(n => n.nodeType === 3 && n.data.trim())) || !el.getClientRects().length) continue;
 			let alpha = 1; for (let e = el; e; e = e.parentElement) alpha *= +getComputedStyle(e).opacity;
 			if (alpha < 0.05) continue;                                         // not shown: a remove control at rest, a part of a scene that has not appeared
-			const cs = getComputedStyle(el), svg = el.namespaceURI === 'http://www.w3.org/2000/svg';
+			const cs = getComputedStyle(el, cross ? '::before' : undefined), svg = el.namespaceURI === 'http://www.w3.org/2000/svg';
 			const ink = parse(svg ? cs.fill : cs.color), bg = ground(el);
 			out.push({ what: `${el.localName}.${String(el.className.baseVal ?? el.className).split(' ').join('.')} "${el.textContent.trim().slice(0, 24)}"`, ratio: Math.round(ratio(mix(ink, bg, ink[3] * alpha), bg) * 100) / 100 });
 		}
@@ -106,7 +112,6 @@ test('a table that stacks only when narrow is left as its author wrote it at ful
 	assert.deepEqual(c.cells.map(x => x.before), ['"Symbol"', '"Meaning"', '"Example value"'], 'below 600 px the page\'s own rule labels each cell');
 	assert.equal(c.head, false);
 	assert.deepEqual(r.errors, []);
-	await r.page.close();
 });
 
 test('a new gloss shows its answer; it is a button that keeps the author\'s colour, opens by click and by key, and can be removed and brought back', async () => {
@@ -183,7 +188,6 @@ test('a new gloss shows its answer; it is a button that keeps the author\'s colo
 	await r.click('.mg-gloss');
 	assert.equal((await gloss()).def.shown, true, 'and opens on a click');
 	assert.deepEqual(r.errors, []);
-	await r.page.close();
 });
 
 test('the remove control is a 24 px target that shows under the marker and on keyboard focus; removal is undone from the toast, in place and with the original time', async () => {
@@ -264,7 +268,6 @@ test('the remove control is a 24 px target that shows under the marker and on ke
 	await r.page.waitForFunction(() => /^Could not remove/.test(document.getElementById('toast').textContent));
 	assert.equal(await r.doc(() => !!document.querySelector('[data-edit="never-stored"]')), true, 'the edit the server does not know is shown again');
 	assert.deepEqual(r.errors.filter(e => !/404/.test(e)), []);
-	await r.page.close();
 });
 
 test('a rewrite is a ruled block with a label, and "original" shows the author\'s paragraph struck above it, by mouse and by key', async () => {
@@ -321,5 +324,308 @@ test('a rewrite is a ruled block with a label, and "original" shows the author\'
 	await r.reload();
 	s = await state(); assert.deepEqual([s.original.shown, s.button.pressed], [false, 'false'], 'after a reload the original is hidden again');
 	assert.deepEqual(r.errors, []);
+});
+
+test('every block edit says who wrote it and when, run in with its first line and in the page\'s own face', async () => {
+	const r = await open('sample.html');
+	await oneOfEach(r);
+	const labels = await r.doc(() => [...document.querySelectorAll('[data-edit]:not(.mg-gloss)')].map(el => {
+		const by = el.querySelector(':scope > .mg-by'), body = el.querySelector(':scope > .mg-body'), cs = getComputedStyle(by);
+		const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT); let first = null; while ((first = walker.nextNode()) && !first.data.trim());
+		const text = el.matches('.mg-draw, .mg-scene') ? null : first;         // a drawing or an explainer has a figure, not a first line
+		let sameLine = null, baseline = null;
+		if (text) {
+			const box = n => { const range = document.createRange(); range.selectNodeContents(n); return range.getClientRects()[0]; };
+			const words = box(text), label = box(by.firstChild);
+			sameLine = label.right <= words.left && label.top >= words.top - 1 && label.bottom <= words.bottom + 1;
+			// a zero-size inline-block sits with its bottom edge on the baseline of the line it is in
+			const probe = () => { const p = document.createElement('span'); p.style.cssText = 'display:inline-block;width:0;height:0'; return p; };
+			const a = probe(), b = probe(); by.appendChild(a); text.before(b);
+			baseline = Math.abs(a.getBoundingClientRect().bottom - b.getBoundingClientRect().bottom); a.remove(); b.remove();
+		}
+		const h0 = el.offsetHeight; by.style.display = 'none'; const h1 = el.offsetHeight; by.style.display = '';
+		return { kind: el.className.split(' ')[1] + (el.classList.contains('mg-ask') ? '-ask' : ''), text: by.textContent, title: by.title, face: cs.fontFamily === getComputedStyle(el).fontFamily, select: cs.userSelect, sameLine, baseline, cost: h0 - h1, first: by === el.firstElementChild };
+	}));
+	const time = String.raw`\d{1,2}[:.]\d\d( [AP]M)?`;
+	assert.deepEqual(labels.map(l => l.kind), ['mg-note', 'mg-rewrite', 'mg-run', 'mg-note-ask', 'mg-draw', 'mg-scene']);
+	for (const l of labels) {
+		assert.match(l.text, new RegExp(`^${l.kind === 'mg-rewrite' ? 'Claude rewrote' : l.kind === 'mg-note-ask' ? 'Claude asks' : 'Claude'} · ${time}$`), `${l.kind} is labelled "${l.text}"`);
+		assert.match(l.title, /^Claude · .+ · “.+”$/, 'the full date and the question are in its tooltip');
+		assert.equal(l.face, true, `${l.kind}: the label is set in the face of the text around it`);
+		assert.equal(l.select, 'none', 'copying the text does not copy the label');
+		assert.equal(l.first, true);
+		if (l.sameLine == null) continue;                                       // a drawing or an explainer: the label stands over the figure
+		assert.equal(l.sameLine, true, `${l.kind}: the label stands before the first words, on their line`);
+		assert.ok(l.baseline <= 1, `${l.kind}: the label is ${l.baseline.toFixed(2)} px off the baseline of the words`);
+	}
+	const cost = Object.fromEntries(labels.map(l => [l.kind, l.cost]));
+	assert.equal(cost['mg-run'], 0, 'the label adds no height to a command');
+	assert.equal(cost['mg-note-ask'], 0, 'nor to a question back');
+	assert.equal(cost['mg-note'], 0, 'nor to a one-line note');
+	assert.equal((await r.edits()).find(e => /mg-note/.test(e.cls)).text.startsWith('Claude'), false, 'the label is not part of what Claude said');
+
+	// an edit of another day carries its date, one of another year the year too
+	const day = 86400e3, old = Date.now() - 3 * day, older = Date.now() - 500 * day;
+	await r.view((v, a, b) => { for (const [id, t] of [['old-1', a], ['old-2', b]]) v.apply({ id, t, tag: 'note', anchor: v.anchorFor(v.blocks[12].id), attrs: {}, content: '<p>An older note.</p>' }, { quiet: true }); }, old, older);
+	const dated = await r.doc((a, b) => ({ got: ['old-1', 'old-2'].map(id => document.querySelector(`[data-edit="${id}"] > .mg-by`).textContent),
+		want: [`Claude · ${new Intl.DateTimeFormat([], { day: 'numeric', month: 'short' }).format(a)}`, `Claude · ${new Intl.DateTimeFormat([], { day: 'numeric', month: 'short', year: 'numeric' }).format(b)}`] }), old, older);
+	if (new Date(old).getFullYear() === new Date().getFullYear()) assert.equal(dated.got[0], dated.want[0], 'an edit of three days ago shows its date');
+	assert.equal(dated.got[1], dated.want[1], 'an edit of another year shows the year');
+	assert.doesNotMatch(dated.got[1], /\d:\d\d/, 'and no time of day');
+	assert.deepEqual(r.errors, []);
+});
+
+test('the marker of the passage in focus is neutral: the accent belongs to Claude\'s writing', async () => {
+	const r = await open('sample.html');
+	await r.click(P, 2);
+	const m = await r.doc(() => { const e = document.getElementById('mg-focus'), cs = getComputedStyle(e); return { source: e.dataset.source, bg: cs.backgroundColor, w: cs.width }; });
+	assert.deepEqual(m, { source: 'click', bg: css(PALETTE.light.mark), w: '2px' });
+	const mark = rgba(PALETTE.light.mark), sat = c => (Math.max(...c.slice(0, 3)) - Math.min(...c.slice(0, 3))) / Math.max(...c.slice(0, 3));
+	assert.ok(sat(mark) < 0.25 && sat(rgba(PALETTE.light.accent)) > 0.6, 'the marker is a grey, the accent is not');
+	assert.ok(contrast(mark, [255, 255, 255]) >= 3, 'and it is seen on white: ' + contrast(mark, [255, 255, 255]).toFixed(2));
+	// the pointer of the eye tracker is the same grey, dotted
+	await r.view(v => v.setFocus(v.blocks[4].id, 'gaze'));
+	const g = await r.doc(() => { const e = document.getElementById('mg-focus'), cs = getComputedStyle(e); return { source: e.dataset.source, line: `${cs.borderLeftWidth} ${cs.borderLeftStyle} ${cs.borderLeftColor}` }; });
+	assert.deepEqual(g, { source: 'gaze', line: `2px dotted ${css(PALETTE.light.mark)}` });
+});
+
+for (const [name, file, scheme, tone] of [['a light page', 'sample.html', 'light', 'light'], ['a page that is dark by its own CSS', 'dark.html', 'light', 'dark'], ['a page with no colours, in the dark scheme', 'nocolor.html', 'dark', 'dark']]) {
+	test(`on ${name} Claude's writing takes the ${tone} palette and every text of it reaches 4.5:1`, async () => {
+		const r = await open(file, { scheme });
+		await r.reload();                                                       // the page is loaded under this scheme, not switched to it
+		const seen = await r.doc(() => { const cs = getComputedStyle(document.body); return { tone: document.documentElement.dataset.mgTone, text: cs.color, scheme: matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light' }; });
+		assert.equal(seen.scheme, scheme, 'the desktop scheme is ' + scheme);
+		assert.equal(seen.tone, tone, `the page measures ${tone}`);
+		assert.equal(await r.view(v => v.tone), tone);
+		const ground = await r.view(v => v.ground);
+		assert.ok(contrast(rgba(seen.text), ground) >= 4.5, `the measured ground ${ground} is the one the page's own text is read on (${contrast(rgba(seen.text), ground).toFixed(1)}:1)`);
+		await oneOfEach(r);
+		await r.click('.mg-orig-btn');                                          // the struck original counts too
+		for (let i = 0; i < 2; i++) await r.click('.mg-scene .ctl button:nth-child(3)');      // Next, twice: every part of the explainer is on
+		assert.equal(await r.doc(() => document.querySelector('.mg-scene .n').textContent), '3 / 3');
+		assert.equal(await r.doc(() => document.querySelector('.mg-gloss').hasAttribute('data-open')), true, 'the gloss is open');
+		await r.click('.mg-note'); await r.away();                              // the marker is on a note: its remove control shows
+		await r.frame().waitForFunction(() => ![...document.querySelectorAll('.mg-flash')].some(e => getComputedStyle(e).boxShadow !== 'none'), { timeout: 5000 });
+		const pal = PALETTE[tone];
+		const style = await r.doc(() => { const q = s => getComputedStyle(document.querySelector(s)); return { note: q('.mg-note').backgroundColor, ink: q('.mg-note').color, by: q('.mg-by').color, rule: q('.mg-note').borderLeftColor, gloss: q('.mg-gloss').borderBottomColor, def: q('.mg-def').backgroundColor, mark: q('#mg-focus').backgroundColor }; });
+		assert.deepEqual(style, { note: css(pal.bg), ink: css(pal.ink), by: css(pal.accent), rule: css(pal.accent), gloss: css(pal.accent), def: css(pal.bg), mark: css(pal.mark) }, 'the palette in use');
+		const all = await sweep(r);
+		// the sweep must have seen every style Claude writes in, or it proves nothing
+		const kinds = ['span.mg-by', 'span.mg-body', 'button.mg-btn.mg-orig-btn', 'button.mg-x', 'span.mg.mg-def', 'button.mg-btn "Put in terminal"', 'code.mg-body', 'p.cap', 'span.n', 'button.mg-btn "Next"', 'text.', 'p.mg-replaced.mg-orig', 'b.', 'sub.'];
+		for (const k of kinds) assert.ok(all.some(x => x.what.startsWith(k)), `the sweep saw ${k}: ${all.map(x => x.what).join(' | ')}`);
+		assert.ok(all.length >= 30, `${all.length} texts measured`);
+		const low = all.filter(x => x.ratio < 4.5);
+		assert.deepEqual(low, [], `texts under 4.5:1 on ${name}`);
+		// what is not text: the rule, the underline and the marker need 3:1 against the page
+		for (const [what, c] of [['rule', pal.accent], ['marker', pal.mark]]) assert.ok(contrast(rgba(c), ground) >= 3, `${what} on the page: ${contrast(rgba(c), ground).toFixed(2)}:1`);
+		assert.deepEqual(r.errors, []);
+		await r.shot(`edits-${tone}-${file.replace('.html', '')}`);
+	});
+}
+
+test('the palette follows the page when the desktop scheme changes under a page that allows both', async () => {
+	const r = await open('nocolor.html', { scheme: 'light' });
+	await ask(r, 1, 'why is this so');
+	const look = () => r.doc(() => ({ tone: document.documentElement.dataset.mgTone, ground: getComputedStyle(document.querySelector('.mg-note')).backgroundColor }));
+	assert.deepEqual(await look(), { tone: 'light', ground: css(PALETTE.light.bg) });
+	const heard = r.ev(() => new Promise(done => { window.__margin.view.hooks.onTone = (tone, ground) => done({ tone, ground }); }));
+	await r.media({ scheme: 'dark' });
+	await r.frame().waitForFunction(() => document.documentElement.dataset.mgTone === 'dark', { timeout: 3000 });
+	assert.deepEqual(await look(), { tone: 'dark', ground: css(PALETTE.dark.bg) });
+	const told = await heard;
+	assert.equal(told.tone, 'dark', 'the shell is told the new tone'); assert.ok(contrast(told.ground, [255, 255, 255]) > 15, 'and the measured ground');
+	assert.deepEqual((await sweep(r)).filter(x => x.ratio < 4.5), []);
+	await r.media({ scheme: 'light' });
+	await r.frame().waitForFunction(() => document.documentElement.dataset.mgTone === 'light', { timeout: 3000 });
 	await r.page.close();
+	// a page with its own colours does not move with the desktop
+	const d = await open('dark.html', { scheme: 'light' });
+	await d.media({ scheme: 'dark' }); await sleep(200);
+	assert.equal(await d.doc(() => document.documentElement.dataset.mgTone), 'dark', 'a page that paints itself dark stays dark');
+	await d.page.close();
+	const s = await open('sample.html', { scheme: 'dark' });
+	assert.equal(await s.doc(() => document.documentElement.dataset.mgTone), 'light', 'a white page stays light under a dark desktop');
+});
+
+test('while a filter hides edits the author\'s page is exactly as written, and each passage that holds a hidden edit shows a tick that opens it', async () => {
+	const r = await open('sample.html');
+	const page = () => r.doc(() => ({ text: document.body.innerText, height: document.documentElement.scrollHeight, blocks: [...document.querySelectorAll('[data-mg]')].map(b => { const x = b.getBoundingClientRect(), n = v => Math.round(v * 10) / 10; return [b.dataset.mg, n(x.left), n(x.top + scrollY), n(x.width), n(x.height)]; }) }));
+	const pristine = await page();
+	await oneOfEach(r);
+	const day = 86400e3;
+	await r.view((v, t) => v.apply({ id: 'old-1', t, tag: 'note', anchor: v.anchorFor(v.blocks[14].id), attrs: {}, content: '<p>A note of three days ago.</p>' }, { quiet: true }), Date.now() - 3 * day);
+	const oldBlock = await r.view(v => v.blocks[14].id);
+	const mode = async m => { await r.page.click(`#edits-group [data-mode="${m}"]`); await sleep(60); };
+	const ticks = () => r.doc(() => [...document.querySelectorAll('#mg-ticks > .mg-tick')].filter(t => !t.hidden).map(t => {
+		const b = t.getBoundingClientRect(), p = document.querySelector(`[data-mg="${t.dataset.block}"]`).getBoundingClientRect();
+		return { block: t.dataset.block, title: t.title, label: t.getAttribute('aria-label'), tag: t.localName, size: `${b.width}x${b.height}`, gutter: b.right <= p.left + 1 && b.left >= 0, beside: b.top >= p.top - 12 && b.bottom <= p.top + 40 };
+	}));
+	const shown = () => r.doc(() => [...document.querySelectorAll('[data-edit]')].filter(e => !e.classList.contains('mg-off')).map(e => e.className.split(' ')[1]));
+	const blocks = await r.doc(sel => [...document.querySelectorAll(sel)].slice(1, 7).map(p => p.dataset.mg), P);
+
+	// Hide all
+	await mode('none');
+	assert.deepEqual(await shown(), [], 'Hide all hides every edit');
+	assert.deepEqual(await page(), pristine, 'text, positions and height of the page are the author\'s');
+	let t = await ticks();
+	assert.deepEqual(t.map(x => x.block), [...blocks, oldBlock], 'one tick per passage that holds hidden edits, in page order');
+	assert.deepEqual(t.map(x => x.title), ['2 edits by Claude hidden', ...Array(6).fill('1 edit by Claude hidden')]);
+	for (const x of t) { assert.equal(x.label, x.title); assert.equal(x.tag, 'button'); assert.equal(x.size, '24x24'); assert.ok(x.gutter, 'the tick stands in the left gutter'); assert.ok(x.beside, 'beside the first line of its passage'); }
+	assert.equal(await r.doc(() => document.getElementById('mg-ticks').parentElement === document.documentElement), true, 'the ticks live outside the text flow');
+	assert.deepEqual(await r.view(v => v.refreshFilter()), { total: 8, hidden: 8 });
+	await r.doc(() => scrollTo(0, 0)); await r.settle();
+	await r.shot('edits-ticks');
+
+	// a click on a tick shows the edits of that passage, and only those
+	const count0 = await r.ev(() => document.getElementById('edit-count').textContent);
+	await r.click('.mg-tick', 2);                                              // the passage with the command
+	assert.deepEqual(await shown(), ['mg-run'], 'the tick opens its passage');
+	t = await ticks();
+	assert.deepEqual(t.map(x => x.block), [...blocks.filter((b, i) => i !== 2), oldBlock], 'its tick is gone, the others stay');
+	for (const x of t) assert.ok(x.gutter && x.beside, 'the ticks moved with their passages');
+	assert.deepEqual(await r.view(v => v.refreshFilter()), { total: 8, hidden: 7 });
+	assert.notEqual(await r.ev(() => document.getElementById('edit-count').textContent), count0, 'the count in the top bar follows');
+	assert.equal(await r.view(v => v.editAtFocus()), (await r.edits()).find(e => /mg-run/.test(e.cls)).id, 'the marker is on the edit that was opened');
+
+	// by key: Tab reaches a tick, Enter opens the passage and the keyboard moves to its first edit
+	await r.click(P, 0);
+	await tabTo(r, '.mg-tick');
+	assert.deepEqual(await r.doc(() => [document.activeElement.dataset.block, document.activeElement.matches(':focus-visible')]), [blocks[0], true], 'Tab stops on the first tick, with a ring');
+	await r.page.keyboard.press('Enter');
+	assert.deepEqual(await shown(), ['mg-gloss', 'mg-note', 'mg-run'], 'Enter opens both edits of the first passage');
+	assert.match((await active(r)).cls, /mg-gloss/, 'the keyboard is on the first of them');
+	assert.equal((await ticks()).length, 5);
+	// choosing the same filter again changes nothing; another filter closes what was opened
+	await mode('none');
+	assert.deepEqual(await shown(), ['mg-gloss', 'mg-note', 'mg-run'], 'the same filter again keeps the passages open');
+	await mode('all');
+	assert.equal((await ticks()).length, 0, 'no ticks when nothing is hidden');
+	assert.equal((await shown()).length, 8);
+	await mode('none');
+	assert.deepEqual(await shown(), [], 'after the filter changed, everything is hidden again');
+	assert.deepEqual(await page(), pristine);
+
+	// Hide last 30 min: today's edits are hidden and ticked, the old note stays
+	await mode('recent');
+	assert.deepEqual(await shown(), ['mg-note'], 'only the note of three days ago shows');
+	t = await ticks();
+	assert.deepEqual(t.map(x => x.block), blocks, 'the passage of the old note has no tick');
+	await r.click(P, 0);
+	await tabTo(r, '.mg-tick'); await r.page.keyboard.press('Tab'); await r.page.keyboard.press('Space'); await sleep(100);
+	assert.deepEqual(await shown(), ['mg-rewrite', 'mg-note'], 'Space on the second tick opens the rewrite');
+	assert.match((await active(r)).cls, /mg-rewrite/);
+	assert.equal(await r.ev(() => document.getElementById('ask-status').textContent), '', 'Space on a tick does not start a recording');
+
+	// an answer asked while a filter hides edits is shown: the reader asked for it
+	await mode('none');
+	await ask(r, 9, 'why is that');
+	assert.deepEqual(await shown(), ['mg-note'], 'the new answer shows under Hide all');
+	assert.deepEqual(await r.view(v => v.refreshFilter()), { total: 9, hidden: 8 });
+	await r.reload();
+	assert.deepEqual(await shown(), [], 'after a reload the filter hides it like the others');
+	assert.equal((await ticks()).length, 7, 'one tick per passage with stored edits');
+	assert.deepEqual(r.errors, []);
+});
+
+test('the hook behind n and N walks Claude\'s edits in page order with the marker, the keyboard and the view', async () => {
+	const r = await open('sample.html');
+	await oneOfEach(r);
+	const ids = (await r.edits()).map(e => e.id);
+	const at = () => r.doc(() => { const a = document.activeElement, m = document.getElementById('mg-focus'); const b = a.getBoundingClientRect(); return { edit: a.dataset.edit || null, tick: a.matches('.mg-tick') ? a.dataset.block : null, ring: a.matches(':focus-visible'), source: m.dataset.source, inView: b.top >= 0 && b.top < innerHeight - 40, cur: document.querySelector('.mg-cur')?.dataset.edit || null }; });
+	await r.click('main h1, main p[data-mg]', 0);
+	const walked = [];
+	for (let i = 0; i < 9; i++) {
+		const moved = await r.view(v => v.nextEdit(1)); await r.settle();
+		if (!moved) break;
+		const a = await at(); walked.push(a.edit);
+		assert.deepEqual([a.ring, a.source, a.inView, a.cur], [true, 'key', true, a.edit], `stop ${i + 1}: ringed, marked, on screen`);
+		assert.equal(await r.view(v => v.editAtFocus()), a.edit, 'the remove hook would take this edit');
+	}
+	assert.deepEqual(walked, ids, 'forward: every edit once, in page order');
+	assert.equal(await r.view(v => v.nextEdit(1)), false, 'at the last edit the hook returns false');
+	assert.equal((await at()).edit, ids.at(-1), 'and stays there');
+	const back = [];
+	for (let i = 0; i < 9 && await r.view(v => v.nextEdit(-1)); i++) { await r.settle(); back.push((await at()).edit); }
+	assert.deepEqual(back, ids.slice(0, -1).reverse(), 'backward: the same stops in reverse');
+	assert.equal(await r.view(v => v.nextEdit(-1)), false, 'at the first edit the hook returns false');
+
+	// it starts from the passage the reader is on
+	await r.click(P, 4); await r.away();
+	await r.view(v => v.nextEdit(1));
+	assert.equal((await at()).edit, ids[4], 'from a passage, forward goes to the edit of that passage');
+	await r.click(P, 4, { dx: 300 }); await r.away();
+	await r.view(v => v.nextEdit(-1));
+	assert.equal((await at()).edit, ids[3], 'and backward to the one before it');
+	// the marker does not jump back to the passage under the pointer when the page scrolls
+	await sleep(700);
+	assert.equal(await r.view(v => v.focus.edit), ids[3], 'the marker stays on the edit');
+
+	// the remove hook without an argument takes the edit under the marker; undo brings it back
+	assert.equal(await r.ev(() => window.__margin.removeEdit().then(() => true)), true);
+	assert.deepEqual((await r.edits()).map(e => e.id), ids.filter(id => id !== ids[3]));
+	assert.equal(await r.ev(() => window.__margin.undoRemove()), true);
+	assert.deepEqual((await r.edits()).map(e => e.id), ids);
+
+	// with the edits hidden the stops are the ticks
+	await r.page.click('#edits-group [data-mode="none"]');
+	await r.click('main h1, main p[data-mg]', 0);
+	assert.equal(await r.view(v => v.nextEdit(1)), true);
+	let a = await at();
+	assert.deepEqual([a.edit, !!a.tick, a.ring], [null, true, true], 'the first stop is the tick of the first passage');
+	assert.equal(await r.view(v => v.nextEdit(1)), true);
+	assert.notEqual((await at()).tick, a.tick, 'then the next tick');
+	await r.page.keyboard.press('Enter');
+	a = await at();
+	assert.equal(a.edit, ids[2], 'Enter on it opens the rewrite and puts the keyboard there');
+	assert.deepEqual(r.errors, []);
+});
+
+test('with "reduce motion" set, the view jumps instead of gliding, the pointer appears at its target and an explainer waits for Play', async () => {
+	for (const motion of ['reduce', 'no-preference']) {
+		const r = await open('sample.html', { motion });
+		const calm = motion === 'reduce';
+		assert.equal(await r.view(v => v.calm()), calm);
+		// every scroll position the document passes through, frame by frame
+		const watch = () => r.doc(() => { window.__ys = [scrollY]; const tick = () => { if (!window.__ys) return; if (window.__ys.at(-1) !== scrollY) window.__ys.push(scrollY); requestAnimationFrame(tick); }; requestAnimationFrame(tick); });
+		const stops = () => r.doc(() => { const ys = window.__ys; window.__ys = null; return ys; });
+		await watch();
+		const dy = await r.view(v => v.reveal(v.blocks.at(-1).el));
+		await sleep(900);
+		let ys = await stops();
+		assert.ok(dy > 300, `the last passage is ${Math.round(dy)} px away`);
+		if (calm) assert.equal(ys.length, 2, `the view jumped there in one step (${ys.join(', ')})`);
+		else assert.ok(ys.length > 5, `the view glided there over ${ys.length} frames`);
+		await r.doc(() => scrollTo(0, 0));
+
+		// the pointer
+		await r.click(P, 1);
+		await r.doc(() => { window.__ps = []; const tick = () => { if (!window.__ps) return; const p = document.getElementById('mg-pointer'), b = p?.getBoundingClientRect(), last = window.__ps.at(-1); if (p?.classList.contains('on') && (!last || Math.hypot(last[0] - b.x, last[1] - (b.y + scrollY)) > 0.5)) window.__ps.push([b.x, b.y + scrollY]); requestAnimationFrame(tick); }; requestAnimationFrame(tick); });
+		await r.ask('where is this defined');
+		await r.frame().waitForFunction(() => document.getElementById('mg-callout')?.classList.contains('on'), { timeout: 5000 });
+		await sleep(300);
+		const ps = await r.doc(() => { const v = window.__ps; window.__ps = null; return v; });
+		if (calm) assert.equal(ps.length, 1, `the pointer appeared at its target and did not move (${ps.length} positions)`);
+		else assert.ok(ps.length > 8, `the pointer flew there (${ps.length} positions)`);
+		// its caption is Claude's writing too
+		const cap = await r.doc(() => { const c = document.getElementById('mg-callout'), k = c.querySelector('.k'); const q = e => getComputedStyle(e); return { text: c.textContent.length, ink: q(c).color, bg: q(c).backgroundColor, hint: k ? { ink: q(k).color, alpha: +q(k).opacity } : null }; });
+		assert.ok(cap.text > 0, 'the caption was written');
+		const bg = rgba(cap.bg).slice(0, 3);
+		assert.ok(contrast(rgba(cap.ink), bg) >= 4.5, 'caption text on its ground');
+		if (cap.hint) { const c = rgba(cap.hint.ink), seen = c.slice(0, 3).map((v, i) => v * cap.hint.alpha + bg[i] * (1 - cap.hint.alpha)); assert.ok(contrast(seen, bg) >= 4.5, `the hint under the caption: ${contrast(seen, bg).toFixed(2)}:1`); }
+		await r.page.keyboard.press('Escape');
+
+		// the explainer
+		await r.click(P, 6);
+		await r.ask('animate how it forms');
+		const scene = () => r.doc(() => { const s = document.querySelector('.mg-scene'); return { n: s.querySelector('.n').textContent, play: s.querySelector('.ctl button:nth-child(2)').textContent }; });
+		await sleep(2700);
+		if (calm) {
+			assert.deepEqual(await scene(), { n: '1 / 3', play: 'Play' }, 'the explainer did not start by itself');
+			await r.click('.mg-scene .ctl button:nth-child(2)');
+			await r.frame().waitForFunction(() => document.querySelector('.mg-scene .n').textContent !== '1 / 3', { timeout: 5000 });
+			assert.equal((await scene()).n, '2 / 3', 'Play starts it');
+		} else assert.notEqual((await scene()).n, '1 / 3', 'the explainer started by itself');
+		assert.deepEqual(r.errors, []);
+		await r.page.close();
+	}
 });

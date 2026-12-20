@@ -51,6 +51,9 @@ const CONTROL = '.mg-gloss:not(.mg-off), .mg button, .mg-tick';      // what Cla
 // element focused inside the document was focused with the mouse, because the key was not pressed in this frame.
 const KEYBOARD = { preventScroll: true, focusVisible: true };
 
+// The label of an edit (.mg-by) floats at the start of the edit, so it costs no line. It is set smaller than
+// the text; a zero-width space at the size of the text (.72 x 1.3889 = 1) gives the float the line box of the
+// first line, so label and text share a baseline in any face and at any line height.
 const STYLE = `
 :root{${vars(PALETTE.light)}}
 :root[data-mg-tone="dark"]{${vars(PALETTE.dark)}}
@@ -439,7 +442,7 @@ export class DocView {
 			s = step > 0 ? stops.find(x => (x.tick && x.block === f.id) || at(x.el) & 4) : stops.findLast(x => at(x.el) & 2);
 		} else s = step > 0 ? stops[0] : stops.at(-1);
 		if (!s) return false;
-		this.clicked = { id: s.block, t: Date.now() };                         // holds the focus here as a click does
+		this.clicked = { id: s.block, t: Date.now(), coming: true };           // holds the focus here as a click does, while the view scrolls to it
 		this.setFocus(s.block, 'key', s.edit ? { edit: s.edit } : {});
 		(s.tick || s.el).focus(KEYBOARD);
 		this.reveal(s.el);
@@ -497,7 +500,9 @@ export class DocView {
 			const v = this.voted;
 			if (v && this.byId.has(v.id)) return { block: this.byId.get(v.id), source: 'gaze', confidence: v.confidence, alternatives: v.others.map(id => this.byId.get(id)).filter(Boolean), line: this.lineAt(v.id, gaze.y) };
 		}
-		if (this.clicked && now - this.clicked.t < 120e3 && this.#onScreen(this.clicked.id)) return { block: this.byId.get(this.clicked.id), source: 'click', confidence: 0.95, alternatives: [] };
+		// A stop of nextEdit() holds the focus like a click, also for the moment the view takes to scroll to it.
+		const c = this.clicked;
+		if (c && now - c.t < 120e3 && (this.#onScreen(c.id) || (c.coming && now - c.t < 1500))) return { block: this.byId.get(c.id), source: 'click', confidence: 0.95, alternatives: [] };
 		if (this.hover && now - this.hover.t < 8e3 && this.#onScreen(this.hover.id)) return { block: this.byId.get(this.hover.id), source: 'pointer', confidence: 0.7, alternatives: [] };
 		const b = this.blockAtY(w.innerHeight * 0.38);
 		return b ? { block: b, source: 'reading line', confidence: 0.4, alternatives: [] } : null;

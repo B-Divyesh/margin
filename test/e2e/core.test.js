@@ -145,11 +145,11 @@ test('an edit that ages out of the hidden window appears by itself', async () =>
 	await r.frame().waitForFunction(() => !document.querySelector('[data-edit="aging"]'));
 });
 
-test('a rewrite replaces the paragraph in place; hiding edits restores the original; removing it is permanent', async () => {
+test('a rewrite replaces the paragraph in place; hiding edits restores the original; a removed rewrite stays in the file, marked removed', async () => {
 	const target = await r.click(P, 12);
 	const original = await r.doc(id => document.querySelector(`[data-mg="${id}"]`).textContent, target.id);
 	await r.ask('rewrite this more simply');
-	const state = () => r.doc(id => { const o = document.querySelector(`[data-mg="${id}"]`), w = o.nextElementSibling; return { originalShown: o.getClientRects().length > 0, rewrite: w?.classList.contains('mg-rewrite') ? { text: w.textContent.replace('✕', '').trim(), shown: w.getClientRects().length > 0, tag: w.localName } : null }; }, target.id);
+	const state = () => r.doc(id => { const o = document.querySelector(`[data-mg="${id}"]`), w = o.nextElementSibling; return { originalShown: o.getClientRects().length > 0, rewrite: w?.classList.contains('mg-rewrite') ? { text: w.querySelector('.mg-body').textContent.trim(), shown: w.getClientRects().length > 0, tag: w.localName } : null }; }, target.id);
 	let s = await state();
 	assert.equal(s.originalShown, false, 'the original is hidden');
 	assert.equal(s.rewrite.shown, true); assert.equal(s.rewrite.tag, 'p');
@@ -181,7 +181,7 @@ test('a rewrite replaces the paragraph in place; hiding edits restores the origi
 	assert.ok(stored.filter(e => e.tag === 'rewrite').every(e => e.removed === true), 'removed edits stay in the file, marked removed');
 });
 
-test('a gloss underlines the phrase and shows its definition on hover and on click', async () => {
+test('a gloss underlines the phrase; its definition arrives open, closes on a click and shows on hover', async () => {
 	const target = await r.click(P, 15);
 	await r.ask('what does this mean');
 	const g = await r.doc(() => { const e = document.querySelector('.mg-gloss'); return e && { text: e.textContent, def: e.dataset.def, parent: e.closest('[data-mg]').dataset.mg }; });
@@ -190,12 +190,17 @@ test('a gloss underlines the phrase and shows its definition on hover and on cli
 	assert.equal(g.def, 'a short definition of the term');
 	const para = await r.doc(id => document.querySelector(`[data-mg="${id}"]`).textContent, target.id);
 	assert.ok(para.startsWith(g.text), `the phrase "${g.text}" is wrapped where it stands`);
+	const open = () => r.doc(() => document.querySelector('.mg-gloss').hasAttribute('data-open'));
+	assert.equal(await open(), true, 'a new gloss arrives open');
+	assert.match(await r.doc(() => document.querySelector('.mg-gloss + .mg-def').innerText), /a short definition/, 'its definition stands after the phrase');
 	const box = await r.rect('.mg-gloss');
 	await r.page.mouse.move(box.x + box.w / 2, box.y + box.h / 2, { steps: 4 });
-	await sleep(120);
-	assert.match(await r.doc(() => getComputedStyle(document.querySelector('.mg-gloss'), '::before').content), /a short definition/);
 	await r.page.mouse.click(box.x + box.w / 2, box.y + box.h / 2);
-	assert.equal(await r.doc(() => document.querySelector('.mg-gloss').hasAttribute('data-open')), true);
+	await sleep(120);
+	assert.equal(await open(), false, 'a click closes it');
+	assert.match(await r.doc(() => getComputedStyle(document.querySelector('.mg-gloss'), '::before').content), /a short definition/, 'the pointer on a closed gloss shows the definition');
+	await r.page.mouse.click(box.x + box.w / 2, box.y + box.h / 2);
+	assert.equal(await open(), true);
 	await r.page.click('#edits-group .seg button[data-mode="none"]');
 	assert.equal(await r.doc(() => getComputedStyle(document.querySelector('.mg-gloss')).borderBottomStyle), 'none', 'hidden gloss reads as plain text');
 	assert.equal(await r.doc(id => document.querySelector(`[data-mg="${id}"]`).textContent, target.id), para, 'the text itself is unchanged');

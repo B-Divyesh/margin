@@ -125,6 +125,140 @@ held talks (section 4), `Space` tapped pages down. Each edit has a `×` that rem
 The document is never modified on disk. Edits are stored in
 `~/.local/share/margin/docs/<id>/edits.json` and re-applied when the document is opened again.
 
+### 2.1 How an edit is marked
+
+**Key points**
+
+- One second colour, the accent, marks what Claude wrote and nothing else. The marker of the
+  block in focus is grey.
+- No edit is marked by colour alone: each has a rule, an underline or a label as well.
+- The colours are chosen from the page as it is painted, light or dark. Every text of Claude's
+  reaches a contrast of 4.5:1 (section 2.3).
+
+      The author's paragraph.
+      ▌CLAUDE · 10:47  A note stands after the block it answers.                 [×]
+      ▌CLAUDE REWROTE · 10:52  A rewrite stands in place of its block.  [original] [×]
+      The author's words, some underlined (their meaning, in line) [×] and the rest.
+    ⋮ A block whose edits are hidden by the filter (section 3).
+
+| Edit | Mark besides the colour | Label | Controls |
+|------|-------------------------|-------|----------|
+| note | rule on the left, tinted ground | `Claude · 10:47` | `×` |
+| rewrite | rule on the left, tinted ground | `Claude rewrote · 10:47` | `original`, `×` |
+| gloss | dotted underline; the words keep the author's colour | none: the meaning follows the words | the phrase is a button; `×` after the open meaning |
+| draw, scene | rule on the left, tinted ground | `Claude · 10:47`, on a line of its own | `×` |
+| command (section 7.5) | rule on the left, tinted ground | `Claude · 10:47` | `Put in terminal`, `×` |
+| question back | dashed rule, tinted ground | `Claude asks · 10:47` | `×` |
+
+Label
+: Who wrote the edit and when. It is set in the face of the text around it and run in with the
+  first line, so it costs no line. An edit of today shows the time, an older one the date
+  ("17 Dec"), one of another year the year too. The full date and the question are in its
+  tooltip. The label cannot be selected: copying a note copies Claude's words only.
+
+Gloss
+: A new gloss arrives open: the meaning stands after the phrase, on Claude's ground. A click on
+  the phrase closes and opens it; so do `Enter` and `Space` while the phrase holds the
+  keyboard. A gloss loaded from the store is closed; the pointer on it shows the meaning in a
+  box.
+
+original
+: A button on every rewrite. It shows the author's block, struck through, above the rewrite,
+  and hides it again. The state belongs to the edit and is not stored.
+
+The `×` is a target of 24 × 24 px. It shows on the edit under the pointer, on the edit under the
+focus marker and on the edit that holds the keyboard. An edit that is still being written has
+none: `Esc` stops it.
+
+### 2.2 Removing an edit and bringing it back
+
+Removing an edit shows "Edit removed. Undo (u)" for 8 s. The button in that message brings the
+edit back to its place with its original time. Removals are undone newest first, also after
+the message is gone, until the window is closed.
+
+The store never deletes a record. A removed edit keeps its record with `"removed": true`.
+Undo sends `PATCH /api/doc/<id>/edits/<edit>` with `{"removed": false}`; the store drops the
+key, and the record is what it was before the removal.
+
+The key table of the interface calls three functions.
+
+| Function | Effect | Return |
+|----------|--------|--------|
+| `view.nextEdit(dir)` | Moves the focus marker and the keyboard to the next (`dir` = 1) or the previous (-1) edit in page order and scrolls it into view. While a filter hides edits, the ticks are stops too (section 3). | `false` at the last or first stop |
+| `app.removeEdit(id)` | Removes an edit. Without `id`: the edit under the focus marker, `view.editAtFocus()`. | a promise |
+| `app.undoRemove()` | Brings back the edit removed last in this document. | a promise of `true`, or of `false` when none is left |
+
+### 2.3 Colours
+
+Claude's palette is chosen from the page as it is painted, not from the colour scheme the page
+declares: a page that is dark by its own style sheet declares nothing.
+
+`measureTone()` walks up from the content to the first opaque background and computes its
+relative luminance. A page that paints no background stands on the browser's canvas, whose
+colour is read. The measurement is repeated when the colour scheme of the desktop changes.
+
+Relative luminance states how light a colour is, from 0 (black) to 1 (white).
+
+    L = 0.2126 R + 0.7152 G + 0.0722 B
+
+where
+
+- R, G, B: red, green and blue of the colour, each made linear: `c / 12.92` for `c ≤ 0.04045`,
+  else `((c + 0.055) / 1.055)^2.4`, with c the channel divided by 255.
+
+The contrast of two colours is the ratio of their luminances, each raised by 0.05.
+
+    ratio = (L₁ + 0.05) / (L₂ + 0.05)
+
+where
+
+- L₁: the luminance of the lighter colour.
+- L₂: the luminance of the darker colour.
+
+A ground with L < 0.18 gets the dark palette, any other the light one. At L = 0.179 white text
+and black text have the same contrast: `1.05 / (L + 0.05) = (L + 0.05) / 0.05`.
+
+Program output of `node scripts/contrast.mjs` (text needs 4.5, a rule or a marker 3):
+
+    ground   what                                  L     palette
+    #ffffff  white paper                         1.0000  light
+    #767676  mid grey, just above the limit      0.1812  light
+    #757575  mid grey, just below the limit      0.1779  dark
+    #121212  the browser's dark canvas           0.0060  dark
+    #111111  test/fixtures/dark.html             0.0056  dark
+
+    #111111: c = 17/255 = 0.0667; linear = ((c + 0.055)/1.055)^2.4 = 0.00561; L = (0.2126 + 0.7152 + 0.0722) x 0.00561 = 0.0056
+    #4f1f80 on #f7f1fc: L = 0.0420 and 0.8971; ratio = (0.8971 + 0.05)/(0.0420 + 0.05) = 10.29
+
+    tone   pair                                        colours               ratio  needs
+    light  text of a note, a rewrite, an open gloss    #4f1f80 on #f7f1fc    10.29  4.5
+    light  label "Claude · 10:47"                      #6d28a8 on #f7f1fc     7.52  4.5
+    light  code inside a note                          #4f1f80 on #efe4f8     9.31  4.5
+    light  "original", pressed                         #f7f1fc on #6d28a8     7.52  4.5
+    light  labels inside an explainer (80 %)           #4f1f80 on #f7f1fc     6.09  4.5
+    light  step counter of an explainer (75 %)         #4f1f80 on #f7f1fc     5.31  4.5
+    light  hint under a pointer caption (70 %)         #4f1f80 on #f7f1fc     4.64  4.5
+    light  rule, underline, tick on the page           #6d28a8 on #ffffff     8.34  3
+    light  rule against Claude's ground                #6d28a8 on #f7f1fc     7.52  3
+    light  marker of the passage in focus (90 %)       #5f6b7a on #ffffff     4.37  3
+    dark   text of a note, a rewrite, an open gloss    #dcc6fb on #261c36    10.38  4.5
+    dark   label "Claude · 10:47"                      #c9a0f7 on #261c36     7.57  4.5
+    dark   code inside a note                          #dcc6fb on #1b1326    11.57  4.5
+    dark   "original", pressed                         #261c36 on #c9a0f7     7.57  4.5
+    dark   labels inside an explainer (80 %)           #dcc6fb on #261c36     7.13  4.5
+    dark   step counter of an explainer (75 %)         #dcc6fb on #261c36     6.44  4.5
+    dark   hint under a pointer caption (70 %)         #dcc6fb on #261c36     5.79  4.5
+    dark   rule, underline, tick on the page           #c9a0f7 on #121212     8.79  3
+    dark   rule against Claude's ground                #c9a0f7 on #261c36     7.57  3
+    dark   marker of the passage in focus (90 %)       #9aa7b5 on #121212     6.39  3
+
+`test/e2e/edits.test.js` measures the same in a browser: on a white page, on a page that is dark
+by its own style sheet and on a page with no colours in the dark scheme, the contrast of every
+piece of text in every kind of edit is computed from the painted colours and is at least 4.5.
+
+Warning: a page whose background is a picture or a gradient cannot be measured. It is judged by
+the colour of its text: light text means a dark page.
+
 ## 3. Hiding edits
 
 The toolbar control has three positions.
@@ -137,6 +271,18 @@ The toolbar control has three positions.
 
 An edit made 12 minutes ago is hidden by "Hide last 30 min" and shown by "Hide last 10 min". The
 view updates by itself at the moment an edit ages past the limit.
+
+Tick
+: Three accent dots in the left gutter of a block that holds hidden edits, titled
+  "2 edits by Claude hidden". A click on it shows the edits of that block; so do `Enter` and
+  `Space` while it holds the keyboard. They stay shown until the filter changes.
+
+The ticks lie outside the text flow. Under "Hide all" the text of the page, and the position and
+size of every block, are the author's; `test/e2e/edits.test.js` compares them block by block
+with the page before any edit.
+
+An answer that arrives while a filter hides edits is shown: the reader has just asked for it. It
+is hidden like the others when the filter changes or the document is opened again.
 
 ## 4. Speech
 
@@ -160,6 +306,10 @@ A scene is a small storyboard: boxes, circles, arrows, text and matrices, shown 
 step by step with a caption per step. It plays at 1.5× by default; the control cycles 1×, 1.5×,
 2×, and Prev, Play and Next step through it. With audio on, each caption is spoken and the
 picture waits for the voice.
+
+Note: when the system asks for reduced motion (`prefers-reduced-motion: reduce`), the pointer
+appears at its target without a flight, the view jumps to a new edit instead of gliding, and a
+scene waits for Play.
 
 ## 6. Eye tracking
 
@@ -547,15 +697,16 @@ The background map call (section 7.3) took 11.8, 9.8 and 10.8 s with the real se
 
 ## 10. Tests
 
-    cargo test                            # 34 tests: HTTP parser, reply parser, store, speech text,
+    cargo test                            # 36 tests: HTTP parser, reply parser, store, speech text,
                                           #   terminal, document triage, index, links, credential hiding
-    node --test test/unit/                # 42 tests: time filter, placement, scenes, gaze simulation, focus vote, highlighter
-    node --test --test-concurrency=1 test/e2e/     # 56 browser and launcher tests
+    node --test test/unit/                # 48 tests: time filter, placement, scenes, gaze simulation, focus vote, highlighter, marks
+    node --test --test-concurrency=1 test/e2e/     # 69 browser and launcher tests
     MARGIN_E2E_LIVE=1 node --test test/e2e/live.test.js    # 4 tests against the real services
 
 | File | Tests | Subject |
 |------|-------|---------|
 | `test/e2e/core.test.js` | 13 | open, ask, the six kinds of edit, hiding by time, security headers |
+| `test/e2e/edits.test.js` | 13 | marks and labels, gloss as a button, original of a rewrite, remove and undo, ticks, next edit, palette and contrast on three pages, reduced motion |
 | `test/e2e/voice.test.js` | 8 | audio on and off, hold Space to talk |
 | `test/e2e/draw.test.js` | 5 | pointer, caption placement, animated scenes |
 | `test/e2e/gaze.test.js` | 9 | calibration, gaze focus, scrolling, triple blink, camera path |
@@ -567,6 +718,9 @@ The browser tests drive the built binary with real mouse and key events. Claude 
 camera by a video of a still face or by the synthetic face, the browser of the launcher test
 by a script that records its arguments. Unit tests never write to the reader's own
 directories.
+
+Note: the test browser is started with a switch that makes it report reduced motion.
+`draw.test.js` and `edits.test.js` ask for normal motion where they watch something move.
 
 ## 11. Limits
 
