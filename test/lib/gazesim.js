@@ -1,0 +1,157 @@
+/**
+ * gazesim.js - simulated sittings: a person (test/lib/sim3d.js) calibrates and then looks at targets.
+ *
+ * Shared by the unit tests (test/unit/gaze-*.test.js) and by scripts/gaze-sim.mjs, which prints the
+ * figures of README section 6. A "context" is one sitting: a simulator, a blink detector, a clock.
+ *
+ *   frame()      one camera frame as a frame record (rec.closed set), or null when the face is lost
+ *   step()       the same, null also when the eyes are closed
+ *   dots(), headMove(), PROCS   the calibration procedures of the model comparison, kept so that its
+ *                figures can be reproduced
+ *   sitting()    the page's own calibration (web/gaze/calib.js) done by a simulated reader
+ *   testStream(), score()       looks at random targets in a posture, and the errors of an estimator on them
+ */
+import { makePerson, makeSim, makeRng, DEG, SCREEN } from './sim3d.js';
+import { BlinkDetector } from '../../web/gaze/core.js';
+import { record, Fan } from '../../web/gaze/fan.js';
+
+export { makePerson, SCREEN };
+export const GRID9 = [[0.5, 0.5], [0.08, 0.1], [0.92, 0.1], [0.92, 0.9], [0.08, 0.9], [0.5, 0.1], [0.92, 0.5], [0.5, 0.9], [0.08, 0.5]];
+export const GRID5 = [[0.5, 0.5], [0.08, 0.1], [0.92, 0.1], [0.92, 0.9], [0.08, 0.9]];
+
+/**
+ * makeCtx() - one sitting.
+ * @person: from makePerson().  @simOpts: for makeSim() (screen, capture size, noise).  @seed: noise and habits of this sitting
+ * @o.frameMs: time between processed frames (100: reading; 50: during calibration)
+ */
+export function makeCtx(person, simOpts = {}, seed = 1, o = {}) {
+	const habits = makeRng(person.seed * 9973 + 5), sim = makeSim(person, { ...simOpts, noiseSeed: seed }), sc = sim.cfg.screen;
+	return { sim, det: new BlinkDetector(), t: 0, rng: makeRng(seed * 7717 + person.seed * 31 + 3), nextBlink: 1200, lost: 0, frames: 0, closed: 0, frameMs: o.frameMs || 100,
+		W: sc.wPx, H: sc.hPx, pxCm: sc.wPx / sc.wCm, size: [sim.cfg.captureW, sim.cfg.captureH],
+		lagMs: 100 + 100 * habits.u(), last: { x: sc.wPx / 2, y: sc.hPx / 2 }, ou: [0, 0] };
+}
+/** frame() - one camera frame while the reader looks at screen pixel (gx, gy) sitting as @seat says. Return a frame record or null. */
+export function frame(ctx, gx, gy, seat) {
+	const { sim, rng } = ctx, t = ctx.t;
+	if (t >= ctx.nextBlink) { sim.blink(t + rng.u() * 100, 90 + rng.u() * 110); ctx.nextBlink = t + Math.max(700, 3200 * Math.exp(rng.g() * 0.55)); }
+	ctx.t += ctx.frameMs + (rng.u() - 0.5) * 0.16 * ctx.frameMs; ctx.frames++; ctx.last = { x: gx, y: gy };
+	const fr = sim.frame(gx, gy, seat, t); if (!fr) { ctx.lost++; return null; }
+	const rec = record({ lm: fr.lm, aspect: fr.aspect, size: ctx.size, matrix: fr.matrix, t }); if (!rec) { ctx.lost++; return null; }
+	rec.closed = ctx.det.push(rec.e.ear, t).closed; rec.open = ctx.det.base ? rec.e.ear / ctx.det.base : null;
+	if (rec.closed) ctx.closed++;
+	return rec;
+}
+export function step(ctx, gx, gy, seat) { const rec = frame(ctx, gx, gy, seat); return rec && !rec.closed ? rec : null; }
+
+const distOf = seat => seat?.dist ?? 60;
+/** fixOffset() - a fixation lands about 0.4 degrees from its target. */
+export const fixOffset = (ctx, seat) => { const s = Math.tan(0.4 * DEG) * distOf(seat) * ctx.pxCm; return { x: ctx.rng.g() * s, y: ctx.rng.g() * s }; };
+const smooth = u => 0.5 - 0.5 * Math.cos(Math.PI * Math.max(0, Math.min(1, u)));
+export const mix = (a, b, u) => { const o = {}; for (const k of ['dist', 'dx', 'dy', 'yaw', 'pitch', 'roll']) { const d = k === 'dist' ? 60 : 0; o[k] = (a[k] ?? d) + ((b[k] ?? d) - (a[k] ?? d)) * u; } return o; };
+
+// ---------------------------------------------------------------------------------- procedures of the model comparison
+/** dots() - per dot 1 s to move and settle, then 14 frames with open eyes (4 s at most). Fills @out with {e, x, y, k, t, still}. */
+export function dots(ctx, grid, seat, kBase, out) {
+	const { W, H } = ctx;
+	grid.forEach(([fx, fy], i) => {
+		const X = fx * W, Y = fy * H, off = fixOffset(ctx, seat), prev = ctx.last, t0 = ctx.t;
+		while (ctx.t - t0 < 1000) { const on = ctx.t - t0 > 300; step(ctx, on ? X + off.x : prev.x, on ? Y + off.y : prev.y, seat); }
+		const t1 = ctx.t; let got = 0;
+		while (got < 14 && ctx.t - t1 < 4000) { const tt = ctx.t, p = step(ctx, X + off.x + ctx.rng.g() * 6, Y + off.y + ctx.rng.g() * 6, seat); if (p && tt - t1 >= 100) { out.push({ e: p.e, x: X, y: Y, k: kBase + i, t: tt, still: true }); got++; } }
+	});
+}
+/** move() - the reader changes posture over @ms, looking at the screen centre; nothing is recorded. */
+export function move(ctx, from, to, ms) { const t0 = ctx.t; while (ctx.t - t0 < ms) step(ctx, ctx.W / 2, ctx.H / 2, mix(from, to, smooth((ctx.t - t0) / (ms * 0.7)))); }
+/** headMove() - look at one dot and move the head through @keys = [[seconds, seat], ...]; amplitudes vary by run. */
+export function headMove(ctx, keys, k, out, { ampScale = 1, sloppy = false, at = [0.5, 0.5] } = {}) {
+	const { W, H } = ctx, t0 = ctx.t, amp = (0.75 + 0.45 * ctx.rng.u()) * ampScale, off = fixOffset(ctx, {}), end = keys.at(-1)[0] * 1000, X = at[0] * W, Y = at[1] * H;
+	const scaled = keys.map(([s, seat]) => [s * 1000, Object.fromEntries(Object.entries(seat).map(([key, v]) => [key, key === 'dist' ? 60 + (v - 60) * amp : v * amp]))]);
+	const glances = sloppy ? [0.25, 0.6, 0.85].map(u => ({ t: u * end, x: 60 + ctx.rng.u() * (W - 120), y: 40 + ctx.rng.u() * (H - 80) })) : [];
+	while (ctx.t - t0 < end) {
+		const tt = ctx.t, el = tt - t0; let i = 1; while (i < scaled.length - 1 && scaled[i][0] < el) i++;
+		const seat = mix(scaled[i - 1][1], scaled[i][1], smooth((el - scaled[i - 1][0]) / (scaled[i][0] - scaled[i - 1][0])));
+		ctx.ou = ctx.ou.map(v => v * 0.8 + (sloppy ? 36 : 9) * ctx.rng.g());           // the eyes hold the dot while the head moves, not perfectly
+		const gl = glances.find(g => el >= g.t && el < g.t + 600);
+		const p = step(ctx, gl ? gl.x : X + off.x + ctx.ou[0], gl ? gl.y : Y + off.y + ctx.ou[1], seat);
+		if (p && el >= 300) out.push({ e: p.e, x: X, y: Y, k, t: tt, still: false });
+	}
+}
+export const MOVE10 = [[0, {}], [1.2, { dist: 49 }], [3.0, { dist: 73 }], [4.2, {}], [5.2, { dx: -6 }], [6.8, { dx: 6 }], [7.6, {}], [8.4, { roll: -9 }], [9.4, { roll: 9 }], [10, {}]];
+export const MOVE16 = [...MOVE10, [11, { yaw: -10 }], [12.4, { yaw: 10 }], [13.2, {}], [14, { pitch: -9 }], [15.2, { pitch: 9 }], [16, {}]];
+// The same without tilting the head (roll is a rotation in the model, not a coefficient to learn).
+export const MOVE14 = [[0, {}], [1.2, { dist: 49 }], [3.0, { dist: 73 }], [4.2, {}], [5.2, { dx: -6 }], [6.8, { dx: 6 }], [7.6, {}], [8.6, { yaw: -10 }], [10, { yaw: 10 }], [10.8, {}], [11.6, { pitch: -9 }], [12.8, { pitch: 9 }], [13.6, {}]];
+const half = (keys, t0, t1) => { const part = keys.filter(([s]) => s >= t0 && s <= t1).map(([s, seat]) => [s - t0, seat]); return part; };
+
+/** PROCS - calibration procedures of the model comparison. Each fills @out and leaves the clock at the end. */
+export const PROCS = {
+	'a': { label: '9 dots at one pose', run(ctx, out) { dots(ctx, GRID9, {}, 0, out); } },
+	'a+d': { label: '9 dots + 10 s head movement (in, back, left, right, tilt)', run(ctx, out) { dots(ctx, GRID9, {}, 0, out); move(ctx, {}, {}, 3000); headMove(ctx, MOVE10, 300, out); } },
+	'a+d2': { label: '9 dots + 16 s head movement on the centre dot (in, back, left, right, tilt, turn, nod)', run(ctx, out) { dots(ctx, GRID9, {}, 0, out); move(ctx, {}, {}, 3000); headMove(ctx, MOVE16, 300, out); } },
+	'a+d2 timid': { label: '9 dots + 16 s head movement at half the amplitude', run(ctx, out) { dots(ctx, GRID9, {}, 0, out); move(ctx, {}, {}, 3000); headMove(ctx, MOVE16, 300, out, { ampScale: 0.5 }); } },
+	'a+d2 badly': { label: '9 dots + 16 s head movement, eyes wander and leave the dot 3 times', run(ctx, out) { dots(ctx, GRID9, {}, 0, out); move(ctx, {}, {}, 3000); headMove(ctx, MOVE16, 300, out, { sloppy: true }); } },
+	'a+d2 no tilt': { label: '9 dots + 13.6 s head movement without tilting', run(ctx, out) { dots(ctx, GRID9, {}, 0, out); move(ctx, {}, {}, 3000); headMove(ctx, MOVE14, 300, out); } },
+	'a+2x8': { label: '9 dots + 16 s head movement, first half on a dot at (0.5, 0.3), second half at (0.5, 0.8)', run(ctx, out) { dots(ctx, GRID9, {}, 0, out); move(ctx, {}, {}, 3000); headMove(ctx, half(MOVE16, 0, 7.6), 300, out, { at: [0.5, 0.3] }); headMove(ctx, half(MOVE16, 7.6, 16), 301, out, { at: [0.5, 0.8] }); } },
+	'a+2x16': { label: '9 dots + the whole 16 s head movement on each of two dots (32 s)', run(ctx, out) { dots(ctx, GRID9, {}, 0, out); move(ctx, {}, {}, 3000); headMove(ctx, MOVE16, 300, out, { at: [0.5, 0.3] }); headMove(ctx, MOVE16, 301, out, { at: [0.5, 0.8] }); } },
+};
+/** calibrate() - run one procedure for one person. Return {samples, seconds, lost}. */
+export function calibrate(person, simOpts, proc, seed = 1) {
+	const ctx = makeCtx(person, simOpts, seed), out = [];
+	for (let i = 0; i < 12; i++) step(ctx, ctx.W / 2, ctx.H / 2, {});                  // the camera has been on for a moment
+	const t0 = ctx.t; PROCS[proc].run(ctx, out);
+	return { samples: out, seconds: (ctx.t - t0) / 1000, lost: ctx.lost / ctx.frames, ctx };
+}
+
+// ---------------------------------------------------------------------------------- test postures
+const slouch = u => ({ dist: 60 + 14 * u, dy: -4 * u, dx: 3 * u, pitch: 6 * u, roll: 3 * u });
+export const SCENARIOS = [
+	{ id: 'same', group: 'same pose', seat: {} },
+	{ id: 'd45', group: '45 cm', seat: { dist: 45 } }, { id: 'd55', group: '55 cm', seat: { dist: 55 } }, { id: 'd70', group: '70 cm', seat: { dist: 70 } }, { id: 'd85', group: '85 cm', seat: { dist: 85 } },
+	{ id: 'left8', group: 'side 8 cm', seat: { dx: -8 } }, { id: 'right8', group: 'side 8 cm', seat: { dx: 8 } },
+	{ id: 'up5', group: 'up/down 5 cm', seat: { dy: 5 } }, { id: 'down5', group: 'up/down 5 cm', seat: { dy: -5 } },
+	{ id: 'yaw+', group: 'turn 10°', seat: { yaw: 10 } }, { id: 'yaw-', group: 'turn 10°', seat: { yaw: -10 } },
+	{ id: 'yaw15+', group: 'turn 15°', seat: { yaw: 15 } }, { id: 'yaw15-', group: 'turn 15°', seat: { yaw: -15 } },
+	{ id: 'pitch+', group: 'nod 10°', seat: { pitch: 10 } }, { id: 'pitch-', group: 'nod 10°', seat: { pitch: -10 } },
+	{ id: 'slouch', group: 'slouch 10 min', seat: slouch, minutes: 10 },
+];
+export const GROUPS = [...new Set(SCENARIOS.map(s => s.group))];
+/**
+ * testStream() - @nFix looks of one second each at random targets. The first two frames of each look are not scored.
+ * Return: frames [{rec, x, y, fix}] with the TRUE gaze point in screen pixels, and the share of frames with no face.
+ */
+export function testStream(person, simOpts, sc, seed, nFix = 40) {
+	const ctx = makeCtx(person, simOpts, seed), frames = [], fn = typeof sc.seat === 'function', { W, H } = ctx;
+	const seat0 = fn ? sc.seat(0) : sc.seat;
+	for (let i = 0; i < 12; i++) step(ctx, W / 2, H / 2, seat0);
+	const t0 = ctx.t, span = (sc.minutes || 0) * 60e3;
+	for (let i = 0; i < nFix; i++) {
+		if (span) ctx.t = t0 + span * i / nFix;
+		const seat = fn ? sc.seat((ctx.t - t0) / span) : sc.seat;
+		const tx = 60 + ctx.rng.u() * (W - 120), ty = 40 + ctx.rng.u() * (H - 80), off = fixOffset(ctx, seat);
+		for (let j = 0; j < 10; j++) { const gx = tx + off.x + ctx.rng.g() * 6, gy = ty + off.y + ctx.rng.g() * 6, p = step(ctx, gx, gy, seat); if (p && j >= 2) frames.push({ rec: p, x: gx, y: gy, fix: i }); }
+	}
+	return { frames, lost: ctx.lost / ctx.frames };
+}
+
+export const pct = (a, q) => { if (!a.length) return NaN; const s = Float64Array.from(a).sort(); return s[Math.min(s.length - 1, Math.floor(s.length * q))]; };
+export const med = a => pct(a, 0.5);
+export const newAcc = () => ({ ex: [], ey: [], fx: [], fy: [], conf: [], bad: 0 });
+/**
+ * score() - errors of a fitted estimator on a test stream: per frame (ex, ey), and per look (fx, fy: the
+ * median of the look's estimates against the mean true point). Any object with estimate(rec) can be scored.
+ */
+export function score(est, frames, acc) {
+	let cur = -1, bx = [], by = [], tx = 0, ty = 0;
+	const flush = () => { if (bx.length >= 3) { acc.fx.push(Math.abs(med(bx) - tx / bx.length)); acc.fy.push(Math.abs(med(by) - ty / by.length)); } bx = []; by = []; tx = ty = 0; };
+	for (const fr of frames) {
+		const q = est.estimate(fr.rec); if (!q || !Number.isFinite(q.x) || !Number.isFinite(q.y)) { acc.bad++; continue; }
+		if (fr.fix !== cur) { flush(); cur = fr.fix; }
+		acc.ex.push(Math.abs(q.x - fr.x)); acc.ey.push(Math.abs(q.y - fr.y)); bx.push(q.x); by.push(q.y); tx += fr.x; ty += fr.y;
+		if (q.conf != null) acc.conf.push(q.conf);
+	}
+	flush();
+	return acc;
+}
+/** camPrior() - the camera as a screen position in pixels, from the screen's physical size: centred, 0.8 cm above the top edge. */
+export const camPrior = sc => ({ x: sc.wPx / 2, y: -sc.camAboveCm * sc.hPx / sc.hCm });
+/** fanFor() - a Fan with the camera prior of a simulated screen. */
+export const fanFor = (sc = SCREEN, o = {}) => new Fan({ cam: camPrior(sc), ...o });
