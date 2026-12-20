@@ -7,8 +7,9 @@
  */
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { startBrowser, FIXTURES, ROOT, sleep } from './harness.js';
@@ -29,6 +30,12 @@ const config = extra => fs.writeFileSync(path.join(dir, 'config/config.json'), J
 const prefs = () => JSON.parse(fs.readFileSync(path.join(dir, 'data/browser/Default/Preferences'), 'utf8'));
 const pagesLine = () => /^pages: +(\d+) connected$/m.exec(run(['status']).stdout)?.[1];
 async function until(fn, ms = 3000) { const t0 = Date.now(); while (Date.now() - t0 < ms) { if (await fn()) return Date.now() - t0; await sleep(40); } return -1; }
+/**
+ * started() - the calls of the stand-in browser once it has been started @n times in all.
+ * The launcher starts it detached and returns; its log is written a moment later, on a busy machine a long
+ * moment. So the count is waited for, and a start too many is given 150 ms to show itself.
+ */
+async function started(n) { await until(() => calls().length >= n, 5000); await sleep(150); return calls(); }
 /** show() - open an address in the test browser, as the window the launcher asked for would. */
 async function show(url) {
 	const page = await browser.newPage();
@@ -62,8 +69,7 @@ test('margin FILE starts the server in the background and opens a window of its 
 	assert.equal(r.status, 0, r.stderr);
 	console.log(`launcher returned in ${ms} ms`);
 	assert.ok(ms < 3000, `the command returns at once (${ms} ms)`);
-	await sleep(150);
-	const c = calls();
+	const c = await started(1);
 	assert.equal(c.length, 1, 'the browser was started once');
 	const m = /^http:\/\/127\.0\.0\.1:(\d+)\/margin\?t=([0-9a-f]{32,})&doc=(\S+)$/.exec(appUrl(c[0]));
 	assert.ok(m, `a chromeless window on the local address, at the path that names the window: ${appUrl(c[0]).replace(/t=[0-9a-f]+/, 't=…')}`);
@@ -91,16 +97,14 @@ test('a document that is already open gets no second window, and the launcher sa
 	let r = run([SAMPLE]);
 	assert.equal(r.status, 0, r.stderr);
 	assert.equal(r.stdout, `${SAMPLE}: already open on workspace 3\n`, 'the workspace comes from the compositor; the focus is not moved');
-	await sleep(150);
-	assert.equal(calls().length, n, 'no second window');
+	assert.equal((await started(n)).length, n, 'no second window');
 	assert.ok(hypr.requests().every(q => q === 'j/clients' || q === 'j/monitors'), `only read-only questions go to the compositor: ${hypr.requests()}`);
 	// without a compositor to ask, the answer is shorter
 	r = run([SAMPLE], { env: { ...env, XDG_RUNTIME_DIR: path.join(dir, 'empty-rt') } });
 	assert.equal(r.stdout, `${SAMPLE}: already open\n`);
 	// another document opens beside it; the open one still gets no window
 	r = run([SAMPLE, PRD]);
-	await sleep(150);
-	assert.equal(calls().length, n + 1);
+	assert.equal((await started(n + 1)).length, n + 1);
 	assert.equal(decodeURIComponent(/&doc=(\S+)/.exec(appUrl(calls()[n]))[1]), PRD);
 	// the window closes: the server knows at once, and the same command opens the document again
 	await first.close();
@@ -108,17 +112,15 @@ test('a document that is already open gets no second window, and the launcher sa
 	assert.ok(ms >= 0, 'the server noticed that the page closed');
 	console.log(`the server knew ${ms} ms after the window closed (the heartbeat is 20 s)`);
 	r = run([SAMPLE]);
-	await sleep(150);
 	assert.equal(r.stdout, '');
-	assert.equal(calls().length, n + 2, 'closed, so it opens again');
+	assert.equal((await started(n + 2)).length, n + 2, 'closed, so it opens again');
 });
 
 test('the same server serves every window; relative paths work', async () => {
 	const pid = state().pid, n = calls().length;
 	const r = run(['fixtures/lesson.md'], { cwd: path.join(ROOT, 'test') });
 	assert.equal(r.status, 0, r.stderr);
-	await sleep(150);
-	const c = calls();
+	const c = await started(n + 1);
 	assert.equal(c.length, n + 1);
 	assert.equal(decodeURIComponent(/&doc=(\S+)/.exec(appUrl(c[n]))[1]), LESSON, 'the path was made absolute');
 	assert.equal(state().pid, pid, 'no second server');
@@ -131,8 +133,7 @@ test('several files open one window each; what cannot be opened is said, and the
 	assert.equal(r.status, 1, 'something could not be opened');
 	assert.match(r.stderr, /^margin: https:\/\/example\.org\/page\.html: Margin opens local files\. Save the page first, then: margin FILE$/m);
 	assert.match(r.stderr, /^margin: \/nonexistent\/file\.md: No such file or directory/m);
-	await sleep(200);
-	let c = calls().slice(n);
+	let c = (await started(n + 2)).slice(n);
 	assert.deepEqual(c.map(a => decodeURIComponent(/&doc=(\S+)/.exec(appUrl(a))[1])), [SAMPLE, PRD], 'one window per document, in order; a name given twice opens once');
 	// a name that starts with a dash needs "--"
 	const odd = path.join(dir, '-notes.md');
@@ -142,8 +143,7 @@ test('several files open one window each; what cannot be opened is said, and the
 	assert.match(r.stderr, /^margin: unknown option -notes\.md/);
 	r = run(['--', '-notes.md'], { cwd: dir });
 	assert.equal(r.status, 0, r.stderr);
-	await sleep(150);
-	c = calls().slice(n);
+	c = (await started(n + 3)).slice(n);
 	assert.equal(c.length, 3);
 	assert.equal(decodeURIComponent(/&doc=(\S+)/.exec(appUrl(c[2]))[1]), fs.realpathSync(odd));
 });
@@ -151,12 +151,11 @@ test('several files open one window each; what cannot be opened is said, and the
 test('with no file the window opens on the start page; a missing file is an error and opens nothing', async () => {
 	const n = calls().length;
 	assert.equal(run([]).status, 0);
-	await sleep(150);
-	assert.match(appUrl(calls()[n]), /^http:\/\/127\.0\.0\.1:\d+\/margin\?t=[0-9a-f]+$/);
+	assert.match(appUrl((await started(n + 1))[n]), /^http:\/\/127\.0\.0\.1:\d+\/margin\?t=[0-9a-f]+$/);
 	const r = run(['/nonexistent/file.md']);
 	assert.equal(r.status, 1);
 	assert.match(r.stderr, /^margin: \/nonexistent\/file\.md: /);
-	assert.equal(calls().length, n + 1, 'no window for a file that does not exist');
+	assert.equal((await started(n + 1)).length, n + 1, 'no window for a file that does not exist');
 	// the start page holds a connection too, so a window on it counts as open
 	const page = await show(appUrl(calls()[n]));
 	assert.equal(await page.evaluate(() => document.getElementById('welcome').hidden), false);
@@ -172,21 +171,19 @@ test('a sixth window is refused: with six pages open a browser has no connection
 		const ac = new AbortController();
 		const res = await fetch(`http://127.0.0.1:${port}/api/events`, { headers: { 'x-margin-token': token }, signal: ac.signal });
 		assert.equal(res.status, 200);
-		held.push(ac);
+		held.push({ ac, res });                            // the reply is kept too: one that nothing refers to is collected, and that closes its stream
 	}
-	assert.equal(pagesLine(), '5');
+	assert.ok(await until(() => pagesLine() === '5', 2000) >= 0, 'five pages are counted');      // a stream is counted just after its headers are sent
 	const n = calls().length;
 	const r = run([PRD]);
 	assert.equal(r.status, 1);
 	assert.match(r.stderr, new RegExp(`^margin: ${PRD}: not opened\\. 5 Margin windows are open, the most one browser can serve; close one first\\.$`, 'm'));
-	await sleep(150);
-	assert.equal(calls().length, n, 'no window was opened');
-	held.pop().abort();
+	assert.equal((await started(n)).length, n, 'no window was opened');
+	held.pop().ac.abort();
 	assert.ok(await until(() => pagesLine() === '4', 2000) >= 0);
 	assert.equal(run([PRD]).status, 0, 'with one closed there is room again');
-	await sleep(150);
-	assert.equal(calls().length, n + 1);
-	for (const ac of held) ac.abort();
+	assert.equal((await started(n + 1)).length, n + 1);
+	for (const h of held) h.ac.abort();
 	assert.ok(await until(() => pagesLine() === '0', 2000) >= 0);
 });
 
@@ -196,8 +193,7 @@ test('window.profile "shared": the window opens in the reader\'s own browser and
 	config({ window: { profile: 'shared' } });
 	const r = run([SAMPLE]);
 	assert.equal(r.status, 0, r.stderr);
-	await sleep(150);
-	const c = calls()[n];
+	const c = (await started(n + 1))[n];
 	assert.deepEqual(c, ['--flag-from-config', `--app=${appUrl(c)}`], 'only --app: no class (it would relabel ordinary browser windows), no switch that changes the whole browser');
 	assert.match(appUrl(c), /\/margin\?t=[0-9a-f]+&doc=/, 'the same address, so the same window class');
 	assert.match(run(['status']).stdout, /^profile: +shared with your browser$/m);
@@ -212,6 +208,37 @@ test('window.grantMedia false: a grant written earlier is taken out again', asyn
 	config();
 	assert.equal(run([SAMPLE]).status, 0);
 	assert.equal(Object.keys(prefs().profile.content_settings.exceptions.media_stream_mic).length, 1, 'and written again when the setting returns');
+});
+
+test('a server left running by an earlier version still gets a window that works, and the launcher says how to replace it', async () => {
+	// stands for that server: it answers the ping, and knows neither the list of pages nor the address /margin
+	const asked = [];
+	const old = http.createServer((q, res) => {
+		asked.push(q.url);
+		const ok = q.url === '/api/ping', body = ok ? '{"ok":true,"pid":1,"version":"0.1.0"}' : '{"error":"not found"}';
+		res.writeHead(ok ? 200 : 404, { 'Content-Type': 'application/json', 'Content-Length': body.length }); res.end(body);
+	});
+	await new Promise(done => old.listen(0, '127.0.0.1', done));
+	const d = path.join(dir, 'earlier'), port = old.address().port, token = 'feedc0de'.repeat(6);
+	let e;
+	try {
+		fs.mkdirSync(path.join(d, 'state'), { recursive: true });
+		fs.writeFileSync(path.join(d, 'state/server.json'), JSON.stringify({ pid: 4194305, port, token, version: '0.1.0' }));      // a process number no process has
+		e = { ...env, MARGIN_STATE_DIR: path.join(d, 'state'), MARGIN_DATA_DIR: path.join(d, 'data') };
+		// not spawnSync: this process is the server the launcher talks to
+		const margin = args => new Promise(done => { const c = spawn(BIN, args, { env: e }); let out = '', err = ''; c.stdout.on('data', x => { out += x; }); c.stderr.on('data', x => { err += x; }); c.on('exit', status => done({ status, out, err })); });
+		const n = calls().length;
+		const r = await margin([SAMPLE]);
+		assert.equal(r.status, 0, r.err);
+		assert.match(r.err, /^margin: the running server is an earlier version; its window opens as before\. `margin stop` ends it, and the next `margin FILE` starts the current one\.$/m);
+		const url = new URL(appUrl((await started(n + 1))[n]));
+		assert.deepEqual([url.port, url.pathname, url.searchParams.get('t'), url.searchParams.get('doc')], [String(port), '/', token, SAMPLE], 'the address that server answers: at /margin it would show "not found"');
+		assert.ok(asked.includes('/api/pages'), 'the launcher asked for what only the current server has');
+		assert.match((await margin(['status'])).out, /^pages: +not known: the server is an earlier version; `margin stop`, then open again$/m);
+	} finally {
+		old.closeAllConnections?.(); old.close();
+		if (e) spawnSync(BIN, ['stop'], { env: e });       // had the launcher not taken the stand-in for a server, it would have started one
+	}
 });
 
 test('margin status names the window class and lists Margin\'s windows as the compositor sees them', async () => {
@@ -341,6 +368,28 @@ test('the install script offers Markdown and plain text where an editor opens th
 	assert.equal(r.status, 0, r.stderr);
 	assert.equal(fs.readFileSync(listFile, 'utf8'), list, 'removing takes out exactly the lines that were written');
 	assert.deepEqual(defaults(), was);
+
+	// a list in which another group already holds the very text that is written, and which ends in blank lines:
+	// removing takes the line out of the defaults group and leaves the reader's own line and the blank lines alone
+	const twice = '[Added Associations]\ntext/plain=zeditor.desktop\nimage/png=viewer.desktop;\n\n[Default Applications]\ntext/html=other.desktop\n\n\n';
+	fs.writeFileSync(listFile, twice);
+	assert.equal(s.sh('--link').status, 0);
+	assert.equal(fs.readFileSync(listFile, 'utf8'), twice.replace('[Default Applications]\n', '[Default Applications]\ntext/plain=zeditor.desktop\ntext/x-markdown=zeditor.desktop\ntext/markdown=zeditor.desktop\n'));
+	assert.equal(s.sh('--remove').status, 0);
+	assert.equal(fs.readFileSync(listFile, 'utf8'), twice);
+	// a list without a defaults group whose last line has no line end: the group goes below that line, which stays whole
+	fs.writeFileSync(listFile, '[Added Associations]\nimage/png=viewer.desktop;');
+	assert.equal(s.sh('--link').status, 0);
+	assert.equal(fs.readFileSync(listFile, 'utf8'), '[Added Associations]\nimage/png=viewer.desktop;\n[Default Applications]\ntext/plain=zeditor.desktop\ntext/x-markdown=zeditor.desktop\ntext/markdown=zeditor.desktop\ntext/html=other.desktop\n');
+	assert.deepEqual(defaults(), { 'text/html': ['other.desktop', 'other.desktop'], 'text/markdown': ed, 'text/x-markdown': ed, 'text/plain': ed });
+	assert.equal(s.sh('--remove').status, 0);
+	assert.equal(fs.readFileSync(listFile, 'utf8'), '[Added Associations]\nimage/png=viewer.desktop;\n', 'the group that was added is gone with its lines');
+	// no list at all: one is made, and removed again
+	fs.rmSync(listFile);
+	assert.equal(s.sh('--link').status, 0);
+	assert.deepEqual(defaults()['text/plain'], ed);
+	assert.equal(s.sh('--remove').status, 0);
+	assert.equal(fs.existsSync(listFile), false);
 });
 
 test('margin stop ends the server and removes its record', async () => {

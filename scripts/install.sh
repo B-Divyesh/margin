@@ -30,10 +30,10 @@ list=$CONF/mimeapps.list
 pins=$DATA/margin/pinned-defaults
 mode=copy; keep_md=0
 for a in "$@"; do
-    case "$a" in
-        --link) mode=link ;; --remove) mode=remove ;; --markdown) keep_md=1 ;;
-        *) echo "unknown option $a" >&2; exit 2 ;;
-    esac
+	case "$a" in
+		--link) mode=link ;; --remove) mode=remove ;; --markdown) keep_md=1 ;;
+		*) echo "unknown option $a" >&2; exit 2 ;;
+	esac
 done
 refresh() { command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database -q "$DATA/applications" || true; }
 # What opens a type, by each of the two programs file managers ask. GIO's answer is printed in the user's language: ask in C.
@@ -42,39 +42,40 @@ xdg_default() { command -v xdg-mime >/dev/null 2>&1 && xdg-mime query default "$
 default_of() { d=$(gio_default "$1"); [ -n "$d" ] || d=$(xdg_default "$1"); printf '%s' "$d"; }
 is_margin() { [ "$(gio_default "$1")" = margin.desktop ] || [ "$(xdg_default "$1")" = margin.desktop ]; }
 
-# pin TYPE PROGRAM - make PROGRAM.desktop the default for TYPE; the file is edited in place, a link to it stays a link
+# rewrite AWK-ARGUMENTS - pass the list through awk and write the result back in place, so a link to the file stays a link.
+# The x keeps blank lines at the end, which a command substitution alone would drop.
+rewrite() { new=$(awk "$@" "$list"; echo x); printf '%s' "${new%x}" > "$list"; }
+# pin TYPE PROGRAM - make PROGRAM.desktop the default for TYPE: one line under the header of the defaults group,
+# or, in a list without that group, the header and the line at its end
 pin() {
-    mkdir -p "$CONF" "$(dirname "$pins")"
-    [ -e "$list" ] || { : > "$list"; echo "#created" >> "$pins"; }
-    if grep -q '^\[Default Applications\]' "$list"; then
-        new=$(awk -v line="$1=$2" '{ print } /^\[Default Applications\]/ && !done { print line; done = 1 }' "$list")
-    else
-        new=$(cat "$list"; printf '[Default Applications]\n%s\n' "$1=$2")
-    fi
-    printf '%s\n' "$new" > "$list"
-    echo "$1=$2" >> "$pins"
+	mkdir -p "$CONF" "$(dirname "$pins")"
+	[ -e "$list" ] || { : > "$list"; echo "#created" >> "$pins"; }
+	grep -q '^\[Default Applications\]' "$list" || echo "#group" >> "$pins"
+	rewrite -v line="$1=$2" '{ print } /^\[Default Applications\]/ && !done { print line; done = 1 } END { if (!done) { print "[Default Applications]"; print line } }'
+	echo "$1=$2" >> "$pins"
 }
-# unpin - delete the lines an earlier run wrote, and the file if that run created it and nothing else is in it
+# unpin - delete the lines an earlier run wrote. Each is looked for in the defaults group only: the same text in another
+# group is the reader's own. The group's header and the file go too, if that run added them and nothing else is in them.
 unpin() {
-    [ -f "$pins" ] || return 0
-    if [ -f "$list" ]; then
-        while IFS= read -r line; do
-            case "$line" in '#'*) continue ;; esac
-            new=$(awk -v line="$line" '$0 == line && !done { done = 1; next } { print }' "$list")
-            printf '%s\n' "$new" > "$list"
-        done < "$pins"
-        if grep -q '^#created$' "$pins" && [ "$(cat "$list")" = "[Default Applications]" ]; then rm -f "$list"; fi
-    fi
-    rm -f "$pins"
+	[ -f "$pins" ] || return 0
+	if [ -f "$list" ]; then
+		while IFS= read -r line; do
+			case "$line" in '#'*) continue ;; esac
+			rewrite -v line="$line" '/^\[/ { own = ($0 ~ /^\[Default Applications\]/) } own && $0 == line && !done { done = 1; next } { print }'
+		done < "$pins"
+		if grep -q '^#group$' "$pins" && [ "$(tail -n 1 "$list")" = "[Default Applications]" ]; then rewrite 'NR > 1 { print last } { last = $0 }'; fi
+		if grep -q '^#created$' "$pins" && [ ! -s "$list" ]; then rm -f "$list"; fi
+	fi
+	rm -f "$pins"
 }
 
 if [ "$mode" = remove ]; then
-    rm -f "$BIN/margin" "$desktop" "$icon"
-    rm -rf "$DATA/margin/eyes"
-    unpin
-    refresh
-    echo "removed (documents' notes and the window's browser profile in $DATA/margin are kept)"
-    exit 0
+	rm -f "$BIN/margin" "$desktop" "$icon"
+	rm -rf "$DATA/margin/eyes"
+	unpin
+	refresh
+	echo "removed (documents' notes and the window's browser profile in $DATA/margin are kept)"
+	exit 0
 fi
 
 if [ ! -x "$bin" ] && [ -z "${MARGIN_BIN:-}" ]; then (cd "$here" && cargo build --release); fi
@@ -82,15 +83,15 @@ if [ ! -x "$bin" ] && [ -z "${MARGIN_BIN:-}" ]; then (cd "$here" && cargo build 
 mkdir -p "$BIN" "$DATA/applications" "$(dirname "$icon")"
 rm -f "$BIN/margin"
 if [ "$mode" = link ]; then
-    ln -s "$bin" "$BIN/margin"                                 # the binary finds web/vendor/mediapipe beside its real location
+	ln -s "$bin" "$BIN/margin"                                 # the binary finds web/vendor/mediapipe beside its real location
 else
-    install -m 755 "$bin" "$BIN/margin"
-    if [ -f "$here/web/vendor/mediapipe/face_landmarker.task" ]; then
-        mkdir -p "$DATA/margin/eyes"
-        cp -r "$here/web/vendor/mediapipe/." "$DATA/margin/eyes/"
-    else
-        echo "note: eye tracking files are missing; run 'npm install && npm run vendor', then install again" >&2
-    fi
+	install -m 755 "$bin" "$BIN/margin"
+	if [ -f "$here/web/vendor/mediapipe/face_landmarker.task" ]; then
+		mkdir -p "$DATA/margin/eyes"
+		cp -r "$here/web/vendor/mediapipe/." "$DATA/margin/eyes/"
+	else
+		echo "note: eye tracking files are missing; run 'npm install && npm run vendor', then install again" >&2
+	fi
 fi
 install -m 644 "$here/share/margin.svg" "$icon"
 
@@ -100,7 +101,7 @@ class=$("$bin" --wm-class 2>/dev/null) || class=margin
 
 # write_entry TYPES - the desktop entry, offering Margin for the given file types
 write_entry() {
-    cat > "$desktop" <<END
+	cat > "$desktop" <<END
 [Desktop Entry]
 Type=Application
 Name=Margin
@@ -113,8 +114,8 @@ Terminal=false
 Categories=Office;Viewer;
 StartupWMClass=$class
 END
-    [ -n "${1# }" ] && echo "MimeType=$(printf '%s;' $1)" >> "$desktop"          # no line at all when no type is left
-    refresh
+	[ -n "${1# }" ] && echo "MimeType=$(printf '%s;' $1)" >> "$desktop"          # no line at all when no type is left
+	refresh
 }
 
 all="text/html application/xhtml+xml text/markdown text/x-markdown text/plain"
@@ -123,16 +124,16 @@ before=""; for t in $all; do before="$before$t=$(default_of "$t") "; done
 write_entry "$all"
 kept=""; dropped=""; pinned=""
 for t in $all; do
-    was=$(printf '%s' "$before" | tr ' ' '\n' | sed -n "s|^$t=||p")
-    md=0; case "$t" in *markdown) md=1 ;; esac
-    if ! command -v xdg-mime >/dev/null 2>&1 && ! command -v gio >/dev/null 2>&1; then
-        if [ "$t" = text/html ] || { [ "$md" = 1 ] && [ "$keep_md" = 1 ]; }; then kept="$kept $t"; else dropped="$dropped $t"; fi      # cannot check: stay out
-    elif ! is_margin "$t" || [ "$was" = margin.desktop ]; then kept="$kept $t"
-    elif [ -n "$was" ]; then
-        pin "$t" "$was"
-        if is_margin "$t"; then dropped="$dropped $t"; else kept="$kept $t"; pinned="$pinned $t=$was"; fi
-    elif [ "$md" = 1 ] && [ "$keep_md" = 1 ]; then kept="$kept $t"
-    else dropped="$dropped $t"; fi
+	was=$(printf '%s' "$before" | tr ' ' '\n' | sed -n "s|^$t=||p")
+	md=0; case "$t" in *markdown) md=1 ;; esac
+	if ! command -v xdg-mime >/dev/null 2>&1 && ! command -v gio >/dev/null 2>&1; then
+		if [ "$t" = text/html ] || { [ "$md" = 1 ] && [ "$keep_md" = 1 ]; }; then kept="$kept $t"; else dropped="$dropped $t"; fi      # cannot check: stay out
+	elif ! is_margin "$t" || [ "$was" = margin.desktop ]; then kept="$kept $t"
+	elif [ -n "$was" ]; then
+		pin "$t" "$was"
+		if is_margin "$t"; then dropped="$dropped $t"; else kept="$kept $t"; pinned="$pinned $t=$was"; fi
+	elif [ "$md" = 1 ] && [ "$keep_md" = 1 ]; then kept="$kept $t"
+	else dropped="$dropped $t"; fi
 done
 [ -n "$dropped" ] && write_entry "$kept"
 
@@ -141,8 +142,8 @@ echo "           $desktop"
 echo "Open with: Margin is offered for:${kept:- no file type}"
 for p in $pinned; do echo "           ${p%%=*} still opens with ${p#*=}: written as \"$p\" to $list"; done
 for t in $dropped; do
-    hint="Open them with: margin FILE"; case "$t" in *markdown) hint="Run with --markdown to accept that, or open them with: margin FILE" ;; esac
-    echo "           not for $t: no default is set for it, so Margin would open such files on double click. $hint"
+	hint="Open them with: margin FILE"; case "$t" in *markdown) hint="Run with --markdown to accept that, or open them with: margin FILE" ;; esac
+	echo "           not for $t: no default is set for it, so Margin would open such files on double click. $hint"
 done
 echo "window:    class $class (see README, section 1.2)"
 case ":$PATH:" in *":$BIN:"*) ;; *) echo "note: $BIN is not on PATH" >&2 ;; esac

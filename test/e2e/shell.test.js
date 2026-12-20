@@ -113,6 +113,8 @@ test('camera and microphone are allowed in advance, for Margin\'s own address an
 		assert.deepEqual(await state(p2), { camera: 'prompt', microphone: 'prompt' }, 'another port is another address: it must still ask');
 		const got = await Promise.race([p2.evaluate(() => navigator.mediaDevices.getUserMedia({ video: true }).then(s => { s.getTracks().forEach(t => t.stop()); return 'a stream'; }, e => e.name)), sleep(3000).then(() => 'a prompt nobody answers')]);
 		assert.notEqual(got, 'a stream');
+		// the launcher sees by the browser's own lock that the profile is in use
+		assert.match(spawnSync(BIN, ['status'], { env, encoding: 'utf8' }).stdout, /^profile: +own, .+, in use by browser pid \d+$/m);
 	} finally { await b.close(); other.close(); }
 	// the browser has run and written its own state: Margin's grant is still there, and the next start leaves the file alone
 	const prefFile = path.join(d, 'data/browser/Default/Preferences');
@@ -121,8 +123,12 @@ test('camera and microphone are allowed in advance, for Margin\'s own address an
 	assert.equal(ex.media_stream_mic[`http://127.0.0.1:${port},*`].setting, 1);
 	assert.ok(Object.entries(ex.media_stream_camera).every(([k, v]) => k.includes(`:${port},`) || v.setting !== 1), 'no other address is allowed');
 	const before = fs.readFileSync(prefFile, 'utf8');
+	const sessions = path.join(d, 'data/browser/Default/Sessions');
+	assert.ok(fs.readdirSync(sessions).length > 0, 'the browser wrote down its open windows, in the directory the launcher clears');
 	assert.equal(spawnSync(BIN, [SAMPLE], { env, encoding: 'utf8', timeout: 15e3 }).status, 0);
 	assert.equal(fs.readFileSync(prefFile, 'utf8'), before, 'same port: nothing is written again');
+	assert.equal(fs.existsSync(sessions), false, 'the next start does not bring back the windows of the last one');
+	assert.match(spawnSync(BIN, ['status'], { env, encoding: 'utf8' }).stdout, /^profile: +own, .+, not in use$/m);
 	spawnSync(BIN, ['stop'], { env });
 });
 
@@ -194,7 +200,7 @@ test('a web link in a document opens in the default browser, not inside Margin',
 	const server = await serverWith('links', { opener: `${opener.file} --new-tab` });
 	try {
 		const doc = path.join(dir, 'links.html');
-		fs.writeFileSync(doc, '<!doctype html><title>Links</title><h1>Links</h1><p id="a">A page with <a href="https://example.org/a path?q=1&r=$(id)&s=`id`;x#part">an odd address</a>.</p><p>And <a href="notes.txt">a file beside it</a>.</p>');
+		fs.writeFileSync(doc, '<!doctype html><title>Links</title><h1>Links</h1><p id="a">A page with <a href="https://example.org/a path?q=1&r=$(id)&s=`id`;x#part">an odd address</a>.</p><p>And <a href="notes.txt">a file beside it</a>.</p><p>Or <a href="//example.org/no-scheme">an address without a scheme</a>.</p>');
 		fs.writeFileSync(path.join(dir, 'notes.txt'), 'Notes beside the document.\n');
 		const r = await Reader.open(browser, server, doc);
 		const targets = () => browser.targets().filter(t => t.type() === 'page').length;
@@ -205,10 +211,20 @@ test('a web link in a document opens in the default browser, not inside Margin',
 		await sleep(300);
 		assert.equal(targets(), n, 'no window or tab opened in Margin\'s browser');
 		assert.equal(await r.ev(() => window.__margin.doc.name), 'links.html', 'and the document stayed');
+		// a middle click, which a browser answers with a new tab, takes the same way out; so does a link that names a host and no scheme
+		const link = await r.rect('a[href^="https://"]');
+		await r.page.mouse.click(link.x + 20, link.y + link.h / 2, { button: 'middle' });
+		assert.ok(await until(() => opener.calls().length === 2) >= 0, 'the opener was started for the middle click');
+		assert.equal(opener.calls()[1][1], opener.calls()[0][1]);
+		await r.click('a[href^="//"]');
+		assert.ok(await until(() => opener.calls().length === 3) >= 0);
+		assert.deepEqual(opener.calls()[2], ['--new-tab', 'http://example.org/no-scheme']);
+		await sleep(300);
+		assert.equal(targets(), n, 'still no window or tab in Margin\'s browser');
 		// a link to a file beside the document still opens in Margin
 		await r.click('a[href="notes.txt"]');
 		await r.page.waitForFunction(() => window.__margin.doc?.name === 'notes.txt', { timeout: 5000 });
-		assert.equal(opener.calls().length, 1);
+		assert.equal(opener.calls().length, 3);
 		// the route takes web addresses only, from Margin's own page only
 		for (const url of ['file:///etc/passwd', 'javascript:alert(1)', 'mailto:someone@example.org', '--version', 'https://', '']) {
 			const res = await post(server, '/api/external', { url });
@@ -217,7 +233,7 @@ test('a web link in a document opens in the default browser, not inside Margin',
 		assert.equal((await fetch(server.base + '/api/external', { method: 'POST', body: '{"url":"https://example.org/"}' })).status, 401, 'no token');
 		assert.equal((await post(server, '/api/external', { url: 'https://example.org/' }, { Origin: 'https://example.org' })).status, 403, 'another site cannot ask');
 		await sleep(200);
-		assert.equal(opener.calls().length, 1, 'none of those started the opener');
+		assert.equal(opener.calls().length, 3, 'none of those started the opener');
 		assert.deepEqual(r.errors, []);
 	} finally { await server.stop(); }
 });
@@ -267,8 +283,17 @@ test('windows of other programs are listed, and the one the reader chooses is ph
 		assert.equal(await pictures(), 0);
 		assert.deepEqual(grim.calls().slice(3), [['-T', '1800000f', '-']], 'never the whole screen instead');
 		assert.equal(await r.ev(() => document.getElementById('toast').textContent), 'No picture was sent: the window "Blender [untitled.blend]" is on a workspace that is not shown; nothing was sent');
-		// back to None: no picture, no capture
+		// the keyboard chooses too: on a row the arrow keys move the choice; the page does not take them to scroll the document
 		fs.writeFileSync(mode, '');
+		const top = await r.doc(() => { scrollTo(0, 200); return scrollY; });
+		await choose('Blender [untitled.blend] (blender, workspace 5)');      // the chosen row again: it takes the focus
+		await r.page.keyboard.press('ArrowUp');
+		assert.equal(await r.ev(() => document.querySelector('#pane-window input:checked').value), '18000005', 'one row up: the terminal');
+		assert.equal(await r.doc(() => scrollY), top, 'the document stayed where it was');
+		await r.ask('and the terminal');
+		assert.equal(await pictures(), 1);
+		assert.deepEqual(grim.calls().pop(), ['-T', '18000005', '-']);
+		// back to None: no picture, no capture
 		await choose('None');
 		const calls = grim.calls().length;
 		await r.ask('just the text');
@@ -292,6 +317,13 @@ test('windows of other programs are listed, and the one the reader chooses is ph
 		assert.equal(await ask(true), 1);
 		assert.deepEqual(grim.calls().pop(), ['-s', '1', '-']);
 		assert.ok(hypr.requests().every(q => q === 'j/clients' || q === 'j/monitors'), 'the compositor was only asked, never told');
+		// a window whose title is one long word: the row wraps inside the pane, nothing is cut off at the side
+		const recorded = JSON.parse(fs.readFileSync(path.join(FIXTURES, 'hypr-clients.json'), 'utf8'));
+		hypr.setClients([{ ...recorded[0], title: 'build_log_' + 'x'.repeat(300) }]);
+		await r.page.click('#pane-window button');
+		await r.page.waitForFunction(() => document.querySelectorAll('#pane-window label').length === 2, { timeout: 5000 });
+		assert.deepEqual(await r.ev(() => { const b = document.querySelector('#pane-window > div'); return [b.scrollWidth <= b.clientWidth, document.documentElement.scrollWidth <= innerWidth]; }), [true, true]);
+		hypr.setClients(recorded);
 		assert.deepEqual(r.errors, []);
 	} finally { await server.stop(); }
 	// without Hyprland the list is empty and says so

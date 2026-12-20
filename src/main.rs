@@ -93,7 +93,9 @@ fn start_server() -> Result<(u16, String), String> {
 ///
 /// A document that already has a connected page gets no second window: the launcher says so,
 /// with the workspace under Hyprland, and never moves the focus. A name that cannot be opened
-/// is reported and the others still open.
+/// is reported and the others still open. A server left running by an earlier version of the
+/// program knows neither the page list nor the launch path: its window opens at "/" as it
+/// did then, and the reader is told how to get the current server.
 /// Return: false when a name could not be opened.
 fn launch(files: &[String]) -> Result<bool, String> {
     let mut docs: Vec<PathBuf> = Vec::new();
@@ -112,8 +114,10 @@ fn launch(files: &[String]) -> Result<bool, String> {
     if !files.is_empty() && docs.is_empty() { return Ok(false); }           // nothing to show: no server, no window
     let (port, token) = match running() { Some(r) => r, None => start_server()? };
     let print_only = std::env::var_os("MARGIN_NO_BROWSER").is_some();
-    let base = format!("http://127.0.0.1:{port}{}?t={token}", shell::LAUNCH_PATH);
-    let open_now: Vec<Value> = if print_only { vec![] } else { get(port, &token, "/api/pages").and_then(|v| v["pages"].as_array().cloned()).unwrap_or_default() };
+    let known = get(port, &token, "/api/pages").and_then(|v| v["pages"].as_array().cloned());
+    if known.is_none() { eprintln!("margin: the running server is an earlier version; its window opens as before. `margin stop` ends it, and the next `margin FILE` starts the current one."); }
+    let base = format!("http://127.0.0.1:{port}{}?t={token}", if known.is_some() { shell::LAUNCH_PATH } else { "/" });
+    let open_now: Vec<Value> = if print_only { vec![] } else { known.unwrap_or_default() };
     let mut pages = open_now.len();
     let mut window = |url: &str, what: &str| -> Result<(), String> {
         if print_only { println!("{url}"); return Ok(()); }
@@ -143,7 +147,12 @@ fn launch(files: &[String]) -> Result<bool, String> {
 fn status() {
     let run = running();
     match &run { Some((p, _)) => println!("running on 127.0.0.1:{p}"), None => println!("not running") }
-    if let Some(n) = run.as_ref().and_then(|(p, t)| get(*p, t, "/api/pages")).and_then(|v| v["pages"].as_array().map(Vec::len)) { println!("pages:    {n} connected"); }
+    if let Some((p, t)) = &run {
+        match get(*p, t, "/api/pages").and_then(|v| v["pages"].as_array().map(Vec::len)) {
+            Some(n) => println!("pages:    {n} connected"),
+            None => println!("pages:    not known: the server is an earlier version; `margin stop`, then open again"),
+        }
+    }
     let expected = shell::expected_class();
     match &expected {
         Some(class) => {

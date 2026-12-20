@@ -99,6 +99,10 @@ gets one line and exit status 1; the other arguments are still opened.
 
 Five windows can be open at a time; the reason is in section 11.
 
+A server started by an earlier version of the program keeps running until `margin stop`. The
+launcher notices it (that server has no page list), opens the window at the address that
+server answers, and prints how to replace it. `margin status` then prints `pages: not known`.
+
 ### 1.2 The window
 
 The window is the installed browser, started as an instance that belongs to Margin. With the
@@ -119,7 +123,7 @@ default `window.profile = "own"` the launcher runs:
 | Permissions | Before the first start, and again when the port changed, the launcher writes two rules into `Default/Preferences` of the own profile: camera and microphone are allowed for `http://127.0.0.1:47821`. Other keys of the file are kept. **Eyes** and hold-Space then work without a prompt. Another address, a second local program on another port included, must still ask: no switch that answers every prompt is passed. `window.grantMedia = false` takes the rules out again. Nothing is ever written into the everyday profile. |
 | Sound and Copy | Need no rule. Measured in `test/e2e/shell.test.js`: a page nobody has touched may not play sound (`NotAllowedError`); after one key or click the same page plays sound and writes the clipboard. Every question starts with a key or a click. |
 | Class | On Wayland a Chromium `--app` window takes its class (the xdg app id) from the address, not from `--class`: `<executable>-<host>_<path>-<profile directory>`, with `/` written as `_`. Margin's window is opened at `/margin`, so the class is `brave-127.0.0.1__margin-Default` with Brave and `chrome-127.0.0.1__margin-Default` with Chromium or Chrome. No other local program opens its window at that path, so no other window has this class. `--class=margin` is kept for X11. |
-| Links | A link in a document to a web address (`http:`, `https:`) opens in the reader's default browser, through `xdg-open` or the `opener` setting. A link to a file beside the document opens in Margin. |
+| Links | A link in a document to a web address (`http:`, `https:`, or `//host/...`) opens in the reader's default browser, through `xdg-open` or the `opener` setting; a middle click does what a click does. A link to a file beside the document opens in Margin. |
 
 `margin status` is the check after a start. Under Hyprland it asks the compositor's request
 socket for its window list (a query; Margin sends the compositor no command) and prints one
@@ -230,8 +234,13 @@ chosen there is photographed once per question and sent with it. Nothing is capt
 The program is the first word of `screen.command`. Each argument is passed as such; no shell
 reads the line. The whole-screen option of the Machine tab (section 7.5) is unchanged.
 
+In the **Window** tab the arrow keys move the choice and Space sets it, as in any list of
+options; elsewhere on the page those keys scroll and talk.
+
 Note: each capture raises the compositor's screen-sharing event. A window rule with
-`no_screen_share = true` blacks a private window out of every capture.
+`no_screen_share = true` blacks a private window out of every capture. With
+`ecosystem.enforce_permissions` on, `grim` needs an allow rule for screen copy; a capture
+that is refused comes out black.
 
 ### 1.6 Configuration
 
@@ -731,7 +740,7 @@ The background map call (section 7.3) took 11.8, 9.8 and 10.8 s with the real se
                                           #   terminal, document triage, index, links, credential hiding,
                                           #   window class, browser arguments, profile, links that leave
     node --test test/unit/                # 42 tests: time filter, placement, scenes, gaze simulation, focus vote, highlighter
-    node --test --test-concurrency=1 test/e2e/     # 68 browser and launcher tests
+    node --test --test-concurrency=1 test/e2e/     # 69 browser and launcher tests
     MARGIN_E2E_LIVE=1 node --test test/e2e/live.test.js    # 4 tests against the real services
 
 | File | Tests | Subject |
@@ -741,7 +750,7 @@ The background map call (section 7.3) took 11.8, 9.8 and 10.8 s with the real se
 | `test/e2e/draw.test.js` | 5 | pointer, caption placement, animated scenes |
 | `test/e2e/gaze.test.js` | 9 | calibration, gaze focus, scrolling, triple blink, camera path |
 | `test/e2e/work.test.js` | 16 | triage, code links, moved code, editor, terminal, failed command, machine, plugins, flow card, lesson |
-| `test/e2e/launch.test.js` | 12 | the `margin` command: own profile and arguments, already open, several files, the page limit, shared profile, status, stop; the install script in a home of its own |
+| `test/e2e/launch.test.js` | 13 | the `margin` command: own profile and arguments, already open, several files, the page limit, shared profile, a server of an earlier version, status, stop; the install script in a home of its own |
 | `test/e2e/shell.test.js` | 5 | camera and microphone allowed in advance for one address, lifetime of the server, web links, one window of another program |
 
 The browser tests drive the built binary with real mouse and key events. Claude is replaced by
@@ -781,7 +790,8 @@ directories.
   calibrate once more.
 - Brave's shields in the own profile are at their defaults. Whether its fingerprinting
   protection changes what the face model reads from the camera picture was not measured.
-- A `mailto:` link still opens through Margin's browser instance.
+- A `mailto:` link still opens through Margin's browser instance. So does a web link followed
+  through the browser's own menu on a link (right click), which the page does not see.
 - `margin serve` in the foreground also stops after `server.lingerMinutes` without a page.
 
 ## 12. Why a browser engine
