@@ -825,10 +825,16 @@ test('live: asked to open the editor, the real Claude opens it and does not say 
 		await r.ask('open the editor so we can work on this together', { timeout: 180e3 });
 		await until(() => window.__margin.sideOpen && window.__margin.pane === 'code', 'the pane opened by Claude', 10e3);
 		for (const e of await r.edits()) assert.doesNotMatch(e.text, /\b(cannot|can't|unable|not able)\b[^.]*\b(open|editor|workspace)/i, 'no note that says it cannot');
-		// clean code: three lines of it, a pause, one coach turn, nothing drawn
-		await lineClick(13); await type('\nreturn_value = grads\nprint(len(return_value))\nprint(return_value[0].shape)', 30);
+		// Three reachable, correct lines after `grads = []`, a pause, one coach turn. (Lines typed after the function's
+		// return are unreachable, and the real model says so: seen on 2026-12-20, which is the coach working.)
+		await lineClick(10); await type("\n# one gradient per layer, last layer first\nn = len(acts) - 1\nassert n >= 1, 'need at least one layer'", 30);
+		const caret = await r.page.evaluate(() => document.querySelector('.ed-text').selectionStart);
 		await until(() => window.__margin.coach.C.last, 'the coach turn', 90e3);
 		const s = await strip();
-		assert.deepEqual([(await coach()).last.event, s.hint, s.notes], ['pause', null, []], 'nothing visible on code with nothing wrong in it');
+		assert.equal((await coach()).last.event, 'pause', 'the pause asked for the turn');
+		assert.deepEqual(s.notes, [], 'no note is written into the strip for code with nothing wrong in it');
+		// The model's judgement is its own: nothing at all is the usual answer; a single short hint is within the rules.
+		assert.ok(s.hint === null || (s.hint.text.length <= 140 && !/\n/.test(s.hint.text)), 'at most one hint of one line: ' + JSON.stringify(s.hint));
+		assert.equal(await r.page.evaluate(() => document.querySelector('.ed-text').selectionStart), caret, 'the caret is where the reader left it');
 	} finally { [r, server] = keep; await s3.stop(); fs.rmSync(d3, { recursive: true, force: true }); }
 });
