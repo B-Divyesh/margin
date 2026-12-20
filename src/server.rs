@@ -176,11 +176,7 @@ fn authorise(ctx: &Ctx, req: &Request) -> Option<Response> {
     let host = req.header("host").unwrap_or("").to_ascii_lowercase();
     if host != format!("127.0.0.1:{port}") && host != format!("localhost:{port}") { return Some(Response::text(403, "bad host")); }
     if req.method == "GET" && req.query("t").is_some_and(|t| ct_eq(t, &ctx.token)) {             // first visit from the launcher
-        let rest: Vec<String> = req.query.iter().filter(|(k, _)| k != "t").map(|(k, v)| format!("{}={}", percent_encode(k), percent_encode(v))).collect();
-        // The launcher's address is /margin, which only names the window (shell::LAUNCH_PATH); the page lives at /.
-        let path = if req.path == shell::LAUNCH_PATH { "/" } else { req.path.as_str() };
-        let location = format!("{}{}{}", percent_encode_path(path), if rest.is_empty() { "" } else { "?" }, rest.join("&"));
-        return Some(Response::empty(302).header("Set-Cookie", &format!("mg{port}={}; HttpOnly; SameSite=Strict; Path=/", ctx.token)).header("Location", &location).header("Cache-Control", "no-store"));
+        return Some(Response::empty(302).header("Set-Cookie", &format!("mg{port}={}; HttpOnly; SameSite=Strict; Path=/", ctx.token)).header("Location", &page_address(req)).header("Cache-Control", "no-store"));
     }
     let ok = cookie(req, &format!("mg{port}")).is_some_and(|c| ct_eq(c, &ctx.token)) || req.header("x-margin-token").is_some_and(|t| ct_eq(t, &ctx.token));
     if !ok { return Some(Response::text(401, "Open Margin with the `margin` command; this address needs its session token.")); }
@@ -188,6 +184,18 @@ fn authorise(ctx: &Ctx, req: &Request) -> Option<Response> {
         if req.method != "GET" && origin != format!("http://127.0.0.1:{port}") && origin != format!("http://localhost:{port}") { return Some(Response::text(403, "bad origin")); }
     }
     None
+}
+
+/// page_address() - the address a request is sent on to: its own path and query, the token left out.
+///
+/// The launcher's address is /margin, which only names the window (shell::LAUNCH_PATH); the page
+/// lives at "/". That holds with a slash at the end, and with the cookie already set (a window
+/// opened again from the browser's history): the query, which names the document, goes along.
+fn page_address(req: &Request) -> String {
+    let rest: Vec<String> = req.query.iter().filter(|(k, _)| k != "t").map(|(k, v)| format!("{}={}", percent_encode(k), percent_encode(v))).collect();
+    let launch = req.path.len() > 1 && req.path.trim_end_matches('/') == shell::LAUNCH_PATH;
+    let path = if launch { "/" } else { req.path.as_str() };
+    format!("{}{}{}", percent_encode_path(path), if rest.is_empty() { "" } else { "?" }, rest.join("&"))
 }
 
 /// percent_encode() - escape everything but unreserved characters (RFC 3986).
@@ -344,7 +352,7 @@ fn route(ctx: &Arc<Ctx>, req: Request) -> Result<Response, Response> {
             Response::json(200, &json!({ "pages": pages }))
         }
         ("GET", ["api", "events"]) => events(ctx, String::new()),
-        ("GET", ["margin"]) => Response::empty(302).header("Location", "/").header("Cache-Control", "no-store"),
+        ("GET", ["margin"]) => Response::empty(302).header("Location", &page_address(&req)).header("Cache-Control", "no-store"),
         // A link that leaves Margin opens in the reader's default browser, not in Margin's own browser instance.
         ("POST", ["api", "external"]) => {
             let b = req.json()?;
@@ -352,6 +360,11 @@ fn route(ctx: &Arc<Ctx>, req: Request) -> Result<Response, Response> {
             Response::json(200, &json!({ "ok": true }))
         }
         ("GET", ["api", "sys", "windows"]) => Response::json(200, &shell::other_windows()),
+        // Where the page's own window is on its screen, for the eye tracking. The page names itself by its title.
+        ("GET", ["api", "sys", "window"]) => match shell::own_window(req.query("title").unwrap_or("")) {
+            Some(place) => Response::json(200, &place),
+            None => return Err(fail(404, "no compositor answers, or it has no Margin window with this title")),
+        },
         ("GET", ["api", "status"]) => {
             let c = config();
             Response::json(200, &json!({ "claude": claude::auth_status(), "voice": voice::available(), "eyes": eyes_dir().is_some(), "version": env!("CARGO_PKG_VERSION"),

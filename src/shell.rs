@@ -267,6 +267,8 @@ pub struct Win {
     pub stable_id: String,
     pub at: (i64, i64),
     pub size: (i64, i64),
+    /// Identifier of the monitor the window is on.
+    monitor: i64,
     mapped: bool,
     /// 0 is the window focused last.
     focus: i64,
@@ -288,7 +290,7 @@ pub fn hypr_windows() -> Option<Vec<Win>> {
     let pair = |v: &Value| (v[0].as_i64().unwrap_or(0), v[1].as_i64().unwrap_or(0));
     Some(v.as_array()?.iter().map(|w| Win {
         class: s(&w["class"]), title: s(&w["title"]), initial_title: s(&w["initialTitle"]), workspace: s(&w["workspace"]["name"]), ws_addr: s(&w["workspace"]["address"]),
-        stable_id: s(&w["stableId"]), at: pair(&w["at"]), size: pair(&w["size"]), mapped: w["mapped"] == true && w["hidden"] != true, focus: w["focusHistoryID"].as_i64().unwrap_or(-1),
+        stable_id: s(&w["stableId"]), at: pair(&w["at"]), size: pair(&w["size"]), monitor: w["monitor"].as_i64().unwrap_or(-1), mapped: w["mapped"] == true && w["hidden"] != true, focus: w["focusHistoryID"].as_i64().unwrap_or(-1),
     }).collect())
 }
 
@@ -299,6 +301,50 @@ pub fn other_windows() -> Value {
     wins.retain(|w| w.mapped && !w.own() && !w.stable_id.is_empty());
     wins.sort_by_key(|w| if w.focus < 0 { i64::MAX } else { w.focus });
     json!({ "hyprland": true, "windows": wins.iter().map(|w| json!({ "class": w.class, "title": w.title, "workspace": w.workspace, "stableId": w.stable_id })).collect::<Vec<_>>() })
+}
+
+/// place_of() - where the Margin window titled @title is on its screen.
+/// @wins: the windows, as hypr_windows() gives them.
+/// @monitors: the reply to `j/monitors`.
+/// @title: the title of the page that asks (document.title); empty takes any window of Margin.
+///
+/// Of several windows with that title, the one focused last is taken. Hyprland gives a window's
+/// position and size in logical pixels of the whole layout; a monitor's mode in device pixels,
+/// with its scale, its place in the layout, and its size in millimetres. The answer is in
+/// logical pixels with the origin at the top left corner of the window's monitor. A monitor
+/// turned by a quarter (transform 1, 3, 5, 7) has width and height exchanged.
+///
+/// Return: {x, y, w, h, screen: {w, h, mmW, mmH}}; mmW and mmH are null when the monitor does
+/// not state its size. None when no window matches or its monitor is not listed.
+fn place_of(wins: &[Win], monitors: &Value, title: &str) -> Option<Value> {
+    let w = wins.iter().filter(|w| w.mapped && w.own() && (title.is_empty() || w.title == title)).min_by_key(|w| if w.focus < 0 { i64::MAX } else { w.focus })?;
+    let logical = |m: &Value| -> Option<(f64, f64, f64, f64, bool)> {
+        let scale = m["scale"].as_f64().filter(|s| *s > 0.0)?;
+        let turned = m["transform"].as_i64().unwrap_or(0) % 2 == 1;
+        let (pw, ph) = (m["width"].as_f64()? / scale, m["height"].as_f64()? / scale);
+        let (lw, lh) = if turned { (ph, pw) } else { (pw, ph) };
+        Some((m["x"].as_f64().unwrap_or(0.0), m["y"].as_f64().unwrap_or(0.0), lw.round(), lh.round(), turned))
+    };
+    let all = monitors.as_array()?;
+    // The monitor the compositor names; failing that, the one that holds the middle of the window.
+    let (cx, cy) = (w.at.0 as f64 + w.size.0 as f64 / 2.0, w.at.1 as f64 + w.size.1 as f64 / 2.0);
+    let m = all.iter().find(|m| m["id"].as_i64() == Some(w.monitor) && logical(m).is_some())
+        .or_else(|| all.iter().find(|m| logical(m).is_some_and(|(x, y, lw, lh, _)| cx >= x && cx < x + lw && cy >= y && cy < y + lh)))?;
+    let (mx, my, lw, lh, turned) = logical(m)?;
+    let mm = |key: &str| m[key].as_f64().filter(|v| *v > 0.0);
+    let (mm_w, mm_h) = if turned { (mm("physicalHeight"), mm("physicalWidth")) } else { (mm("physicalWidth"), mm("physicalHeight")) };
+    Some(json!({ "x": w.at.0 as f64 - mx, "y": w.at.1 as f64 - my, "w": w.size.0, "h": w.size.1, "screen": { "w": lw, "h": lh, "mmW": mm_w, "mmH": mm_h } }))
+}
+
+/// own_window() - what GET /api/sys/window answers: see place_of().
+/// @title: the title of the page that asks.
+///
+/// Two read-only questions to the compositor (`j/clients`, `j/monitors`); no command is sent.
+/// Return: None when Hyprland does not answer or no window of Margin has that title.
+pub fn own_window(title: &str) -> Option<Value> {
+    let wins = hypr_windows()?;
+    let monitors: Value = serde_json::from_str(&hypr_request("j/monitors")?).ok()?;
+    place_of(&wins, &monitors, title)
 }
 
 /// on_visible_workspace() - true when @w is on a workspace some monitor shows now.
@@ -480,6 +526,40 @@ mod tests {
         assert!(prepare(&dir, 47821, true).is_err());
         assert_eq!(fs::read_to_string(dir.join("Default/Preferences")).unwrap(), r#"{"profile":"a string where an object is expected"}"#);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn win(class: &str, title: &str, at: (i64, i64), size: (i64, i64), monitor: i64, focus: i64) -> Win {
+        Win { class: class.into(), title: title.into(), initial_title: String::new(), workspace: "1".into(), ws_addr: "1".into(), stable_id: "18000001".into(), at, size, monitor, mapped: true, focus }
+    }
+
+    #[test]
+    fn the_place_of_margins_window() {
+        let own = "brave-127.0.0.1__margin-Default";
+        // a laptop panel at scale 2 (logical 1920 x 1080) and, right of it, an upright monitor at scale 1.25 (2560 x 1440 turned: logical 1152 x 2048)
+        let monitors = json!([
+            { "id": 0, "width": 3840, "height": 2160, "x": 0, "y": 0, "scale": 2.0, "transform": 0, "physicalWidth": 344, "physicalHeight": 194 },
+            { "id": 1, "width": 2560, "height": 1440, "x": 1920, "y": 0, "scale": 1.25, "transform": 1, "physicalWidth": 597, "physicalHeight": 336 },
+            { "id": 2, "width": 1920, "height": 1080, "x": 3072, "y": 0, "scale": 1.0, "transform": 0, "physicalWidth": 0, "physicalHeight": 0 },
+        ]);
+        let wins = vec![
+            win("firefox", "Notes · Margin", (0, 0), (500, 500), 0, 0),
+            win(own, "Sample · Margin", (10, 50), (1900, 1020), 0, 3),
+            win(own, "Margin", (1930, 50), (1132, 989), 1, 2),
+            win(own, "Margin", (20, 60), (944, 504), 0, 1),
+            win(own, "Projected · Margin", (3082, 50), (1900, 1020), 2, 4),
+            win(own, "Lost · Margin", (9000, 50), (800, 600), 7, 5),
+        ];
+        assert_eq!(place_of(&wins, &monitors, "Sample · Margin").unwrap(), json!({ "x": 10.0, "y": 50.0, "w": 1900, "h": 1020, "screen": { "w": 1920.0, "h": 1080.0, "mmW": 344.0, "mmH": 194.0 } }));
+        assert_eq!(place_of(&wins, &monitors, "Margin").unwrap()["w"], 944, "two windows with one title: the one focused last");
+        assert_eq!(place_of(&wins, &monitors, "").unwrap()["w"], 944, "no title: any window of Margin, the one focused last");
+        // on the upright monitor: the origin is that monitor's corner, width and height are exchanged, in pixels and in millimetres
+        let mut second = wins; second.remove(3);
+        assert_eq!(place_of(&second, &monitors, "Margin").unwrap(), json!({ "x": 10.0, "y": 50.0, "w": 1132, "h": 989, "screen": { "w": 1152.0, "h": 2048.0, "mmW": 336.0, "mmH": 597.0 } }));
+        assert_eq!(place_of(&second, &monitors, "Projected · Margin").unwrap()["screen"], json!({ "w": 1920.0, "h": 1080.0, "mmW": null, "mmH": null }), "a monitor that does not state its size");
+        assert!(place_of(&second, &monitors, "Notes · Margin").is_none(), "another program's window is never taken, whatever its title");
+        assert!(place_of(&second, &monitors, "Nothing · Margin").is_none());
+        assert!(place_of(&second, &monitors, "Lost · Margin").is_none(), "a window on no listed monitor");
+        assert!(place_of(&second, &json!("unknown request"), "Margin").is_none());
     }
 
     #[test]

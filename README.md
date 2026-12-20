@@ -226,6 +226,11 @@ other programs (class, title, workspace; Margin's own windows are never listed).
 chosen there is photographed once per question and sent with it. Nothing is captured while
 **None** is chosen, and nothing between questions.
 
+The choice follows the rule of the `screen` chip (section 7.6): while a window is chosen, the
+ask line carries the chip `+ window: <title>`, with the Workspace closed as well. The `×` of the
+chip switches the picture off, a click on the chip switches it on again, and the tab shows the
+same state. Another document starts with **None**; the choice is not remembered.
+
 | Step | Command run by the server |
 |------|---------------------------|
 | The chosen window, by its identifier | `grim -T <stableId> -` |
@@ -1179,7 +1184,7 @@ load it); its core:
 |------|-------------|------------|
 | `onDoc(doc)` | a document opens | |
 | `onFocus(block, source)` | the passage in focus changes (`click`, `gaze`, ...) | |
-| `onAsk(off, send)` | a question is sent (`send`), or the ask line is drawn | `{ extra: [{ name, text }] }`: text Claude is told with the question (3,000 characters per entry, 6 entries). Each entry is a chip in the ask line. |
+| `onAsk(off, send)` | a question is sent (`send`), or the ask line is drawn | `{ extra: [{ name, text }] }`: text Claude is told with the question (3,000 characters per entry, 6 entries). Each entry is a chip in the ask line. `{ chips: [{ key, label, title, on, set }] }`: a chip of its own; with `set(on)` the chip is a switch the plugin keeps (`share/plugins/window.js`). |
 | `onRun(cmd)` | the reader presses a command Claude suggested | `true` if handled |
 | `onCodeLink(link)` | Claude points at code | |
 | `onEvent(ev)` | the server sends an event for this document | |
@@ -1504,6 +1509,9 @@ whether two lines are equal.
   answers with the cookie and a redirect to an address without it. While the browser runs,
   the token is in its command line, readable by processes of the same user. Those can read
   the server's record file (mode 0600) as well.
+- `/margin` only names the window; the page is at `/`. `/margin` and `/margin/` redirect to
+  `/` with the rest of the query, so `/margin?doc=<path>` shows that document, with the token
+  in the address or with the cookie alone.
 - A web link of a document is handed to the default browser by `POST /api/external`. The
   route takes `http:` and `https:` addresses of at most 4,096 bytes without spaces or control
   characters, and starts the opener with the address as one argument. No shell reads it.
@@ -1511,6 +1519,22 @@ whether two lines are equal.
   windows. One window is photographed only after the reader chose it (section 1.5), once per
   question. Margin asks the compositor two questions (`j/clients`, `j/monitors`) and sends it
   no command.
+- `GET /api/sys/window?title=<document.title>` gives a page the place of its own window, from
+  the same two questions. It answers for a window of Margin with that title and for no other
+  program's window; of several, for the one focused last. It needs the token, as every route.
+  It answers 404 when no compositor answers or no window of Margin has that title.
+
+      GET /api/sys/window?title=Sample%3A%20a%20small%20network%20%C2%B7%20Margin
+      {"x":10,"y":50,"w":1900,"h":1020,"screen":{"w":1920,"h":1080,"mmW":344,"mmH":194}}
+
+  Answer of the stand-in compositor of the tests (`test/e2e/shell.test.js`). Where:
+
+  | Field | Meaning |
+  |-------|---------|
+  | `x`, `y` | top left corner of the window, in logical pixels from the top left corner of its monitor |
+  | `w`, `h` | size of the window, logical pixels |
+  | `screen.w`, `screen.h` | size of that monitor in logical pixels: its mode divided by its scale (3840 / 2 = 1920); exchanged when the monitor is turned by a quarter |
+  | `screen.mmW`, `screen.mmH` | size of that monitor in millimetres as the monitor states it; `null` when it states none |
 
 ## 9. Measurements
 
