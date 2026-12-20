@@ -713,6 +713,8 @@ test('a note of a coach turn is written after its passage without a scroll or a 
 
 test('the Machine tab lists what the coach did: when, after what, what it said or "nothing", and what the reader did with it', async () => {
 	await clean();
+	await lineClick(13); await type('\na = 1\nb = 2\nc = 3', 20);          // a pause on code with nothing wrong in it
+	await until(() => window.__margin.coach.C.last?.res === 'none', 'a turn that says nothing', 6000);
 	await lineClick(12); await key('Alt', 'h');
 	await until(() => !document.querySelector('.ed-hint').hidden, 'a hint');
 	await r.page.click('.ed-hint-x');
@@ -724,7 +726,8 @@ test('the Machine tab lists what the coach did: when, after what, what it said o
 	assert.ok(log.rows.length >= 2 && log.rows.length <= 20, `${log.rows.length} turns listed`);
 	assert.match(log.rows[0][0], /^\d\d:\d\d asked$/);
 	assert.deepEqual(log.rows[0].slice(1), ['01_mlp.py:12  Start from what this line must produce.', 'dismissed'], 'the newest first');
-	assert.ok(log.rows.some(r => / {2}nothing$/.test(r[1])), 'a turn that said nothing is listed as such');
+	assert.match(log.rows[1][0], /^\d\d:\d\d pause$/);
+	assert.deepEqual(log.rows[1].slice(1), ['01_mlp.py:16  nothing', ''], 'a turn that said nothing is listed as such');
 	await r.page.click('#side-tabs button:nth-child(1)');
 });
 
