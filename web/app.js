@@ -10,6 +10,7 @@
 import { DocView } from '/doc.js';
 import { mountScene, SCENE_STYLE } from '/scene.js';
 import { Pointer, POINTER_STYLE } from '/draw.js';
+import { initWalk } from '/walk.js';
 import { Voice } from '/voice.js';
 import { normalize as normFilter, nextChange } from '/lib/timefilter.js';
 import { Keys, readline, isTextField } from '/keys.js';
@@ -79,7 +80,8 @@ const view = new DocView($('doc'), {
 	onReady: () => {},
 });
 const pointer = new Pointer(view, { speak: text => voice.speak({ text }), avoid: () => gazeAvoid() });
-Object.assign(app, { view, voice, pointer, api, getJson, postJson, toast, status, store, ask, calm, focusDoc, refreshFocus: () => scheduleChip(), talking: () => talk.recording });
+const guide = initWalk(app);          // the row above the ask line: a walk in steps, the way back after a goto
+Object.assign(app, { view, voice, pointer, guide, api, getJson, postJson, toast, status, store, ask, calm, focusDoc, refreshFocus: () => scheduleChip(), talking: () => talk.recording });
 
 function gazeAvoid() {
 	const g = app.gaze; if (!g || Date.now() - g.t > 1500 || !g.inDoc) return [];
@@ -261,10 +263,31 @@ async function ask(question, o = {}) {
 	app.refreshExtras();
 }
 
+/**
+ * The tags that act on the Workspace or guide the reader through the document. They are not edits:
+ * nothing of them is written into the document or stored with it.
+ *
+ *   open, propose, hint   handed to the extensions (hook onOp; coach.js acts on them)
+ *   goto, step            the guide row above the ask line (walk.js)
+ *   none                  nothing is drawn; the turn's status says so
+ */
+const WORK_TAGS = ['open', 'propose', 'hint', 'goto', 'step', 'none'];
+function workOp(ev, turn) {
+	const a = ev.attrs || {}, block = view.block(a.block) ? a.block : turn.focusId;
+	if (ev.tag === 'none') { turn.none = a.why || ''; return; }
+	if (ev.tag === 'goto') { if (!guide.go(block, a.phrase)) return; }
+	else if (ev.tag === 'step') { if (!guide.step({ block, phrase: a.phrase || '', file: a.file || '', start: +a.start || 0, end: +a.end || +a.start || 0, title: a.title || '', text: ev.content.replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim() }, ev.turn)) return; }
+	turn.acted = (turn.acted || 0) + 1;
+	for (const x of app.extensions) x.onOp?.({ tag: ev.tag, attrs: { ...a, block }, content: ev.content, truncated: !!ev.truncated, turn: ev.turn, id: ev.id, block });
+}
+
 function onClaude(ev) {
 	const turn = app.turns.get(ev.turn); if (!turn) return;
 	if (ev.type === 'status') { status(ev.text === 'looking' ? `looking at ${ev.detail ? ev.detail.split('/').pop() : 'the document'} …` : ev.text === 'writing' ? 'writing …' : ev.text === 'thinking' ? 'thinking …' : 'asking …'); return; }
 	if (turn.origin) { for (const x of app.extensions) x.onTurn?.(ev, turn); return; }          // asked from a pane (o.origin): the pane shows the answer, the document is not written to
+	// A path outside the workspace: the server left the op out and says so. Nothing of it reaches the page.
+	if (ev.type === 'dropped') { turn.dropped = (turn.dropped || 0) + 1; return; }
+	if (WORK_TAGS.includes(ev.tag)) { if (ev.type === 'end') workOp(ev, turn); return; }
 	if (ev.type === 'start') {
 		const want = ev.attrs.after || ev.attrs.block;
 		const anchorId = view.block(want) ? want : turn.focusId;
@@ -295,7 +318,7 @@ function onClaude(ev) {
 function endTurn(id, r) {
 	const turn = app.turns.get(id); if (!turn) return;
 	for (const op of turn.ops.values()) if (op.handle && !turn.made.includes(op.edit.id) && !view.edits.get(op.edit.id)?.edit.content) op.handle.cancel();
-	if (r.ok && !turn.origin && !turn.made.length && r.stray && ![...turn.ops.values()].length) {      // Claude ignored the format: show its text as a note
+	if (r.ok && !turn.origin && !turn.made.length && r.stray && ![...turn.ops.values()].length && !turn.acted && !turn.dropped && turn.none == null) {      // Claude ignored the format: show its text as a note
 		const edit = { id: rid('e'), t: Date.now(), turn: id, tag: 'note', attrs: {}, anchor: view.anchorFor(turn.focusId), question: turn.question, content: r.stray };
 		if (view.apply(edit)) { turn.made.push(edit.id); postJson(`/api/doc/${app.doc.id}/edits`, edit).catch(() => {}); voice.speak({ html: r.stray }); }
 	}
@@ -303,7 +326,9 @@ function endTurn(id, r) {
 	turn.result = r; turn.ms = performance.now() - turn.t0;
 	app.turnsDone = (app.turnsDone || 0) + 1;
 	if (!r.ok) status(r.error === 'stopped' ? 'stopped' : `Claude: ${r.error || 'no answer'}`, 'bad');
-	else if (!turn.made.length && !pointer.busy && !turn.origin) status('No edit was made. Try asking more specifically.', 'bad');
+	else if (turn.dropped && !turn.made.length && !turn.acted) status(`Left out: ${turn.dropped === 1 ? 'a file' : turn.dropped + ' files'} outside the workspace.`, 'bad');
+	else if (turn.none != null && !turn.made.length && !turn.acted) status(`Nothing to add${turn.none ? ': ' + turn.none : '.'}`, '', 8000);
+	else if (!turn.made.length && !turn.acted && !pointer.busy && !turn.origin) status('No edit was made. Try asking more specifically.', 'bad');
 	else { status(''); if (turn.made.length) view.flash(turn.made[0]); }
 	refreshCounts();
 	app.lastTurn = id;
@@ -689,7 +714,7 @@ const keys = new Keys([
 	{ keys: ['Enter'], when: 'field', label: 'In the ask box: ask', at: '#ask-send' },
 	{ keys: ['Shift+Enter'], when: 'field', label: 'In the ask box: ask for a deeper answer', at: '#ask-deep' },
 	{ keys: ['Up'], when: 'field', label: 'In the ask box: earlier questions' },
-	{ keys: ['Esc'], when: 'reading', label: 'Leave a box; then stop the pointer, the answer, the voice', at: '#ask-stop' },
+	{ keys: ['Esc'], when: 'reading', label: 'Leave a box; then stop the pointer, the answer, a walk, the voice', at: '#ask-stop' },
 	{ keys: [], shown: 'hold Space', when: 'reading', label: 'Talk; release to ask (needs a speech key)' },
 	{ keys: ['Space', 'PageDown'], when: 'reading', label: 'Page down', repeat: true, run: () => pageBy(1), palette: false },
 	{ keys: ['Shift+Space', 'PageUp', 'b'], when: 'reading', label: 'Page up', repeat: true, run: () => pageBy(-1), palette: false },
@@ -712,6 +737,9 @@ const keys = new Keys([
 	{ keys: [']'], when: 'reading', label: 'Workspace: the next tab', run: () => stepPane(1) },
 	{ keys: ['Alt+Right'], when: 'always', label: 'Keys to the Workspace', at: '#one-strip.to-side', run: () => focusSide() },
 	{ keys: ['Alt+Left'], when: 'always', label: 'Keys back to the document', at: '#one-strip.to-doc', run: () => { front('doc'); focusDoc(); } },
+	{ keys: ['Alt+h'], shown: 'Alt+H', tip: 'Alt+H', when: 'always', label: 'Coach: a hint for the line of code you are on', at: '.ed-hintbtn', run: () => app.coach?.hint() },
+	{ keys: ['Right', 'Enter'], when: 'reading', label: 'In a walk: the next step', active: e => guide.open && !pointer.busy && !(e.key === 'Enter' && e.target.closest?.(PRESSED_BY_SPACE)), run: () => guide.next(), palette: false },
+	{ keys: ['Left'], when: 'reading', label: 'In a walk: the step before', active: () => guide.open && !pointer.busy, run: () => guide.prev(), palette: false },
 	{ keys: ['Alt+Shift+Left'], when: 'always', label: 'Divider: 5 % less for the document', repeat: true, run: () => nudgeSplit(-5), palette: false },
 	{ keys: ['Alt+Shift+Right'], when: 'always', label: 'Divider: 5 % more for the document', at: '#split', repeat: true, run: () => nudgeSplit(5), palette: false },
 	{ keys: [','], when: 'reading', label: 'Settings', doc: false, at: '#settings', run: () => openSettings() },
@@ -734,8 +762,10 @@ function onEscape(e) {
 	// In a box of the bar or the ask line, Esc only leaves the box; the next Esc is the one that stops things.
 	if (a?.matches('input, select') && a.closest('#bar, #edits-pop, #askbar')) { focusDoc(); return; }
 	if (!app.doc) return;
+	for (const x of app.extensions) if (x.onEscape?.(e)) return;          // a part of the Workspace that Esc closes (a hint in the strip)
 	if (pointer.busy) pointer.stop();
 	else if (!$('ask-stop').hidden) stop();
+	else if (guide.end()) { /* the walk is over: its outline and its row are gone */ }
 	else if (voice.playing) voice.stopSpeaking();
 	else if (a?.closest('#bar, #askbar, #one-strip')) focusDoc();
 }
@@ -1029,12 +1059,13 @@ function nudgeSplit(by) {
 
 function openSettings() {
 	$('set-model').value = app.settings.model; $('set-effort').value = app.settings.effort; $('set-scroll').value = app.settings.eyeScroll; $('set-gazedot').checked = !!app.settings.gazeDot;
+	$('set-coach').value = ['eager', 'off'].includes(app.settings.coach) ? app.settings.coach : 'calm';
 	$('settings-dlg').showModal();
 }
 /** closeSettings() - only "Done" (or Enter) saves; Esc and Cancel leave the settings as they were. */
 function closeSettings(save) {
 	if (save) {
-		Object.assign(app.settings, { model: $('set-model').value, effort: $('set-effort').value, eyeScroll: $('set-scroll').value, gazeDot: $('set-gazedot').checked });
+		Object.assign(app.settings, { model: $('set-model').value, effort: $('set-effort').value, eyeScroll: $('set-scroll').value, gazeDot: $('set-gazedot').checked, coach: $('set-coach').value });
 		store.set('settings', app.settings);
 		for (const x of app.extensions) x.onSettings?.(app.settings);
 	}

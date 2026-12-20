@@ -12,7 +12,9 @@
  *     run:    function(event); absent for keys handled elsewhere (Space, Esc),
  *     at:     CSS selector of the controls whose tooltip ends with this key,
  *     doc:    false if it also works with no document open,
- *     repeat: true if holding the key repeats it }
+ *     repeat: true if holding the key repeats it,
+ *     active: function(event): the key is taken only while this returns true (the keys of a walk);
+ *             a key may be in the table more than once, and the first row that applies takes it }
  *
  * No key uses Super: the compositor owns it.
  */
@@ -34,7 +36,7 @@ export function chord(e) {
 export class Keys {
 	constructor(table) {
 		this.table = table; this.map = new Map(); this.sheetEl = null;
-		for (const k of table) for (const c of k.keys) this.map.set(c, k);
+		for (const k of table) for (const c of k.keys) this.map.set(c, [...(this.map.get(c) || []), k]);
 	}
 
 	/**
@@ -45,8 +47,8 @@ export class Keys {
 	 */
 	take(e, when, hasDoc) {
 		if (e.metaKey) return false;
-		const k = this.map.get(chord(e));
-		if (!k || k.when !== when || !k.run || (k.doc !== false && !hasDoc)) return false;
+		const k = (this.map.get(chord(e)) || []).find(k => k.when === when && k.run && (!k.active || k.active(e)));
+		if (!k || (k.doc !== false && !hasDoc)) return false;
 		e.preventDefault();
 		if (!e.repeat || k.repeat) k.run(e);          // a held key does not flicker a toggle
 		return true;

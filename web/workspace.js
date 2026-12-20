@@ -12,7 +12,8 @@
  *                       row 2  flow steps › alternatives › files with unsaved text | status   28 px
  *                       bar    only when the file changed on disk under unsaved text
  *                       code   text area over a coloured layer
- *                       strip  notices and hints, one line high when empty (W.strip)
+ *                       strip  line 1: the passage this code belongs to, Hint, the coach's state (coach.js)
+ *                              line 2: a hint, while there is one; then the editor's notices (W.strip)
  *
  * The editor never loses text: what is typed is kept as a draft in the page's storage per document
  * and file until it is saved or discarded, and Claude is told the text on screen, not the file on disk.
@@ -20,6 +21,7 @@
 import { highlight } from './lib/hl.js';
 import { freeMargin } from './lib/place.js';
 import { cleanHtml, cleanSvg } from './doc.js';
+import { initCoach } from './coach.js';
 
 const LH = 18;                              // editor line height, px
 const DWELL_MS = 700;                       // focus must rest this long before the editor follows
@@ -31,6 +33,7 @@ export async function init(app) {
 	const $ = id => document.getElementById(id);
 	const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
 	const W = { work: null, docId: null, file: null, text: '', saved: '', mtime: 0, lang: 'text', link: null, mark: null, conflict: null, cache: new Map(), drafts: new Map(), flow: null, flowOver: false, commands: [], screen: false, term: null, termNext: -1, termQueue: [], termFocus: false, watching: false, fromPassage: false, outTail: '', maps: 0, sysTimer: 0, statTimer: 0, followTimer: 0, lastBlock: null, opens: 0, caretSeen: false, sideWas: false };
+	let coach = null;                          // the coach's side of the editor (coach.js); set at the end of init()
 	const chip = $('ws-chip');
 	const base = p => String(p || '').split('/').pop();
 	const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
@@ -44,7 +47,7 @@ export async function init(app) {
 		+ '<div class="ed-row2"><div class="ed-trail"><span class="ed-flow"></span><span class="ed-alts"></span><span class="ed-files"></span></div><span class="ed-status" role="status"></span><button class="ghost ed-try" hidden title="Add the code of the passage in focus to the scratch file">Try<span class="wide"> this code</span></button><button class="ghost ed-map" hidden title="Ask Claude once which code each passage refers to">Link<span class="wide"> to code</span></button><button class="ghost ed-ext" hidden title="Open at this line in your own editor"><span class="wide">Open in </span>editor</button></div>'
 		+ '<div class="ed-conflict" hidden role="alert"><span class="msg"></span><button class="chip ed-mine" title="Write your text over the file on disk">Keep mine (overwrite)</button><button class="chip ed-take" title="Drop your text and load the file as it is on disk">Take theirs (reload)</button><button class="chip ed-both" title="Show the text on disk under yours, read-only">Show both</button></div>'
 		+ '<div class="ed-body" data-empty="No code is linked to this passage. Type a path above, or press Link to code."><pre class="ed-gutter" aria-hidden="true"></pre><div class="ed-stack"><pre class="ed-hl" aria-hidden="true"></pre><div class="ed-marks" aria-hidden="true"></div><textarea class="ed-text" spellcheck="false" wrap="off" autocapitalize="off" autocomplete="off" aria-label="Code editor"></textarea></div></div>'
-		+ '<div class="ed-theirs" hidden><div class="cap">On disk now (read-only)</div><pre tabindex="0"></pre></div><div class="ed-strip" aria-live="polite"></div>';
+		+ '<div class="ed-theirs" hidden><div class="cap">On disk now (read-only)</div><pre tabindex="0"></pre></div><div class="ed-strip" aria-live="polite"><div class="ed-notes"></div></div>';
 	const q = s => code.querySelector(s);
 	const ta = q('.ed-text'), hl = q('.ed-hl'), gutter = q('.ed-gutter'), body = q('.ed-body'), marks = q('.ed-marks'), saveBtn = q('.ed-save'), reloadBtn = q('.ed-reload');
 	const dirty = () => W.file != null && W.text !== W.saved;
@@ -62,7 +65,7 @@ export async function init(app) {
 		saveBtn.disabled = !d; reloadBtn.hidden = q('.ed-dirty').hidden = !d; body.classList.toggle('empty', !W.file);
 		if (!d) disarm();
 		app.markPane('code', d || others.length > 0, 'Unsaved: ' + [...(d ? [W.file] : []), ...others].join(', '));
-		drawMark();
+		drawMark(); coach?.paint();
 	};
 	const queuePaint = () => { if (!paintQueued) { paintQueued = true; requestAnimationFrame(paint); } };
 	/** say() - progress and results at the right of row 2; @ms: clear it again after this long. */
@@ -72,7 +75,7 @@ export async function init(app) {
 	const reasonOf = l => l.guess ? `probably: ${l.why}` : l.source === 'claude' ? `Claude: ${l.why || 'referred to here'}` : l.why || 'referred to here';
 
 	// ---- the strip under the code: notices of the editor itself, and whatever another module adds
-	const stripEl = q('.ed-strip'); let stripN = 0;
+	const stripBox = q('.ed-strip'), stripEl = q('.ed-notes'); let stripN = 0;          // the coach's lines stand above the notices, in the same box (coach.js)
 	const strip = W.strip = {
 		/**
 		 * add() - put a line into the strip under the code.
@@ -91,7 +94,7 @@ export async function init(app) {
 			row.appendChild(el('span', 't', text));
 			for (const a of actions) { const b = el('button', 'chip', a.label); if (a.title) b.title = a.title; b.addEventListener('click', () => a.run?.(id)); row.appendChild(b); }
 			const x = el('button', 'ghost ed-note-x', '×'); x.title = 'Dismiss'; x.setAttribute('aria-label', 'Dismiss'); x.addEventListener('click', () => strip.remove(id)); row.appendChild(x);
-			stripEl.appendChild(row); stripEl.scrollTop = stripEl.scrollHeight;
+			stripEl.appendChild(row); stripBox.scrollTop = stripBox.scrollHeight;
 			if (ms) setTimeout(() => { if (row.isConnected) row.remove(); }, ms);
 			return id;
 		},
@@ -143,7 +146,7 @@ export async function init(app) {
 		queueMicrotask(() => { document.execCommand(cmd); back?.focus?.({ preventScroll: true }); });          // before the next key can arrive
 	};
 	ta.addEventListener('input', foreignUndo); q('.ed-open').addEventListener('input', foreignUndo);
-	ta.addEventListener('input', () => { const before = W.text; W.text = ta.value; moveMark(before); drawMark(); queuePaint(); clearTimeout(draftTimer); draftTimer = setTimeout(() => { keepDraft(); drawFiles(); }, DRAFT_MS); app.refreshExtras?.(); });
+	ta.addEventListener('input', () => { const before = W.text; W.text = ta.value; moveMark(before); coach?.input(before); drawMark(); queuePaint(); clearTimeout(draftTimer); draftTimer = setTimeout(() => { keepDraft(); drawFiles(); }, DRAFT_MS); app.refreshExtras?.(); });
 	ta.addEventListener('focus', () => { W.caretSeen = true; });
 	ta.addEventListener('keydown', e => {
 		if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 's') { e.preventDefault(); save(); return; }
@@ -184,7 +187,7 @@ export async function init(app) {
 		if (!r.ok) { strip.add({ id: 'save', kind: 'warn', text: `Not saved: ${j.error || 'HTTP ' + r.status}. Your text is kept.` }); return false; }
 		W.saved = text; W.mtime = j.mtime; setConflict(null); strip.remove('save'); strip.remove('draft');
 		if (W.text === text) dropDraft(file); else keepDraft();
-		drawFiles(); queuePaint(); say(`saved ${base(file)}`, 2500); app.refreshExtras?.();
+		drawFiles(); queuePaint(); say(`saved ${base(file)}`, 2500); app.refreshExtras?.(); coach?.saved();
 		return true;
 	}
 	// Discard asks once: the first press arms the button, the second within 4 s drops the text.
@@ -272,8 +275,21 @@ export async function init(app) {
 			strip.add({ id: 'draft', kind: 'notice', text: `Your unsaved text from ${clock(d.t || Date.now())} is back in ${base(f.path)}. It is not saved yet.` });
 			if (d.mtime && d.mtime !== f.mtime) setConflict({});          // the file moved on while the draft waited
 		}
-		app.refreshExtras?.();
+		app.refreshExtras?.(); coach?.file();
 		return true;
+	}
+	/**
+	 * newBuffer() - an empty, unsaved buffer for a file that is not on disk yet (a proposal for a new file).
+	 * Nothing is written: the file comes to be when the reader saves.
+	 */
+	function newBuffer(path) {
+		keepDraft(); W.opens++;
+		const d = W.drafts.get(path), ext = (/\.(\w+)$/.exec(path) || [])[1] || '';
+		const lang = { py: 'python', rs: 'rust', js: 'javascript', mjs: 'javascript', ts: 'javascript', go: 'go', c: 'c', h: 'c', cpp: 'c', sh: 'shell', json: 'json', md: 'markdown' }[ext] || 'text';
+		Object.assign(W, { file: path, text: d ? d.text : '', saved: '', mtime: 0, lang, link: null, mark: null, caretSeen: false, seen: null });
+		ta.value = W.text; q('.ed-open').value = path; showEnd(); setConflict(null); setWhy('a new file: not on disk until you save');
+		for (const r of [...stripEl.children]) { if (r.dataset.kind === 'notice' || r.dataset.id === 'save' || r.dataset.id === 'open') r.remove(); else if (r.dataset.file) r.hidden = r.dataset.file !== path; }
+		drawFiles(); paint(); body.scrollTop = 0; app.refreshExtras?.(); coach?.file();
 	}
 
 	// ---- the marked lines: they stay on their code while the reader types
@@ -301,14 +317,15 @@ export async function init(app) {
 	/**
 	 * moveMark() - keep the mark on its lines after an edit.
 	 * @before: the text before the edit.
+	 * @m: the range to move, {start, end, anchor}: the mark, or a range of the coach's (a hinted line, the lines of a proposal).
 	 *
 	 * By position first: lines added or removed above the mark shift it; inside it, they stretch or shrink
 	 * it. Then by text: the first line is looked for where the count puts it, and no further away than the
 	 * edit can have moved it (a line typed in front of it and split off with Enter moves it down by one).
 	 * A first line the reader has changed is not found by text; the position holds.
 	 */
-	function moveMark(before) {
-		const m = W.mark; if (!m) return;
+	function moveMark(before, m = W.mark) {
+		if (!m) return;
 		const now = W.text, lines = now.split('\n'), d = lines.length - before.split('\n').length, s0 = m.start, len = m.end - m.start;
 		if (d) {
 			let i = 0; const n = Math.min(before.length, now.length); while (i < n && before.charCodeAt(i) === now.charCodeAt(i)) i++;          // where the edit begins
@@ -500,7 +517,7 @@ export async function init(app) {
 		x.write(b64(r.replay)); W.termNext = r.end;
 		for (const ev of W.termQueue.splice(0)) termData(ev);
 		// Enter starts a command: read its output for failures. Any other key means the reader is typing.
-		x.onData(d => { if (/[\r\n]/.test(d)) { W.watching = true; W.outTail = ''; W.failedFromPassage = W.fromPassage; W.fromPassage = false; failBar(false); } else W.watching = false; send(d); });
+		x.onData(d => { if (/[\r\n]/.test(d)) { W.watching = true; W.outTail = ''; W.failedFromPassage = W.fromPassage; W.fromPassage = false; failBar(false); } else W.watching = false; coach?.term(/[\r\n]/.test(d) ? 'enter' : 'key'); send(d); });
 		x.onResize(({ cols, rows }) => app.postJson(`/api/doc/${W.docId}/term/size`, { cols, rows }).catch(() => {}));
 		if (W.termFocus) { W.termFocus = false; x.focus(); }
 		app.refreshExtras?.();
@@ -523,7 +540,7 @@ export async function init(app) {
 	const FAILED = /Traceback \(most recent call last\)|\berror(\[E\d+\])?:|\bError:|command not found|No such file or directory|Permission denied|Segmentation fault|CUDA out of memory|out of memory|Killed\b|FAILED\b|panicked at/;
 	function watchOutput(bytes) {
 		W.outTail = (W.outTail + new TextDecoder().decode(bytes).replace(/\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07/g, '')).slice(-2000);
-		if (FAILED.test(W.outTail)) failBar(true);
+		if (FAILED.test(W.outTail)) { failBar(true); coach?.term('fail'); }
 	}
 	const failBar = on => { termEl.querySelector('.term-bar').hidden = !on; };
 	termEl.querySelector('.term-x').addEventListener('click', () => { W.watching = false; failBar(false); });          // output that follows (the prompt drawn again) does not bring the bar back
@@ -610,7 +627,7 @@ export async function init(app) {
 		} else { note.textContent = ''; hostsBox.textContent = ''; }
 	}
 
-	app.addPane({ id: 'code', title: 'Code', pad: false, mount: h => h.appendChild(code), focus: () => ta.focus({ preventScroll: true }),
+	const codePane = app.addPane({ id: 'code', title: 'Code', pad: false, mount: h => h.appendChild(code), focus: () => ta.focus({ preventScroll: true }),
 		onShow: () => { queuePaint(); if (!W.file) openFirst(); else checkDisk(); clearInterval(W.statTimer); W.statTimer = setInterval(watchDisk, STAT_MS); app.refreshExtras?.(); }, onHide: () => clearInterval(W.statTimer) });
 	app.addPane({ id: 'term', title: 'Terminal', pad: false, mount: h => h.appendChild(termEl), focus: () => openTerm(true),
 		onShow: how => openTerm(how.click || how.focus).catch(e => app.toast(`Terminal: ${e.message}`, 5000)) });
@@ -709,6 +726,7 @@ export async function init(app) {
 		Object.assign(W, { work: d.work || null, docId: d.id, file: null, text: '', saved: '', mtime: 0, link: null, mark: null, offer: null, conflict: null, focusLinks: [], cache: new Map(), lastBlock: null, flowOver: false, screen: false, flow: d.work?.bundle?.flow || null, commands: d.work?.commands || [] });
 		ta.value = ''; hl.textContent = ''; gutter.textContent = ''; gutter.dataset.n = ''; q('.ed-open').value = '';
 		setWhy(''); say(''); setConflict(null); strip.clear(); drawAlts([]); hidePop(); loadDrafts(); drawFiles(); paint();
+		coach?.doc(d);
 		const w = W.work;
 		chip.hidden = !w; if (!w) { drawFlow(); return; }
 		drawChip(); drawFlow(); drawCommands(); showTry();
@@ -718,20 +736,24 @@ export async function init(app) {
 		if (W.drafts.size) app.markPane('code', true, 'Unsaved: ' + [...W.drafts.keys()].join(', '));
 		app.view.win?.addEventListener('mousedown', hidePop);          // a click in the document closes the popover too
 		const choice = sideChoice(), spec = w.mode === 'project' && w.kind === 'spec';
-		// A specification that names a project: open the code beside it, as a reader would next, unless the
-		// reader closed the pane for this document or the window shows one pane at a time. A pane the reader
-		// opened for this document comes back; one the reader closed stays closed. The passages are linked
-		// when that was never done or the project has moved on since.
+		// A document to work along with: a specification or a lesson that names a project, or any document whose
+		// project is a folder of the files it names (a course). The code opens beside it, as a reader would next,
+		// unless the reader closed the pane for this document or the window shows one pane at a time. A pane the
+		// reader opened for this document comes back; one the reader closed stays closed. The keyboard stays in
+		// the document. The passages are linked when that was never done or the project has moved on since.
+		const along = w.mode === 'project' && (w.kind === 'spec' || w.kind === 'learning' || w.project?.git === false);
 		let fresh = false;                                // a pane shown just now loads its content itself (onShow)
 		if (again) { /* the same document: the pane stays as it is */ }
 		else if (choice === false) { if (app.sideOpen) quietly(() => app.setSide(false)); }
-		else if (spec && (choice === true || roomy())) { quietly(() => app.showPane('code')); fresh = true; }
+		else if (along && (choice === true || roomy())) { quietly(() => app.showPane('code')); fresh = true; }
 		else if (choice === true && !app.sideOpen) { quietly(() => app.showPane(app.pane || app.store.get('pane', 'code'))); fresh = true; }
 		if (!fresh && app.sideOpen) { if (app.pane === 'code') openFirst(); else if (app.pane === 'term') openTerm().catch(() => {}); }
 		if (spec && (!w.map || w.map.head !== w.project.head)) requestMap(false);
 		W.sideWas = !!app.sideOpen;
 		app.refreshExtras?.();
 	}
+	coach = initCoach(app, { W, ta, body, gutter, marks, stripBox, strip, code, q, el, LH, base, dirty, insert, openFile, newBuffer, showLink, goLine, moveMark, codePane, sysEl, quietly, termText: () => W.term?.text() || '' });
+	app.extensions.push(coach.ext);
 	return {
 		onDoc(d) { keepDraft(); setUp(d); },
 		onEvent(ev) {

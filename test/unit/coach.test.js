@@ -6,7 +6,7 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { CoachPolicy, DEFAULTS, EAGER, configFor, Attention, ATTENTION, gazeSide, sideOf, placeOf, lineDiff, changeSince, codeWindow, planProposal, applyPlan } from '../../web/lib/coach.js';
+import { CoachPolicy, DEFAULTS, EAGER, PAGE, configFor, Attention, ATTENTION, gazeSide, sideOf, placeOf, lineDiff, changeSince, codeWindow, planProposal, applyPlan } from '../../web/lib/coach.js';
 
 let checks = 0;
 const ok = (what, got, want) => { assert.deepEqual(got, want, what); checks++; };
@@ -108,15 +108,16 @@ test('the defaults are the numbers of the research', () => {
 });
 
 test('settings: calm is the defaults; eager waits 8 s with gaps of 30 s and 10 s and budgets up to the server\'s ceiling; neither plans what the server would refuse', () => {
-	assert.deepEqual(configFor('calm'), DEFAULTS);
+	assert.deepEqual(configFor('calm'), { ...DEFAULTS, ...PAGE });
+	assert.deepEqual([PAGE.passageMs, PAGE.followGapMs, PAGE.followHoldMs, PAGE.hintMs, PAGE.acceptMs, PAGE.backMs, PAGE.notesPerHour], [2000, 10000, 20000, 120000, 60000, 30000, 2]);
 	const e = configFor('eager', { maxPerHour: 20, minGapSeconds: 15 });
 	assert.deepEqual([e.pauseMs, e.minGapMs, e.minGapFailMs, e.maxPerHour, e.maxFailPerHour, e.maxShownPerHour, e.shownGapMs], [8000, 30000, 15000, 20, 20, 20, 30000], 'the failure gap is the server\'s 15 s, not 10');
 	assert.equal(configFor('eager', { maxPerHour: 20, minGapSeconds: 0 }).minGapFailMs, EAGER.minGapFailMs);
 	const c = configFor('calm', { maxPerHour: 5, minGapSeconds: 120 });
 	assert.deepEqual([c.maxPerHour, c.maxFailPerHour, c.minGapMs, c.minGapFailMs], [5, 5, 120000, 120000], 'a lower ceiling and a longer gap of the server are taken over');
 	// config.json: only numbers of known names are taken
-	const t = configFor('calm', { maxPerHour: 60 }, { pauseMs: 700, typingMs: 300, nonsense: 1, minGapMs: 'soon', caps: false });
-	assert.deepEqual([t.pauseMs, t.typingMs, t.minGapMs, t.caps, 'nonsense' in t], [700, 300, 90000, false, false]);
+	const t = configFor('calm', { maxPerHour: 60 }, { pauseMs: 700, typingMs: 300, nonsense: 1, minGapMs: 'soon', caps: false, passageMs: 150 });
+	assert.deepEqual([t.pauseMs, t.typingMs, t.minGapMs, t.caps, 'nonsense' in t, t.passageMs], [700, 300, 90000, false, false, 150]);
 	// eager reaches a pause turn sooner, and both make one after enough change
 	const P = new CoachPolicy(e), last = typeLines(P, 0, 4);
 	assert.deepEqual([P.due(last + 7 * S), P.due(last + 8 * S)], [{ no: 'nothing to say about' }, { event: 'pause' }]);
@@ -137,7 +138,8 @@ test('the page counts changed lines itself; the Hint key is outside every budget
 	assert.equal(P.due(60 * S).no, 'quiet', 'the Quiet the reader chose is still on');
 	P.snooze(60 * S, 0); assert.equal(P.quiet(61 * S), 0);
 	// the server refused a turn: nothing is asked before its wait is over
-	const Q = new CoachPolicy(); typeLines(Q, 0, 4); Q.defer(40 * S, 15 * S);
+	const Q = new CoachPolicy(); typeLines(Q, 0, 4); Q.request(40 * S, 'pause'); Q.refused(); Q.defer(40 * S, 15 * S);
+	assert.deepEqual([Q.reqs.length, Math.round(Q.changed), Q.inFlight], [0, 4, null], 'the refused request is not counted and the change still stands');
 	assert.deepEqual([Q.due(50 * S), Q.due(56 * S)], [{ no: 'the server said wait' }, { event: 'pause' }]);
 });
 

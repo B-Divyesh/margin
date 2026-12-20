@@ -38,6 +38,18 @@ export const DEFAULTS = {
 /** What "eager" changes. Its budgets are the server's ceiling (configFor()). */
 export const EAGER = { pauseMs: 8000, minGapMs: 30000, minGapFailMs: 10000, shownGapMs: 30000 };
 
+/** The page's own waits (web/coach.js, web/walk.js): what is local, and how long a hint and a link stay. */
+export const PAGE = {
+	passageMs: 2000,           // the caret rests this long before the passage of its code is looked up (no Claude call)
+	followGapMs: 10000,        // the document follows the code at most once in this time
+	followHoldMs: 20000,       // and not at all this long after the reader scrolled the document by hand
+	hintMs: 120000,            // a hint nobody touched goes after this long: ignored
+	acceptMs: 60000,           // the hinted line edited within this time: accepted
+	linkMs: 120000,            // a goto shown as a link is offered this long
+	backMs: 30000,             // the way back after a goto is offered this long
+	notesPerHour: 2,           // notes a coach turn may put into the document, in any 60 minutes
+};
+
 /**
  * configFor() - the numbers of one coach setting.
  * @mode: 'calm' (the defaults) or 'eager'.
@@ -53,7 +65,8 @@ export function configFor(mode, server = {}, over = {}) {
 	if (mode === 'eager') c.maxPerHour = c.maxFailPerHour = c.maxShownPerHour = ceil;
 	else { c.maxPerHour = Math.min(c.maxPerHour, ceil); c.maxFailPerHour = Math.min(c.maxFailPerHour, ceil); }
 	c.minGapMs = Math.max(c.minGapMs, gap); c.minGapFailMs = Math.max(c.minGapFailMs, gap);
-	for (const [k, v] of Object.entries(over || {})) if (k in DEFAULTS && typeof v === typeof DEFAULTS[k]) c[k] = v;
+	Object.assign(c, PAGE);
+	for (const [k, v] of Object.entries(over || {})) if (k in c && typeof v === typeof c[k]) c[k] = v;
 	return c;
 }
 
@@ -115,12 +128,14 @@ export class CoachPolicy {
 		const later = out.filter(x => x > t);
 		return later.length ? Math.max(Math.min(...later), this.lastReq + c.minGapFailMs) : Infinity;
 	}
-	request(t, event) { this.lastReq = t; this.reqs.push({ t, event }); this.inFlight = { t, event }; if (event === 'fail') this.fail = null; this.save = null; this.changed = 0; }
+	request(t, event) { this.undo = { lastReq: this.lastReq, changed: this.changed, fail: this.fail, save: this.save }; this.lastReq = t; this.reqs.push({ t, event }); this.inFlight = { t, event }; if (event === 'fail') this.fail = null; this.save = null; this.changed = 0; }
 	/**
 	 * asked() - the reader pressed Hint: a turn outside every budget. It ends the silence after
 	 * dismissals and takes the back-off back, as a question does; a Quiet the reader chose stays.
 	 */
 	asked(t) { this.lastInput = t; this.gapMul = 1; this.pauseMul = 1; this.quietUntil = -1e12; this.inFlight = { t, event: 'asked' }; this.held = null; this.changed = 0; }
+	/** refused() - the server did not start the turn requested last: it is not counted, and what led to it still stands. */
+	refused() { if (!this.undo || !this.inFlight) return; Object.assign(this, this.undo); this.undo = null; this.reqs.pop(); this.inFlight = null; }
 	/** defer() - the server refused a turn for @ms: nothing is asked before that. */
 	defer(t, ms) { this.deferUntil = t + ms; }
 	/**

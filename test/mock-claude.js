@@ -92,7 +92,11 @@ function reply(text) {
 		if (q.includes('terminal')) return { text: `<open tab="term"/>` };
 		return { text: file ? `<open tab="code" file="${file}" line="3" end="6"/>` : `<open tab="code"/>` };
 	}
+	if (q.includes('propose') && /replace=(\d+(-\d+)?)/.test(question)) return { text: `<propose file="${file}" replace="${/replace=(\d+(-\d+)?)/.exec(question)[1]}" label="one step a line">    acts = [x]\n    for w in weights:\n        z = acts[-1] @ w\n        acts.append(np.tanh(z))\n</propose>` };
+	if (q.includes('propose') && q.includes('long')) return { text: `<propose file="${file}" at="end" label="a long one">${'more = 1\n'.repeat(80)}</propose>`, delay: 40 };
+	if (q.includes('propose') && q.includes('new')) return { text: `<propose file="03_new.py" at="new" label="a new file">import numpy as np\n</propose>` };
 	if (q.includes('propose') || q.includes('starter')) return { text: `<propose file="${file || 'starter.py'}" at="end" label="starter for total()">def total(a, b):\n    if a < b and b > 0:\n        return "</note> and <hint> stay as typed"\n    return a + b\n</propose>` };
+	if (q.includes('hint') && q.includes('level 2')) return { text: `<hint file="${file}" line="${/line (\d+)/.exec(question)?.[1] || 3}" level="2" block="${id}">The passage defines the product by rows: the left side must have as many columns as the right side has rows.</hint>` };
 	if (q.includes('hint')) return { text: `<hint file="${file}" line="3" level="1" block="${id}">Compare this line with the passage.</hint>` };
 	if (q.includes('goto')) return { text: `<goto block="${near[0] || id}">\n<note after="${id}"><p>The passage is in view.</p></note>` };
 	if (q.includes('walk')) return { text: `<step block="${near[0] || id}" file="${file}" start="1" end="2" title="Mock walk">First, the inputs.</step>\n<step block="${id}" file="${file}" start="3" end="4">Then the sum.</step>\n<step block="${id}">Last, the result.</step>` };

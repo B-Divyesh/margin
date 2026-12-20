@@ -101,6 +101,9 @@ li>.mg-note,dd>.mg-note{margin:8px 0 6px}
 .mg-tick:hover{background:var(--mg-bg)}
 [data-mg]{scroll-margin-top:90px}
 .mg-flash{animation:mg-flash 1.6s ease-out 1}
+.mg-step{outline:2px solid var(--mg-accent);outline-offset:5px;border-radius:2px}
+.mg-at{outline:1px dashed var(--mg-accent);outline-offset:5px;border-radius:2px}
+.mg-phrase{background:color-mix(in srgb,var(--mg-accent) 24%,transparent);border-radius:2px}
 @keyframes mg-blink{50%{opacity:0}}
 @keyframes mg-flash{0%{box-shadow:0 0 0 3px var(--mg-accent)}100%{box-shadow:0 0 0 3px transparent}}
 @media (prefers-reduced-motion:reduce){.mg-live::after,.mg-flash{animation:none}#mg-focus{transition:none}}
@@ -618,7 +621,7 @@ export class DocView {
 			el = d.createElement('aside'); el.className = 'mg mg-note mg-live' + (tag === 'ask' ? ' mg-ask' : '');
 			body = d.createElement('div');
 		} else if (tag === 'rewrite') {
-			el = where.block.el.cloneNode(false); el.removeAttribute('data-mg'); el.removeAttribute('id'); el.classList.remove('mg-replaced', 'mg-orig', 'mg-flash'); el.classList.add('mg', 'mg-rewrite');
+			el = where.block.el.cloneNode(false); el.removeAttribute('data-mg'); el.removeAttribute('id'); el.classList.remove('mg-replaced', 'mg-orig', 'mg-flash', 'mg-step', 'mg-at'); el.classList.add('mg', 'mg-rewrite');
 			body = d.createElement('span');
 		} else if (tag === 'draw' || tag === 'scene') {
 			el = d.createElement(tag === 'draw' ? 'figure' : 'div'); el.className = `mg mg-${tag}`;
@@ -734,6 +737,25 @@ export class DocView {
 	}
 
 	flash(editId) { const el = this.edits.get(editId)?.el; if (el) { el.classList.remove('mg-flash'); void el.offsetWidth; el.classList.add('mg-flash'); } }
+	/** flashBlock() - flash a passage of the document itself: a goto or the step of a walk arrived there. */
+	flashBlock(id) { const b = this.byId.get(id), el = b && this.#visibleEl(b); if (el) { el.classList.remove('mg-flash'); void el.offsetWidth; el.classList.add('mg-flash'); } }
+	/**
+	 * markBlock() - outline the passage a walk stands at ('step') or the code being typed belongs to ('at').
+	 * @kind: 'step' or 'at'; each marks one passage at a time.
+	 * @id: the block; null takes the mark of that kind away.
+	 * @phrase: words of the passage to pick out.
+	 *
+	 * Return: true if the block is there. The outline takes no room: the text does not move.
+	 */
+	markBlock(kind, id, phrase) {
+		const old = (this.marked ||= {})[kind];
+		if (old) { old.el.classList.remove('mg-' + kind); if (old.span?.isConnected) { const p = old.span.parentNode; old.span.replaceWith(...old.span.childNodes); p.normalize(); } this.marked[kind] = null; }
+		const b = id != null && this.byId.get(id); if (!b) return false;
+		const el = this.#visibleEl(b), span = phrase ? this.#wrapPhrase(el, phrase) : null;
+		el.classList.add('mg-' + kind); if (span) span.className = 'mg-phrase';
+		this.marked[kind] = { el, span };
+		return true;
+	}
 
 	/**
 	 * remove() - take an edit out of the document.
