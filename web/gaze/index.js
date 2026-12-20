@@ -214,6 +214,7 @@ export async function init(app) {
 	 */
 	function onPress(e, ox = 0, oy = 0, control = false) {
 		if (G.state !== 'on' || G.calibrating || !G.gaze?.ready || !e.isTrusted || e.button > 0) return;
+		if (e.target.closest?.('#calib, #gaze-rec')) return;                       // the result screens of the calibration and of a test recording: the eyes are on the text there, not on the button
 		if (control && !e.target.closest?.('button, a, input, select, textarea, summary, label, [role=tab], [role=button]')) return;
 		const t = e.timeStamp || performance.now(), s = toScreen(G.geo, e.clientX + ox, e.clientY + oy);
 		const r = G.gaze.anchor(G.ring.filter(q => q.t >= t - LEARN.fromMs && q.t <= t - LEARN.toMs), s.x, s.y, Date.now());
