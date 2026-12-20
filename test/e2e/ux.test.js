@@ -714,6 +714,9 @@ test('the Workspace goes beside the document when wide, under it when narrow and
 			assert.equal(s.orient, 'horizontal');
 		}
 		if (dock === 'one') assert.ok((s.doc === null) !== (s.side === null) && s.split === null, `${at}: one of the two shows`);
+		// a message at the top of the window stands under the bar, and under the strip where there is one: it lies over neither's edge
+		const under = await r.ev(() => { window.__margin.toast('The edit was removed.', 300); const b = id => document.getElementById(id).getBoundingClientRect(); return [Math.round(b('toast').top - Math.max(b('bar').bottom, b('one-strip').bottom)), !!b('one-strip').height]; });
+		assert.deepEqual(under, [10, dock === 'one'], `${at}: the message is 10 px under the top rows`);
 		if (s.doc) {
 			assert.ok(s.inputCh >= 12, `${at}: the ask box holds 12 characters (${s.inputCh?.toFixed(1)})`);
 			assert.ok(s.chips.some(c => /^\+ scratch\.\w+ \d+-\d+$/.test(c)), `${at}: the ask line says that the editor's lines go with a question (${s.chips})`);

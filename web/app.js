@@ -49,6 +49,9 @@ let toastTimer = 0;
  */
 export function toast(text, ms = 3200, action = null) {
 	const t = $('toast'); t.textContent = text;
+	// Under the rows at the top of the window, whatever they are: the bar, and the strip that names the hidden part when
+	// one part shows at a time. At a fixed height the message lay over the strip's lower edge.
+	t.style.top = `${Math.round(Math.max(...['bar', 'one-strip'].map(id => $(id).getBoundingClientRect().bottom))) + 10}px`;
 	if (action) { const b = document.createElement('button'); b.type = 'button'; b.textContent = action.label; b.addEventListener('click', () => { t.classList.remove('on', 'act'); action.run(); }); t.append(' ', b); }
 	t.classList.toggle('act', !!action); t.classList.add('on');
 	clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove('on', 'act'), ms);

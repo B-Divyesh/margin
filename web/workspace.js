@@ -482,6 +482,7 @@ export async function init(app) {
 		const [{ Terminal }, { FitAddon }] = await Promise.all([import('/vendor/xterm.mjs'), import('/vendor/xterm-fit.mjs')]);
 		const dark = matchMedia('(prefers-color-scheme: dark)').matches;
 		const x = new Terminal({ fontSize: 13, fontFamily: getComputedStyle(document.documentElement).getPropertyValue('--mono') || 'monospace', cursorBlink: false, scrollback: 3000, theme: dark ? { background: '#16151a' } : { background: '#ffffff', foreground: '#1b1b1f', cursor: '#1b1b1f', selectionBackground: '#d9c6ec' } });
+		host.style.background = dark ? '#16151a' : '#ffffff';       // the box's padding in the terminal's colour, not the pane's
 		const fit = new FitAddon(); x.loadAddon(fit); x.open(host); fit.fit();
 		// Keys that move between the parts of the window pass through: Alt+Left, Alt+Right, F6, Ctrl+Shift+letter
 		// (Ctrl+Shift+C copies the selection on the way). Every other key, readline's included, goes to the shell.

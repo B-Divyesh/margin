@@ -679,6 +679,16 @@ test('at the pane sizes the three dock layouts give, and in the narrowest pane b
 		assert.deepEqual([f.dock, f.pane], [dock, pane], `${at}: the Workspace is ${dock === 'right' ? 'beside the document' : dock === 'bottom' ? 'under the document' : 'in the place of the document'}, ${pane} px wide`);
 		if (dock === 'one') assert.equal(f.front, 'side');
 		assert.equal(await W(() => { const t = document.querySelector('#side-tabs [aria-selected="true"]').getBoundingClientRect(), s = document.getElementById('side').getBoundingClientRect(); return t.left >= s.left && t.right <= s.right; }), true, `${at}: the tab that is shown is in view`);
+		// the row of tabs (the reader's plugins add two: five in all): the last one keeps clear of the pane's edge and the row does not
+		// scroll. Where five do not fit, in the narrowest pane, the tabs not shown are shortened; the one shown is whole.
+		const tabs = await W(() => { const s = document.getElementById('side-tabs'), sr = s.getBoundingClientRect(), bs = [...s.querySelectorAll('button')].filter(b => b.getBoundingClientRect().width > 0);
+			return { names: bs.map(b => b.textContent), free: Math.round(sr.right - bs[bs.length - 1].getBoundingClientRect().right), short: bs.filter(b => b.scrollWidth > b.clientWidth).map(b => b.textContent), scrolls: s.scrollWidth > s.clientWidth,
+				shown: s.querySelector('[aria-selected="true"]').textContent, least: Math.round(Math.min(...bs.map(b => b.getBoundingClientRect().width))) }; });
+		t.diagnostic(`${at}: tabs ${tabs.names.join(', ')}; ${tabs.free} px free after the last; shortened: ${tabs.short.join(', ') || 'none'}; narrowest ${tabs.least} px`);
+		assert.deepEqual([tabs.names, tabs.shown], [['Code', 'Terminal', 'Machine', 'Blender', 'Notes'], 'Code']);
+		assert.deepEqual([tabs.scrolls, tabs.free >= 4], [false, true], `${at}: ${tabs.free} px between the last tab and the edge of the pane`);
+		if (narrow) assert.ok(!tabs.short.includes('Code') && tabs.least >= 30, `${at}: shortened ${tabs.short}, narrowest ${tabs.least} px`);
+		else assert.deepEqual(tabs.short, [], `${at}: every tab is whole`);
 		assert.deepEqual([f.out, f.save, f.page, f.rows], [[], true, true, [30, 28]], `Code tab at ${at}: ${f.out.join('; ')}`);
 		if (pane < 700) assert.equal(await W(() => document.querySelector('.ed-body').scrollWidth > document.querySelector('.ed-body').clientWidth), true, `${at}: the long line (about 800 px) scrolls inside the code, not the pane`);
 		await shot(`code-${w}x${h}-${pane}`);
