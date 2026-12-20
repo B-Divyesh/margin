@@ -1162,3 +1162,49 @@ test('a document opened while the files of the one before are still on their way
 	assert.deepEqual(r3.errors, []);
 	await page.close();
 });
+
+test('with every question Claude is told whether the Workspace is open, which tab it shows and which file; a part left out does not make it "closed"', async () => {
+	// a window of its own on a lesson of its own: nothing here depends on what the tests above left open
+	fs.mkdirSync(path.join(dir, 'reading'), { recursive: true });
+	const file = path.join(dir, 'reading/state.md');
+	fs.writeFileSync(file, '# Sums\n\nA sum adds its terms one after the other.\n\n```python\nprint(sum([1, 2, 3]))\n```\n');
+	const s = await Reader.open(browser, server, file), page = s.page;
+	/** asked() - ask @q; what the page sent as `pane`, whether a work part went with it, and the line Claude got (root and file names left out). */
+	const asked = async q => {
+		const n = turns().length, before = await s.turnsDone();
+		const sent = page.waitForRequest(req => req.method() === 'POST' && /\/api\/doc\/[^/]+\/ask$/.test(new URL(req.url()).pathname), { timeout: 5000 });
+		await page.click('#ask-input'); await page.keyboard.type(q, { delay: 2 }); await page.keyboard.press('Enter');
+		const body = JSON.parse((await sent).postData());
+		await page.waitForFunction(n => (window.__margin.turnsDone || 0) > n, { timeout: 30e3 }, before);
+		return { pane: body.pane, work: 'work' in body, line: /<workspace-state [^>]*\/>/.exec(turns().slice(n).pop().turn)[0].replace(/ (root|files)="[^"]*"/g, '') };
+	};
+	const tabOf = id => page.click(`#side-tabs button[data-id="${id}"]`);
+	try {
+		await s.click('p');
+		if (!(await s.ev(() => window.__margin.sideOpen))) await page.click('#side-toggle');
+		await tabOf('code');
+		await page.waitForFunction(() => /^scratch\.\w+$/.test(window.__margin.extensions.find(e => e.workspace).workspace.file) && !!document.querySelector('#ask-extras .ask-x[data-key="editor"]'), { timeout: 5000 });
+		const name = await s.ev(() => window.__margin.extensions.find(e => e.workspace).workspace.file);          // the scratch file of a document outside any project
+		assert.deepEqual(await asked('where am I'), { pane: { open: true, tab: 'code', file: name }, work: true, line: `<workspace-state kind="scratch" pane="open" tab="code" file="${name}"/>` });
+		// the terminal and the Machine tab: the tab is named; the file is the one the editor holds
+		await tabOf('term');
+		await page.waitForFunction(() => !!document.querySelector('#ask-extras .ask-x[data-key="terminal"]'), { timeout: 6000 });
+		assert.deepEqual(await asked('and here'), { pane: { open: true, tab: 'term', file: name }, work: true, line: `<workspace-state kind="scratch" pane="open" tab="term" file="${name}"/>` });
+		await tabOf('sys');
+		assert.equal((await asked('and on this tab')).line, `<workspace-state kind="scratch" pane="open" tab="sys" file="${name}"/>`);
+		// a tab of a plugin is none of the three the server knows: no tab is named
+		await tabOf('notes');
+		assert.deepEqual((await asked('and on a tab of my own')).pane, { open: true, file: name });
+		// the reader leaves the editor's lines and the terminal's out of a question: no work part is sent, and the pane is still open.
+		// Before the page said so, the server took a question without a work part for one asked with the pane closed.
+		await tabOf('code');
+		await page.waitForFunction(() => document.querySelectorAll('#ask-extras .ask-x[data-key="editor"] .x, #ask-extras .ask-x[data-key="terminal"] .x').length === 2, { timeout: 4000 });
+		await page.click('#ask-extras .ask-x[data-key="editor"] .x'); await page.click('#ask-extras .ask-x[data-key="terminal"] .x');
+		assert.deepEqual(await asked('with nothing attached'), { pane: { open: true, tab: 'code', file: name }, work: false, line: `<workspace-state kind="scratch" pane="open" tab="code" file="${name}"/>` });
+		// closed: said as closed, with the tab and the file it would show
+		await page.click('#side-toggle');
+		assert.equal(await s.ev(() => window.__margin.sideOpen), false);
+		assert.deepEqual(await asked('and with the pane closed'), { pane: { open: false, tab: 'code', file: name }, work: false, line: `<workspace-state kind="scratch" pane="closed" tab="code" file="${name}"/>` });
+		assert.deepEqual(s.errors, []);
+	} finally { await page.close(); }
+});

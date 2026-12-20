@@ -750,8 +750,13 @@ export async function init(app) {
 		 * @off: keys the reader left out of this question ('editor', 'terminal').
 		 */
 		onAsk(off = new Set()) {
-			if (!W.work) return null;
-			const out = {}, chips = [], work = { term: false };
+			// The state of the pane goes with every question, closed as well. Without it the server takes the pane for
+			// open when a work part is sent and for closed when none is, which is wrong once the reader leaves a part out.
+			const pane = { open: !!app.sideOpen };
+			if (['code', 'term', 'sys'].includes(app.pane)) pane.tab = app.pane;
+			if (W.file) pane.file = W.file;
+			if (!W.work) return { pane };
+			const out = { pane }, chips = [], work = { term: false };
 			if (app.sideOpen && W.file) {
 				// The lines on screen; while another tab covers the editor, the lines it showed last.
 				if (body.clientHeight) W.seen = { top: Math.floor(body.scrollTop / LH) + 1, bottom: Math.floor((body.scrollTop + body.clientHeight) / LH) };

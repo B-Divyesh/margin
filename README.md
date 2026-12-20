@@ -1080,8 +1080,8 @@ Claude can open the pane, a tab or a file by name (program output: a run of
 |-----------|-------|
 | `root` | The workspace root: the directory that paths in `open`, `propose` and `hint` are relative to. |
 | `kind` | `repository`, `folder` (7.1) or `scratch`. |
-| `pane` | `open` or `closed`. The page says it in the ask body as `pane: {open, tab, file}`; without that, the pane counts as open when the body has a `work` part. |
-| `tab`, `file` | The tab shown (`code`, `term`, `sys`) and the file in the editor, when known. |
+| `pane` | `open` or `closed`. The page says it with every question, in the ask body as `pane: {open, tab, file}`. A body without it (another client) counts as open when it has a `work` part. |
+| `tab`, `file` | The tab shown (`code`, `term`, `sys`; left out on a tab that a plugin added) and the file the editor holds. Both are sent with the pane closed as well: they say what the pane shows when it opens. |
 | `files` | Up to 40 names: the files the document names, then source files, then the rest, the scratch file last. Names with a space or a quote are left out. |
 | `more` | How many names were left out. |
 
@@ -1752,7 +1752,8 @@ directories.
 - The kind of a document is a keyword guess until Claude has read it. Definitions are found by
   the first word of a line, not by parsing: a definition written in another form is not indexed.
 - Workspace tags and coach turns (7.8, 7.9) exist on the server only: the page does not act on
-  them yet. They were tested with the stand-in for Claude. Not measured: what the real model
+  them yet. Of that part the page sends the state of the pane with every question (7.6) and
+  nothing else. They were tested with the stand-in for Claude. Not measured: what the real model
   replies to the new instructions, and the time and cost of a coach turn; the token counts of
   9.5 are estimates.
 - A folder is taken as the project by the file names in the text (7.1). A document that names
