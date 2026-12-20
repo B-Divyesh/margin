@@ -598,12 +598,13 @@ Reading of these tables:
   (168 px), and a reader who stops low on the page gets one last glide.
 - Not solved, compressed estimate: with the estimate compressed to 0.6, a look from the reading
   line itself to the top of a 760 px pane is a move of about 100 px in the estimate (level
-  241 px against home 343 px in the browser test), under Jup = 114 px. Straight after a glide
-  the page then does not come back (3 of 3 runs of that test variant); the reader looks down
-  and up again, or scrolls by hand. From three lines below the reading line it comes back
-  (3 of 3 runs, 137 to 146 px after 1.7 to 1.8 s). The thresholds are fractions of the pane and
-  do not shrink with the estimate; scaling them by the measured shift of the level per page
-  pixel scrolled would, and is not done.
+  241 px against home 343 px in the browser test), under Jup = 114 px. In four runs of a test
+  variant that looked up straight after a glide the page did not come back (three of them
+  with a rule change that was withdrawn later); the reader looks down and up again, or
+  scrolls by hand. From three lines below the reading line it comes back (3 of 3 runs, 86 to
+  114 px after 1.7 to 2.0 s). The thresholds are fractions of the pane and do not shrink with
+  the estimate; scaling them by the measured shift of the level per page pixel scrolled
+  would, and is not done.
 - A look up made while a glide is under way counts when the eyes jump by 0.20 h or more in the
   estimate. Accepting shorter jumps gave 8 wrong upward glides in 24 minutes of simulated
   reading at the assumed noise, against 1, and was not kept.
@@ -718,22 +719,27 @@ The whole pipeline in the real page, the simulated reader as the camera (program
     a click where the reader looks moved the offset to -11.0, 10.6 px; a click 895 px from the look was ignored
     head turned 32 degrees: confidence 0.47 when the button changes, 0.08 a moment later (pose); focus comes from "click"
     top-up at 29 degrees took 11.7 s; confidence there now 1.00; 458 frames from 2 sessions
-    [noise ÷3] 16 s of reading at 40 px/s: page moved 488 px by itself; speed over the last 8 s 28 px/s; backward steps 0;
-      largest step in one frame 7 px; line being read stayed between 37 % and 52 % of the height
+    [noise ÷3] 16 s of reading at 40 px/s: page moved 511 px by itself; speed over the last 8 s 31 px/s;
+      backward steps 0; largest step in one frame 4 px; line being read stayed between 34 % and 54 % of the
+      height
     [noise ÷3] the reader stops and looks at one line: the page drifts 0 px more and is at rest after 0.0 s
-    [noise ÷3] 22 s of reading while leaning in to 49 cm and back to 73 cm: the passage read was the focus or an alternative
-      in 44 of 44 samples (44 from the eyes); the page moved 398 px for 411 px read, 0 backward steps, line between 36 % and 55 %
+    [noise ÷3] 22 s of reading while leaning in to 49 cm and back to 73 cm: the passage read was the focus or an
+      alternative in 42 of 44 samples (44 from the eyes); the page moved 434 px for 411 px read, 0 backward
+      steps, line between 34 % and 53 % of the height
     a typed question: 0 px scrolled by gaze while reaching, typing and watching (reasons shown: typing, rearm);
-      back in the text the page followed again (118 px, noise ÷3)
-    [noise ÷3, estimate compressed to 0.6] a look at the top of the pane from three lines below the reading line:
-      the page came down 137 px, starting 1.8 s after the eyes went up
-    window 1000 x 700 at (100, 300): the reader looks at 129 px, the estimate says 91 px (stated ±99 px)
-    back at 1280 x 800 at (600, 240): the reader looks at 129 px, the estimate says 217 px (stated ±100 px)
-    recorded at double speed: 1336 frames, 0.40 MB; evaluator, fitted at one posture and scored at the others:
-      old model 997 px, fan model 177 px, model A 215 px; triple blinks found in the blink step: 3
+      back in the text the page followed again (136 px, noise ÷3)
+    [noise ÷3, estimate compressed to 0.6] a look at the top of the pane: the page came down 114 px, starting
+      1.7 s after the eyes went up (1500 -> 1386; a glide under way added 0 px first); 0 steps the other way
+      afterwards
+    window 1000 x 700 at (100, 300): the reader looks at 221 px, the estimate says 223 px (stated ±99 px)
+    back at 1280 x 800 at (600, 240): the reader looks at 221 px, the estimate says 201 px (stated ±96 px)
+    recorded at double speed: 1349 frames, 0.40 MB (simulated landmarks compress far better than real ones);
+      evaluator, fitted at one posture and scored at the others: old model 993 px, fan model 158 px, model A 199
+      px; triple blinks found in the blink step: 3
 
 Lines marked "noise ÷3" ran at a third of the landmark noise the simulator assumes; the others
-at the assumed noise. The lines above come from three runs of the file.
+at the assumed noise. The lines from the reading test on come from one run of the file;
+the lines before them from an earlier one.
 
 ### 6.9 Which passage is in focus
 
