@@ -137,7 +137,7 @@ test('a new gloss shows its answer; it is a button that keeps the author\'s colo
 	assert.deepEqual([g.role, g.tab, g.expanded, g.controls], ['button', '0', 'true', g.def.id], 'it is a button that says it is expanded and what it controls');
 	assert.equal(g.color, pristine.color, 'the author\'s words keep the author\'s colour');
 	assert.equal(g.line, `2px dotted ${css(PALETTE.light.accent)}`, 'the mark is the underline');
-	assert.equal(g.def.color, css(PALETTE.light.ink), 'the meaning is in Claude\'s colour');
+	assert.equal(g.def.color, css(PALETTE.light.say), 'the meaning is in Claude\'s colour');
 	assert.equal(await para(p => p.innerText), pristine.text.replace('The weighted', 'The weighted (a short definition of the term)'), 'the meaning reads in line, after the phrase');
 
 	// a click closes it; resting the pointer on the closed gloss shows the meaning in a box
@@ -288,7 +288,7 @@ test('a rewrite is a ruled block with a label, and "original" shows the author\'
 	await r.frame().waitForFunction(() => getComputedStyle(document.querySelector('.mg-rewrite')).boxShadow === 'none', { timeout: 4000 });
 	let s = await state();
 	assert.equal(s.tag, 'p'); assert.equal(s.role, null, 'the rewrite stays a paragraph');
-	assert.equal(s.rule, `3px solid ${css(PALETTE.light.accent)}`, 'marked by a rule'); assert.equal(s.ground, css(PALETTE.light.bg), 'and a ground, like a note');
+	assert.equal(s.rule, `2px solid ${css(PALETTE.light.accent)}`, 'marked by a rule'); assert.equal(s.ground, css(PALETTE.light.bg), 'and a ground, like a note');
 	assert.equal(s.shadow, 'none', 'no tick beside the first letter');
 	assert.match(s.by, /^Claude rewrote · \d{1,2}[:.]\d\d/); assert.match(s.body, /^Plain version: /);
 	assert.deepEqual(s.button, { text: 'original', pressed: 'false', name: 'button' });

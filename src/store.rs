@@ -124,14 +124,19 @@ pub fn recent_docs(limit: usize) -> Vec<Value> {
     out.into_iter().take(limit).map(|(_, v)| v).collect()
 }
 
-const PAGE_CSS: &str = r#":root{color-scheme:light dark;--bg:light-dark(#fff,#121212);--ink:light-dark(#1b1b1b,#e2e2e2);--mute:light-dark(#5a5a5a,#a3a3a3);--rule:light-dark(#d4d4d4,#3a3a3a);--code:light-dark(#f3f3ef,#1d1d1d);--link:light-dark(#004b6b,#7cc4e4)}
-body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.6 Georgia,"Source Serif 4",serif}
-main{max-width:74ch;margin:0 auto;padding:32px 24px 96px}
-h1,h2{font-family:"Helvetica Neue",Arial,sans-serif;line-height:1.15}h1{border-bottom:3px double var(--ink);padding-bottom:12px}
-h2{border-bottom:1px solid var(--ink);padding-bottom:6px;margin-top:48px}h3,h4,pre,code{font-family:ui-monospace,Menlo,Consolas,monospace}
-pre{background:var(--code);border-left:3px solid var(--rule);padding:12px 16px;overflow-x:auto;font-size:13.5px}code{font-size:.9em}
-a{color:var(--link)}table{border-collapse:collapse}th,td{border:1px solid var(--rule);padding:5px 10px;text-align:left}
-blockquote{border-left:3px solid var(--rule);margin-left:0;padding-left:16px;color:var(--mute)}img{max-width:100%}"#;
+const PAGE_CSS: &str = r#"@font-face{font-family:"Margin Serif";src:url(/fonts/margin-serif.woff2) format("woff2");font-weight:400 700;font-style:normal}
+@font-face{font-family:"Margin Serif";src:url(/fonts/margin-serif-italic.woff2) format("woff2");font-weight:400 700;font-style:italic}
+@font-face{font-family:"Margin Sans";src:url(/fonts/margin-sans.woff2) format("woff2");font-weight:400 700}
+@font-face{font-family:"Margin Mono";src:url(/fonts/margin-mono.woff2) format("woff2");font-weight:400 700}
+:root{color-scheme:light dark;--bg:light-dark(#fdfdfb,#111113);--ink:light-dark(#1e1d1a,#e7e6e3);--mute:light-dark(#5c5b56,#b6b4b0);--rule:light-dark(#dfdeda,#2d2d31);--code:light-dark(#f6f6f3,#171719);--link:light-dark(#0b4fa8,#8ab8ff);--sans:"Margin Sans","IBM Plex Sans",system-ui,sans-serif;--mono:"Margin Mono","JetBrains Mono",ui-monospace,monospace}
+body{margin:0;background:var(--bg);color:var(--ink);font:400 17px/28px "Margin Serif","Source Serif 4",Georgia,serif;-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility}
+main{max-width:34em;margin:0 auto;padding:48px 24px 96px}
+h1,h2{font-family:var(--sans);font-weight:600;letter-spacing:-.01em}h1{font-size:32px;line-height:40px;margin:0 0 24px}h2{font-size:24px;line-height:32px;margin:48px 0 16px}
+h3,h4{font-family:var(--mono);font-weight:600}h3{font-size:16px;line-height:28px;margin:32px 0 8px}h4{font-size:14px;line-height:24px;margin:24px 0 8px}
+p,ul,ol,dl,blockquote,table,pre,figure{margin:0 0 16px}li{margin:4px 0}
+pre{background:var(--code);border-radius:6px;padding:12px 16px;overflow-x:auto;font:400 14px/24px var(--mono)}code{font-family:var(--mono);font-size:.84em}pre code{font-size:inherit}
+a{color:var(--link);text-underline-offset:.15em}table{border-collapse:collapse;font-size:15px;line-height:24px}th,td{border-bottom:1px solid var(--rule);padding:4px 16px 4px 0;text-align:left;vertical-align:top}th{font-family:var(--sans);font-size:13px;font-weight:600}
+blockquote{border-left:2px solid var(--rule);margin-left:0;padding-left:16px;color:var(--mute)}img{max-width:100%}hr{border:0;border-top:1px solid var(--rule);margin:32px 0}"#;
 
 fn page(title: &str, body: &str) -> Vec<u8> {
     format!("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>{}</title><style>{}</style></head><body><main>{}</main></body></html>", html_escape(title), PAGE_CSS, body).into_bytes()

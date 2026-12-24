@@ -138,7 +138,7 @@ test('without a key, audio says why it stays off and Space only pages', async ()
 	assert.equal(await r2.ev(() => document.getElementById('audio').getAttribute('aria-pressed')), 'false');
 	assert.match(await r2.ev(() => document.getElementById('toast').textContent), /needs a Mistral API key/);
 	// Talking is not offered where it cannot work: the ask line does not mention it, and Space is the page key and nothing else.
-	assert.equal(await r2.ev(() => document.getElementById('ask-input').placeholder), 'Ask about the marked passage…  / to type');
+	assert.equal(await r2.ev(() => document.getElementById('ask-input').placeholder), 'Ask about this passage');
 	await r2.click(P, 1);
 	const y0 = await r2.doc(() => window.scrollY);
 	await r2.page.keyboard.down('Space'); await sleep(500); await r2.page.keyboard.up('Space');

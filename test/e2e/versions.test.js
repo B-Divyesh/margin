@@ -58,7 +58,7 @@ test('the menu lists every version with its time and question, and a click shows
 	const r = await open(); await three(r);
 	assert.equal(await r.shown(2), 'Short version');
 	await r.right('.mg-rewrite:not(.mg-off)');
-	assert.deepEqual(await r.menu(), ['Compare before and after', 'Author’s text', 'Claude · TIME “rewrite this simpler”', '*Claude · TIME “now shorter”', 'Ask about this', 'Ask for another version', 'Copy the text', 'Remove this edit']);
+	assert.deepEqual(await r.menu(), ['Author’s text', 'Claude · TIME “rewrite this simpler”', '*Claude · TIME “now shorter”', 'Compare before and after', 'Ask about this', 'Ask for another version', 'Copy the text', 'Remove this edit']);
 	await r.pick('rewrite this simpler');
 	assert.equal(await r.shown(2), 'Plain version');
 	await r.right('.mg-rewrite:not(.mg-off)'); await r.pick('Author');
@@ -126,7 +126,7 @@ test('the menu by keyboard: the menu key opens it on the marked passage, arrows 
 	await r.page.keyboard.press('ContextMenu'); await sleep(100);
 	if (!(await r.menu())) await r.doc(() => document.querySelector('.mg-rewrite:not(.mg-off)').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 0, clientX: 200, clientY: 200 })));      // a headless browser may not make the event
 	await sleep(60);
-	assert.equal(await r.ev(() => document.activeElement.textContent.includes('Compare')), true, 'the first line has the keyboard');
-	await r.page.keyboard.press('ArrowDown'); await r.page.keyboard.press('Enter'); await sleep(120);
+	assert.equal(await r.ev(() => document.activeElement.textContent.includes('Author')), true, 'the first line, the author\'s text, has the keyboard');
+	await r.page.keyboard.press('ArrowDown'); await r.page.keyboard.press('ArrowUp'); await r.page.keyboard.press('Enter'); await sleep(120);
 	assert.equal(await r.shown(2), 'author'); assert.equal(await r.menu(), null);
 });

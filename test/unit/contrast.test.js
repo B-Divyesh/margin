@@ -4,6 +4,7 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { check, ratio, tokens } from '../../scripts/contrast.mjs';
 
 test('the contrast ratio is the WCAG one', () => {
@@ -20,7 +21,7 @@ test('every pair of colours the shell uses meets its floor in both schemes', () 
 });
 
 test('a colour that is too faint is reported', () => {
-	const css = ':root{--bg:light-dark(#fff,#000);--panel:light-dark(#fff,#000);--ink:light-dark(#000,#fff);--press:light-dark(#eee,#333);--mute:light-dark(#999,#aaa);--accent:light-dark(#6d28a8,#c9a0f7);--accent-bg:light-dark(#f3eafb,#2a2036);--on-accent:light-dark(#fff,#1b1024);--ok:light-dark(#1d6b3a,#7fd49b);--warn:light-dark(#9a5b00,#f0b860);--bad:light-dark(#a3261e,#ff8a80);--edge:light-dark(#85857d,#767676)}';
+	const css = fs.readFileSync(new URL('../../web/tokens.css', import.meta.url), 'utf8').replace(/--ink2:light-dark\(#[0-9a-f]+,/, '--ink2:light-dark(#999999,');
 	const low = check(css).filter(r => !r.ok).map(r => `${r.fg}/${r.bg}/${r.scheme}`);
-	assert.deepEqual(low, ['mute/bg/light', 'mute/panel/light']);
+	assert.deepEqual(low, ['ink2/chrome/light', 'ink2/raised/light', 'ink2/hover/light']);
 });

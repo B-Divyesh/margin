@@ -53,7 +53,7 @@ export function toast(text, ms = 3200, action = null) {
 	const t = $('toast'); t.textContent = text;
 	// Under the rows at the top of the window, whatever they are: the bar, and the strip that names the hidden part when
 	// one part shows at a time. At a fixed height the message lay over the strip's lower edge.
-	t.style.top = `${Math.round(Math.max(...['bar', 'one-strip'].map(id => $(id).getBoundingClientRect().bottom))) + 10}px`;
+	t.style.top = `${Math.round(Math.max(...['bar', 'one-strip'].map(id => $(id).getBoundingClientRect().bottom))) + 12}px`;
 	if (action) { const b = document.createElement('button'); b.type = 'button'; b.textContent = action.label; b.addEventListener('click', () => { t.classList.remove('on', 'act'); action.run(); }); t.append(' ', b); }
 	t.classList.toggle('act', !!action); t.classList.add('on');
 	clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove('on', 'act'), ms);
@@ -155,24 +155,33 @@ function takePlace() { const w = view.win; place.w = w.innerWidth; place.h = w.i
  * is void: the place is where the reader went.
  */
 function readerMoved() { const w = view.win; if (app.doc && w && (w.innerWidth !== place.w || w.innerHeight !== place.h)) takePlace(); }
-/** putPlace() - scroll so that the place @p is where it was. Return: false if its passage is gone. */
-function putPlace(p) {
+/**
+ * putPlace() - scroll so that the place @p is where it was.
+ * @exact: the frame has the width it had, so no passage changed its height. Otherwise a reading
+ *         line that fell in the gap beside a passage is put on the passage's nearer edge: a point
+ *         outside the passage would move with the passage's height.
+ * Return: false if its passage is gone.
+ */
+function putPlace(p, exact = false) {
 	const r = p && view.rectOf(p.id); if (!r?.height) return false;
-	const dy = r.top + p.rel * r.height - p.line * view.win.innerHeight;
+	const rel = exact ? p.rel : Math.min(1, Math.max(0, p.rel));
+	const dy = r.top + rel * r.height - p.line * view.win.innerHeight;
 	if (Math.abs(dy) >= 1) view.win.scrollBy({ top: dy, behavior: 'instant' });
 	return true;
 }
 function restorePlace() {
 	const p = store.get('pos.' + app.doc.id, null); if (!p) return;
 	const w = view.win;
-	if (!putPlace(p) && p.y) w.scrollTo({ top: p.y * (view.dom.documentElement.scrollHeight - w.innerHeight), behavior: 'instant' });      // the passage was rewritten: about as far down
+	if (!putPlace(p, true) && p.y) w.scrollTo({ top: p.y * (view.dom.documentElement.scrollHeight - w.innerHeight), behavior: 'instant' });      // the passage was rewritten: about as far down
 }
 new ResizeObserver(() => {
 	if (!app.doc || !$('doc').offsetParent) return;
 	const w = view.win;
+	view.measureHang();                                                     // before the place is put: it can change the width of Claude's boxes
 	if (!place.at) { takePlace(); return; }
+	const sameWidth = place.w === w.innerWidth;                             // only the height changed: no passage changed its height
 	place.w = w.innerWidth; place.h = w.innerHeight;
-	putPlace(place.at);
+	putPlace(place.at, sameWidth);
 }).observe($('doc'));
 addEventListener('pagehide', savePlace);
 
@@ -511,7 +520,7 @@ const lsPath = prefix => getJson('/api/ls?path=' + encodeURIComponent(prefix)).t
  * A plain text or source file keeps its lines: one fixed-width face, tabs four wide. (The server
  * wraps each run of lines in a paragraph with white-space: pre-wrap; this sets the face.)
  */
-const TEXT_STYLE = 'body{font:14px/1.5 ui-monospace,"JetBrains Mono","Cascadia Mono",Menlo,Consolas,monospace;tab-size:4;max-width:none}main,article{max-width:110ch}p{margin:0 0 1.5em}';
+const TEXT_STYLE = 'body{font:400 14px/24px "Margin Mono","JetBrains Mono",ui-monospace,monospace;tab-size:4;max-width:none}main,article{max-width:100ch}p{margin:0 0 24px}';
 
 /**
  * openDoc() - open the document at @path (any form the server takes: ~, $HOME, file://, quoted).
@@ -1118,7 +1127,7 @@ function checkStatus() {
 		lines.textContent = '';
 		if (!st.claude.loggedIn) line('bad', `Claude Code: ${st.claude.error || 'not signed in'}. Run claude in a terminal and sign in.`);
 		voice.available = !!st.voice;
-		$('ask-input').placeholder = 'Ask about the marked passage…  / to type' + (st.voice ? ', hold Space to talk' : '');
+		$('ask-input').placeholder = 'Ask about this passage' + (st.voice ? ' · hold Space to talk' : '');
 		$('set-account').textContent = st.claude.loggedIn ? 'Answers come from the Claude account signed into Claude Code on this machine.' : 'Claude Code is not signed in.';
 		app.server = st;
 		if (!st.claude.loggedIn && app.doc) status(`Claude Code: ${st.claude.error || 'not signed in'}`, 'bad');

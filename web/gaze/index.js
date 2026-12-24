@@ -298,7 +298,8 @@ export async function init(app) {
 		const anchor = $('set-account');
 		const box = document.createElement('div'); box.id = 'set-eyes';
 		box.innerHTML = '<label>Camera detail for eye tracking<select id="set-capture"><option value="low">Low, 320×240 (least processor time)</option><option value="medium">Medium, 640×480</option><option value="high">High, 1280×720</option></select></label><p class="muted" id="set-eyes-info"></p>';
-		anchor.parentNode.insertBefore(box, anchor);
+		const slot = $('set-eyes-slot');                                  // the Eye tracking section of the dialog, when it has one
+		if (slot) slot.appendChild(box); else anchor.parentNode.insertBefore(box, anchor);
 		const show = () => { $('set-capture').value = CAPTURE[app.settings.eyesCapture] ? app.settings.eyesCapture : 'medium'; const i = G.gaze?.ready ? G.gaze.info() : null; $('set-eyes-info').textContent = i ? `Eye tracking: ${i.frames} calibration frames from ${i.sessions} session${i.sessions === 1 ? '' : 's'}. ${learned(i)}` : 'Eye tracking: not calibrated.'; };
 		$('settings').addEventListener('click', show); show();
 	}

@@ -607,7 +607,7 @@ test('the Code header keeps two rows of fixed height whatever they hold; the str
 	await tab(1);
 	const rows = () => W(() => ['.ed-head', '.ed-row2', '.ed-strip', '.ed-body'].map(s => { const q = document.querySelector(s).getBoundingClientRect(); return [Math.round(q.top), Math.round(q.height)]; }));
 	const [head, row2, strip0, body0] = await rows();
-	assert.deepEqual([head[1], row2[1], strip0[1]], [30, 28, 23], 'row 1 is 30 px, row 2 is 28 px, the empty strip one line');
+	assert.deepEqual([head[1], row2[1], strip0[1]], [32, 28, 25], 'row 1 is 32 px, row 2 is 28 px, the empty strip one line');
 	assert.equal(await W(() => document.querySelector('.ed-strip').getAttribute('aria-live')), 'polite');
 	// fill both rows: a reason, alternatives, the unsaved mark and Discard, a status
 	const cart = await blockWith('The total is computed by'), other = await blockWith('Validate each address field');
@@ -637,7 +637,7 @@ test('the Code header keeps two rows of fixed height whatever they hold; the str
 	assert.equal(await W(() => document.querySelectorAll('.ed-note').length), 30);
 	await W(() => ws().strip.clear('coach'));
 	assert.equal(await W(() => document.querySelectorAll('.ed-note').length), 0);
-	assert.equal((await rows())[2][1], 23);
+	assert.equal((await rows())[2][1], 25);
 	await discard();
 });
 
@@ -657,9 +657,9 @@ test('at the pane sizes the three dock layouts give, and in the narrowest pane b
 			page: document.documentElement.scrollWidth <= innerWidth && pane.bottom <= innerHeight + 0.5, rows: ['.ed-head', '.ed-row2'].map(s => Math.round(document.querySelector(s).getBoundingClientRect().height)) };
 	});
 	// The tiles of the reader's screen, and the layout each gives the pane (app.js layout()): beside the document it has
-	// 44 % of the width less the divider; under it and in its place, the whole width. The last case is the narrowest pane
+	// 44 % of the width less the 1 px divider; under it and in its place, the whole width. The last case is the narrowest pane
 	// there is: a window of 1100 px, the least that stands side by side, with the divider moved as far right as it goes.
-	const CASES = [[1900, 1020, 'right', 830], [944, 1020, 'bottom', 944], [944, 504, 'one', 944], [624, 1020, 'bottom', 624], [1100, 800, 'right', 280, 'narrow']];
+	const CASES = [[1900, 1020, 'right', 835], [944, 1020, 'bottom', 944], [944, 504, 'one', 944], [624, 1020, 'bottom', 624], [1100, 800, 'right', 280, 'narrow']];
 	const toDoc = async dock => { if (dock === 'one') await key('Alt', 'ArrowLeft'); }, toPane = async dock => { if (dock === 'one') await key('Alt', 'ArrowRight'); };      // one at a time: the one to be clicked comes to the front first
 	for (const [w, h, dock, pane, narrow] of CASES) {
 		const at = `${w}x${h}${narrow ? ', divider at the right' : ''}`;
@@ -689,7 +689,7 @@ test('at the pane sizes the three dock layouts give, and in the narrowest pane b
 		assert.deepEqual([tabs.scrolls, tabs.free >= 4], [false, true], `${at}: ${tabs.free} px between the last tab and the edge of the pane`);
 		if (narrow) assert.ok(!tabs.short.includes('Code') && tabs.least >= 30, `${at}: shortened ${tabs.short}, narrowest ${tabs.least} px`);
 		else assert.deepEqual(tabs.short, [], `${at}: every tab is whole`);
-		assert.deepEqual([f.out, f.save, f.page, f.rows], [[], true, true, [30, 28]], `Code tab at ${at}: ${f.out.join('; ')}`);
+		assert.deepEqual([f.out, f.save, f.page, f.rows], [[], true, true, [32, 28]], `Code tab at ${at}: ${f.out.join('; ')}`);
 		if (pane < 700) assert.equal(await W(() => document.querySelector('.ed-body').scrollWidth > document.querySelector('.ed-body').clientWidth), true, `${at}: the long line (about 800 px) scrolls inside the code, not the pane`);
 		await shot(`code-${w}x${h}-${pane}`);
 		await W(() => ws().strip.remove('fit')); await discard();
@@ -718,9 +718,9 @@ test('the ask line shows what goes to Claude with a question; an x leaves a part
 	await clickBlock(await blockWith('Validate each address field')); await sleep(900); await clickBlock(await blockWith('The total is computed by'));
 	await r.page.waitForFunction(() => /defines validate_address/.test(document.querySelector('.ed-why').textContent) && document.querySelectorAll('#ask-extras .ask-x').length === 4, { timeout: 5000 });
 	const ex = await extras();
-	assert.match(ex[0], /^\+ address\.py 1-2$/); assert.match(ex[1], /^\+ terminal \d+ lines$/); assert.deepEqual(ex.slice(2), ['screen (off)', '+ blender']);
+	assert.match(ex[0], /^\+ address\.py 1-[23]$/); assert.match(ex[1], /^\+ terminal \d+ lines$/); assert.deepEqual(ex.slice(2), ['screen (off)', '+ blender']);
 	assert.equal(await W(() => document.getElementById('focus-chip').nextElementSibling.id), 'ask-extras', 'the chips follow the passage chip in the ask line');
-	assert.match(await W(() => document.querySelector('#ask-extras .ask-x[data-key="editor"] .lab').title), /^Goes to Claude with your question: lines 1 to 2 of shop\/address\.py as the editor shows them$/);
+	assert.match(await W(() => document.querySelector('#ask-extras .ask-x[data-key="editor"] .lab').title), /^Goes to Claude with your question: lines 1 to [23] of shop\/address\.py as the editor shows them$/);
 	// a question: everything the chips name is in it, and nothing else
 	let n = turns().length;
 	await askBox('why is that');

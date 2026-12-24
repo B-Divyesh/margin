@@ -11,15 +11,15 @@
 import { plan, at, total, header, encFrame, RATE, READ_TEXT, TYPE_TEXT } from './rec.js';
 import { toScreen } from './geometry.js';
 
-const CSS = '#gaze-rec{position:fixed;inset:0;background:var(--bg);z-index:41;font-size:16px;line-height:1.5}' +
+const CSS = '#gaze-rec{position:fixed;inset:0;background:var(--canvas);z-index:41;font:var(--t-input)}' +
 	'#gaze-rec .say{position:absolute;left:50%;top:22%;transform:translateX(-50%);max-width:48ch;text-align:center}#gaze-rec .say b{display:block;font-size:20px;margin-bottom:6px}' +
 	'#gaze-rec .say.low{top:auto;bottom:30%}#gaze-rec .say.top{top:6px;font-size:14px}#gaze-rec .say.top b{display:inline;font-size:14px;margin:0 8px 0 0}' +
 	'#gaze-rec .dot{position:absolute;width:22px;height:22px;margin:-11px 0 0 -11px;border-radius:50%;background:var(--accent);transition:left .35s cubic-bezier(.4,0,.2,1),top .35s cubic-bezier(.4,0,.2,1)}' +
-	'#gaze-rec .dot::after{content:"";position:absolute;inset:8px;border-radius:50%;background:var(--bg)}#gaze-rec .dot.cue{box-shadow:0 0 0 14px color-mix(in srgb,var(--accent) 35%,transparent)}' +
+	'#gaze-rec .dot::after{content:"";position:absolute;inset:var(--s-2);border-radius:50%;background:var(--canvas)}#gaze-rec .dot.cue{box-shadow:0 0 0 14px color-mix(in srgb,var(--accent) 35%,transparent)}' +
 	'#gaze-rec .bar{position:absolute;left:14px;bottom:12px;font-size:13px;opacity:.7}#gaze-rec .quit{position:absolute;right:14px;bottom:10px}' +
 	'#gaze-rec .text{position:absolute;left:50%;top:64px;transform:translateX(-50%);width:min(720px,calc(100% - 48px));font-size:17px;line-height:28px}#gaze-rec .text p{margin:0 0 14px}' +
 	'#gaze-rec .text span{cursor:pointer;border-radius:3px}#gaze-rec .text.ask span:hover{background:color-mix(in srgb,var(--accent) 25%,transparent)}' +
-	'#gaze-rec .prompt{position:absolute;left:50%;bottom:44px;transform:translateX(-50%);padding:6px 14px;border-radius:6px;background:var(--accent);color:var(--bg);font-weight:600}' +
+	'#gaze-rec .prompt{position:absolute;left:50%;bottom:44px;transform:translateX(-50%);padding:6px 14px;border-radius:6px;background:var(--accent);color:var(--on-accent);font-weight:600}' +
 	'#gaze-rec .type{position:absolute;left:50%;top:93%;transform:translate(-50%,-50%);width:min(760px,calc(100% - 28px))}#gaze-rec .type input{width:100%;font:inherit;padding:10px 12px}' +
 	'#gaze-rec .done{position:absolute;inset:0;display:grid;place-items:center}#gaze-rec .done div{max-width:60ch;text-align:center}#gaze-rec code{display:block;margin:10px 0;padding:8px 10px;border:1px solid var(--rule);border-radius:6px;user-select:all}' +
 	'#set-rec{margin-top:10px}#set-rec label{display:flex;gap:8px;align-items:center;margin:6px 0}#rec-list{list-style:none;padding:0;margin:6px 0}#rec-list li{display:flex;justify-content:space-between;gap:10px;align-items:center;padding:2px 0}';

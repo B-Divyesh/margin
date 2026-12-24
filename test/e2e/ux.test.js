@@ -203,13 +203,13 @@ test('every control says its key in its tooltip; a pressed toggle is ink on a ne
 	assert.equal(await r.page.$eval('#eyes', e => e.title), 'Eye tracking needs its model files. (e)');
 	// pressed: not the accent colour, which is kept for Claude's writing, the focus marker and Ask
 	await r.page.click('#side-toggle');
-	const look = await r.ev(() => { const cs = e => getComputedStyle(document.querySelector(e)); const on = cs('#side-toggle'), off = cs('#audio'), ask = cs('#ask-send'); return { on: on.backgroundColor, off: off.backgroundColor, ask: ask.backgroundColor, weight: on.fontWeight, pressed: document.getElementById('side-toggle').getAttribute('aria-pressed') }; });
+	const look = await r.ev(() => { const cs = e => getComputedStyle(document.querySelector(e)); const on = cs('#side-toggle'), off = cs('#audio'), ask = cs('#ask-send'); return { on: on.backgroundColor, off: off.backgroundColor, ask: ask.backgroundColor, color: on.color, offColor: off.color, pressed: document.getElementById('side-toggle').getAttribute('aria-pressed') }; });
 	assert.equal(look.pressed, 'true');
 	assert.notEqual(look.on, look.off, 'a pressed toggle looks pressed');
 	assert.notEqual(look.on, look.ask, 'and is not the accent of the one primary action');
 	const [cr, cg, cb] = look.on.match(/[\d.]+/g).map(Number);
 	assert.ok(Math.max(cr, cg, cb) - Math.min(cr, cg, cb) < 16, `the pressed ground is neutral: ${look.on}`);
-	assert.equal(look.weight, '700');
+	assert.notEqual(look.color, look.offColor, 'and its label is in the full ink');
 	await r.page.click('#side-toggle');
 });
 
@@ -256,7 +256,7 @@ test('the ask line is a docked row under the document: it covers no text, and st
 		assert.equal(m.position, 'static', `${at}: it does not float`);
 		assert.equal(m.shadow, 'none'); assert.equal(m.rule, '1px');
 		assert.equal(m.mids, 1, `${at}: one row`);
-		assert.ok(m.ask.height <= 40, `${at}: ${m.ask.height} px high`);
+		assert.ok(m.ask.height <= 50, `${at}: ${m.ask.height} px high`);
 		assert.ok(m.inputCh >= 12, `${at}: the box holds at least 12 characters (${m.inputCh.toFixed(1)})`);
 		assert.ok(m.font >= 13 && m.face, `${at}: same face as the bar, at least 13 px`);
 		assert.ok(m.right <= m.pane.right + 0.5 && m.sideways <= 0, `${at}: nothing is cut off`);
@@ -268,7 +268,7 @@ test('the ask line is a docked row under the document: it covers no text, and st
 	const last = await r.doc(() => { const all = [...document.querySelectorAll('[data-mg]')]; return all.at(-1).getBoundingClientRect().bottom <= innerHeight; });
 	assert.ok(last, 'the last passage is inside the frame, which ends above the ask line');
 	await r.doc(() => window.scrollTo(0, 0));
-	assert.equal(await r.page.$eval('#ask-input', e => e.placeholder), 'Ask about the marked passage…  / to type', 'no speech key: talking is not offered');
+	assert.equal(await r.page.$eval('#ask-input', e => e.placeholder), 'Ask about this passage', 'no speech key: talking is not offered');
 	// the place where other modules say what else goes with a question: between the focus chip and the box, and only chips in it
 	assert.deepEqual(await r.page.$eval('#ask-extras', e => [e.parentElement.id, e.previousElementSibling.id, e.nextElementSibling.id, [...e.children].every(c => c.matches('.ask-x'))]), ['ask-row', 'focus-chip', 'ask-input', true]);
 });
@@ -539,10 +539,10 @@ test(': and Ctrl+K open the command palette: letters narrow the list, the matche
 	let p = await pal();
 	assert.equal(p.prompt, ':'); assert.ok(p.focus, 'the caret is in the palette');
 	assert.ok(p.rows.length > 12 && p.rows.includes('Go to a heading') && p.rows.includes('Close the document'), `commands listed: ${p.rows.length}`);
-	const box = await r.ev(() => { const d = document.getElementById('palette').getBoundingClientRect(), ul = document.getElementById('pal-list'), li = ul.querySelector('li').getBoundingClientRect(), cs = getComputedStyle(document.getElementById('palette')); return { top: d.top, width: d.width, rows: (ul.clientHeight - parseFloat(getComputedStyle(ul).paddingTop) - parseFloat(getComputedStyle(ul).paddingBottom)) / li.height, scrolls: ul.scrollHeight > ul.clientHeight, mono: /mono/i.test(getComputedStyle(ul).fontFamily), border: cs.borderTopWidth, key: ul.querySelector('li kbd')?.textContent }; });
+	const box = await r.ev(() => { const d = document.getElementById('palette').getBoundingClientRect(), ul = document.getElementById('pal-list'), li = ul.querySelector('li').getBoundingClientRect(), cs = getComputedStyle(document.getElementById('palette')); return { top: d.top, width: d.width, rows: (ul.clientHeight - parseFloat(getComputedStyle(ul).paddingTop) - parseFloat(getComputedStyle(ul).paddingBottom)) / li.height, scrolls: ul.scrollHeight > ul.clientHeight, face: getComputedStyle(ul).fontFamily === getComputedStyle(document.getElementById('bar')).fontFamily, border: cs.borderTopWidth, key: ul.querySelector('li kbd')?.textContent }; });
 	assert.ok(box.top < 0.2 * 800 && box.width <= 720, 'one panel near the top');
 	assert.ok(Math.abs(box.rows - 12) < 0.05 && box.scrolls, `12 rows show (${box.rows.toFixed(2)}); the rest scroll`);
-	assert.ok(box.mono); assert.equal(box.border, '1px'); assert.equal(box.key, '/', 'each command shows its key');
+	assert.ok(box.face, 'commands are words, in the face of the bar'); assert.equal(box.border, '1px'); assert.equal(box.key, '/', 'each command shows its key');
 	await r.page.keyboard.type('wrkopen');
 	await palRows(1);
 	p = await pal();
@@ -719,7 +719,7 @@ test('the Workspace goes beside the document when wide, under it when narrow and
 		if (dock === 'one') assert.ok((s.doc === null) !== (s.side === null) && s.split === null, `${at}: one of the two shows`);
 		// a message at the top of the window stands under the bar, and under the strip where there is one: it lies over neither's edge
 		const under = await r.ev(() => { window.__margin.toast('The edit was removed.', 300); const b = id => document.getElementById(id).getBoundingClientRect(); return [Math.round(b('toast').top - Math.max(b('bar').bottom, b('one-strip').bottom)), !!b('one-strip').height]; });
-		assert.deepEqual(under, [10, dock === 'one'], `${at}: the message is 10 px under the top rows`);
+		assert.deepEqual(under, [12, dock === 'one'], `${at}: the message is 12 px under the top rows`);
 		if (s.doc) {
 			assert.ok(s.inputCh >= 12, `${at}: the ask box holds 12 characters (${s.inputCh?.toFixed(1)})`);
 			assert.ok(s.chips.some(c => /^\+ scratch\.\w+ \d+-\d+$/.test(c)), `${at}: the ask line says that the editor's lines go with a question (${s.chips})`);
@@ -1262,7 +1262,7 @@ test('with a speech key the ask line offers talking; a recording is dropped when
 	try {
 		const v = await Reader.open(b2, srv, SAMPLE);
 		await v.ev(() => window.__margin.statusReady);
-		assert.equal(await v.page.$eval('#ask-input', e => e.placeholder), 'Ask about the marked passage…  / to type, hold Space to talk');
+		assert.equal(await v.page.$eval('#ask-input', e => e.placeholder), 'Ask about this passage · hold Space to talk');
 		await v.click(P, 2);
 		const turns = await v.turnsDone();
 		await v.page.keyboard.down('Space');

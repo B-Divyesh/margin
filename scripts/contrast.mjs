@@ -3,34 +3,22 @@
  *
  *   node scripts/contrast.mjs
  *
- * Reads the colour tokens from web/app.css and prints, for each pair the shell uses, the
- * WCAG 2 contrast ratio and whether it meets its floor: 4.5:1 for text, 3:1 for the outline of
- * a control. The exit status is 1 if a pair is below its floor. test/unit/contrast.test.js runs
- * the same check, so a token cannot be changed below the floor without a failing test.
+ * Reads the colour tokens from web/tokens.css (generated from design/tokens.json by
+ * scripts/tokens.mjs) and prints, for each pair the shell uses, the WCAG 2 contrast ratio and
+ * whether it meets its floor: 4.5:1 for text, 3:1 for the outline of a control or a mark. The pairs
+ * are the "contrast" list of design/tokens.json. The exit status is 1 if a pair is below its
+ * floor. test/unit/contrast.test.js runs the same check, so a token cannot be changed below the
+ * floor without a failing test.
  */
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const CSS = path.join(path.dirname(fileURLToPath(import.meta.url)), '../web/app.css');
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const CSS = path.join(HERE, '../web/tokens.css');
 
 /* [foreground, ground, floor, where it is used] */
-export const PAIRS = [
-	['ink', 'bg', 4.5, 'text on the window ground'],
-	['ink', 'panel', 4.5, 'text of the bar and the ask line'],
-	['ink', 'press', 4.5, 'label of a pressed toggle'],
-	['mute', 'bg', 4.5, 'muted text on the window ground'],
-	['mute', 'panel', 4.5, 'muted text, placeholder, kind chip'],
-	['accent', 'panel', 4.5, 'focus ring, status text in the accent'],
-	['accent', 'accent-bg', 4.5, 'the marked passage quoted in the ask line'],
-	['on-accent', 'accent', 4.5, 'label of the Ask button'],
-	['bad', 'bg', 4.5, 'a path that did not open, on the start screen'],
-	['bad', 'panel', 4.5, 'an error in the ask line'],
-	['ok', 'panel', 4.5, 'a status that is fine'],
-	['warn', 'panel', 4.5, 'a status that needs attention'],
-	['edge', 'panel', 3, 'outline of a control in the bar'],
-	['edge', 'bg', 3, 'outline of a control on the window ground'],
-];
+export const PAIRS = JSON.parse(fs.readFileSync(path.join(HERE, '../design/tokens.json'), 'utf8')).contrast.pairs;
 
 /**
  * tokens() - the colour tokens of a stylesheet
@@ -40,7 +28,7 @@ export const PAIRS = [
 export function tokens(css) {
 	const out = {};
 	const hex = h => '#' + (h.length === 3 ? [...h].map(c => c + c).join('') : h).toLowerCase();
-	for (const m of css.matchAll(/--([a-z-]+):light-dark\(#([0-9a-f]{3}|[0-9a-f]{6}),#([0-9a-f]{3}|[0-9a-f]{6})\)/gi)) out[m[1]] ??= [hex(m[2]), hex(m[3])];
+	for (const m of css.matchAll(/--([a-z0-9-]+):light-dark\(#([0-9a-f]{3}|[0-9a-f]{6}),#([0-9a-f]{3}|[0-9a-f]{6})\)/gi)) out[m[1]] ??= [hex(m[2]), hex(m[3])];
 	return out;
 }
 
@@ -65,7 +53,7 @@ export function ratio(a, b) {
 
 /**
  * check() - every pair in both schemes
- * @css: text of the stylesheet (default: web/app.css)
+ * @css: text of the stylesheet (default: web/tokens.css)
  * Return: [{ fg, bg, scheme, ratio, floor, ok, use }]
  */
 export function check(css = fs.readFileSync(CSS, 'utf8')) {

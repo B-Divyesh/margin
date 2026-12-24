@@ -1,0 +1,48 @@
+/**
+ * tokens.test.js - the design tokens are the one source of the interface's measures and colours:
+ * the generated files match design/tokens.json, every colour pair of the tokens meets its
+ * contrast floor in both schemes, and the shell's style sheets write no pixel value of their own.
+ */
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { css, js, pairs } from '../../scripts/tokens.mjs';
+import { TOKENS } from '../../web/lib/tokens.js';
+import { PALETTE } from '../../web/lib/mark.js';
+
+const read = f => fs.readFileSync(new URL(`../../${f}`, import.meta.url), 'utf8');
+
+test('web/tokens.css and web/lib/tokens.js are what scripts/tokens.mjs writes from design/tokens.json', () => {
+	assert.equal(read('web/tokens.css'), css(), 'run node scripts/tokens.mjs');
+	assert.equal(read('web/lib/tokens.js'), js(), 'run node scripts/tokens.mjs');
+});
+
+test('every pair of token colours meets its floor in the light and the dark scheme', () => {
+	const rows = pairs();
+	assert.ok(rows.length >= 40);
+	for (const [scheme, what, fg, bg, r, need] of rows) assert.ok(r >= need, `${scheme}: ${what}: ${fg} on ${bg} is ${r.toFixed(2)}, needs ${need}`);
+});
+
+test('the spacing is a 4 px scale and the controls sit on it', () => {
+	for (const [k, v] of Object.entries(TOKENS.space)) assert.ok(v === 2 || v % 4 === 0, `space ${k} = ${v}`);
+	for (const [k, v] of Object.entries(TOKENS.size)) assert.equal(v % 4, 0, `size ${k} = ${v}`);
+	for (const [k, [, size, lh]] of Object.entries(TOKENS.type)) assert.equal(lh % 2, 0, `type ${k}: line height ${lh} for ${size} px`);
+});
+
+test('Claude\'s palette in the document is taken from the tokens', () => {
+	for (const t of ['light', 'dark']) {
+		assert.equal(PALETTE[t].accent, TOKENS.color[t].accent);
+		assert.equal(PALETTE[t].bg, TOKENS.color[t].note);
+		assert.equal(PALETTE[t].say, TOKENS.color[t]['accent-ink']);
+	}
+});
+
+test('the bar, the ask line, menus, panels, cards and dialogs write no pixel value of their own', () => {
+	const out = execFileSync(process.execPath, [new URL('../../scripts/pxcount.mjs', import.meta.url).pathname], { encoding: 'utf8' });
+	for (const f of ['web/app.css', 'web/doc.js', 'web/versions.js']) {
+		const m = new RegExp(`^${f.replace('.', '\\.')}\\s+(\\d+) stray`, 'm').exec(out);
+		assert.ok(m, `${f} is counted`);
+		assert.equal(+m[1], 0, `${f}: run node scripts/pxcount.mjs -v`);
+	}
+});

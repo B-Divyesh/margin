@@ -28,6 +28,7 @@
 import { isHidden } from '/lib/timefilter.js';
 import { weightsNear, FocusVote } from '/lib/vote.js';
 import { PALETTE, byline, rgba, luminance, toneOf } from '/lib/mark.js';
+import { TOKENS } from '/lib/tokens.js';
 
 const DOMPurify = window.DOMPurify;      // loaded by index.html before any module
 const ATOMIC = 'pre, table, figure, svg, math, .code, .eq';
@@ -54,58 +55,79 @@ const KEYBOARD = { preventScroll: true, focusVisible: true };
 // The label of an edit (.mg-by) floats at the start of the edit, so it costs no line. It is set smaller than
 // the text; a zero-width space at the size of the text (.72 x 1.3889 = 1) gives the float the line box of the
 // first line, so label and text share a baseline in any face and at any line height.
-const STYLE = `
-:root{${vars(PALETTE.light)}}
-:root[data-mg-tone="dark"]{${vars(PALETTE.dark)}}
+//
+// Lengths come from the design tokens (design/tokens.json), here as --mg-s<n> (spacing) and --mg-r<n> (radii),
+// since the document has no access to the shell's style sheet. Claude's boxes hang their rule and padding
+// into the left margin when the page has one (data-mg-hang, set by measureHang()), so that the text of a
+// note starts where the author's text starts.
+const tone = t => { const c = TOKENS.color[t]; return { ...PALETTE[t], dim: c.ink2, ok: c.ok, ins: c.ins, del: c.del, shade: c['shade-2'] }; };
+const FACES = TOKENS.faces.join('\n');
+const FIXED = [
+	`--mg-ui:${TOKENS.font.ui}`, `--mg-mono:${TOKENS.font.mono}`,
+	...Object.entries(TOKENS.space).map(([k, v]) => `--mg-s${k}:${v}px`),
+	...Object.entries(TOKENS.size).map(([k, v]) => `--mg-h-${k}:${v}px`),
+	...['cap', 'meta', 'ui', 'strong', 'key'].map(k => { const [face, size, lh, w] = TOKENS.type[k]; return `--mg-t-${k}:${w} ${size}px/${lh}px var(--mg-${face === 'mono' ? 'mono' : 'ui'})`; }),
+	`--mg-r4:${TOKENS.radius.sm}px`, `--mg-r6:${TOKENS.radius.md}px`, `--mg-r8:${TOKENS.radius.lg}px`,
+	`--mg-line:${TOKENS.line.rule}px`, `--mg-focus:${TOKENS.line.focus}px`, `--mg-hang:${TOKENS.space['4'] + TOKENS.line.rule}px`,
+].join(';');
+const STYLE = `${FACES}
+:root{${FIXED};${vars(tone('light'))}}
+:root[data-mg-tone="dark"]{${vars(tone('dark'))}}
 .mg{color:var(--mg-ink)}
-.mg-note,.mg-draw,.mg-scene,.mg-run,.mg.mg-rewrite{position:relative;border-left:3px solid var(--mg-accent);background:var(--mg-bg);max-width:84ch;border-radius:0 4px 4px 0}
-.mg-note,.mg-draw,.mg-scene,.mg-run{margin:10px 0 14px;padding:8px 30px 9px 14px;font-size:.96em;line-height:1.5;clear:both}
-.mg.mg-rewrite{padding:6px 30px 7px 14px}
-li>.mg-note,dd>.mg-note{margin:8px 0 6px}
-.mg-note p{margin:.35em 0}.mg-note p:first-child{margin-top:0}.mg-note p:last-child{margin-bottom:0}
+.mg-note,.mg-draw,.mg-scene,.mg-run,.mg.mg-rewrite{position:relative;border-left:var(--mg-line) solid var(--mg-accent);background:var(--mg-bg);max-width:none;border-radius:0 var(--mg-r6) var(--mg-r6) 0}
+.mg-note,.mg-draw,.mg-scene,.mg-run{margin:var(--mg-s4) 0 var(--mg-s6);padding:var(--mg-s3) var(--mg-s8) var(--mg-s3) var(--mg-s4);font-size:.96em;line-height:1.5;clear:both}
+.mg.mg-rewrite{padding:var(--mg-s2) var(--mg-s8) var(--mg-s2) var(--mg-s4)}
+:root[data-mg-hang] :is(.mg-note,.mg-draw,.mg-scene,.mg-run,.mg.mg-rewrite){margin-left:calc(-1 * var(--mg-hang))}
+li>.mg-note,dd>.mg-note{margin:var(--mg-s2) 0 var(--mg-s2)}
+.mg-note p{margin:.4em 0}.mg-note p:first-child{margin-top:0}.mg-note p:last-child{margin-bottom:0}
 .mg-note ul,.mg-note ol{margin:.3em 0;padding-left:1.3em}.mg-note li{margin:.15em 0}
-.mg-note pre{margin:.5em 0;padding:8px 10px;background:var(--mg-code);border:0;overflow-x:auto;font-size:.92em}
+.mg-note pre{margin:.5em 0;padding:var(--mg-s2) var(--mg-s3);background:var(--mg-code);border:0;border-radius:var(--mg-r4);overflow-x:auto;font-size:.88em}
 .mg-note code,.mg-rewrite code{color:inherit}
-.mg-note table{border-collapse:collapse;margin:.4em 0;font-size:.95em}.mg-note td,.mg-note th{border:1px solid var(--mg-rule);padding:3px 8px;text-align:left}
-.mg-note dl{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:2px 12px;margin:.3em 0}.mg-note dt{font-weight:600}.mg-note dd{margin:0}
-.mg-note.mg-live::after{content:"";display:inline-block;width:.5em;height:1em;margin-left:2px;vertical-align:text-bottom;background:var(--mg-accent);animation:mg-blink 1s steps(2) infinite}
+.mg-note table{border-collapse:collapse;margin:.4em 0;font-size:.95em}.mg-note td,.mg-note th{border:1px solid var(--mg-rule);padding:var(--mg-s1) var(--mg-s2);text-align:left}
+.mg-note dl{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:var(--mg-s0_5) var(--mg-s3);margin:.3em 0}.mg-note dt{font-weight:600}.mg-note dd{margin:0}
+.mg-note.mg-live::after{content:"";display:inline-block;width:.5em;height:1em;margin-left:var(--mg-s0_5);vertical-align:text-bottom;background:var(--mg-accent);animation:mg-blink 1s steps(2) infinite}
 .mg-ask{border-left-style:dashed}
-.mg-by{float:left;margin:0 .8em 0 0;font:inherit;font-size:.72em;font-weight:700;font-style:normal;letter-spacing:.06em;text-transform:uppercase;white-space:nowrap;color:var(--mg-accent);user-select:none;-webkit-user-select:none}
+.mg-by{float:left;margin:0 .75em 0 0;font:inherit;font-size:.72em;font-weight:600;font-style:normal;letter-spacing:.06em;text-transform:uppercase;white-space:nowrap;color:var(--mg-accent);user-select:none;-webkit-user-select:none}
 .mg-by::before{content:"\\200b";font-size:1.3889em;font-weight:400;letter-spacing:0}
-.mg-by:has(+.mg-body>:is(ul,ol,dl,pre,table):first-child),.mg-draw>.mg-by,.mg-scene>.mg-by{float:none;display:block;margin:0 0 .2em}
+.mg-by:has(+.mg-body>:is(ul,ol,dl,pre,table):first-child),.mg-draw>.mg-by,.mg-scene>.mg-by{float:none;display:block;margin:0 0 var(--mg-s1)}
 .mg-run>.mg-by{float:none;margin:0}
-.mg-gloss{color:inherit;border-bottom:2px dotted var(--mg-accent);cursor:help;position:relative}
-.mg-gloss:not([data-open]):is(:hover,:focus-visible)::before{content:attr(data-def);position:absolute;left:0;top:100%;margin-top:5px;z-index:20;width:max-content;max-width:min(46ch,70vw);padding:6px 10px;color:var(--mg-ink);background:var(--mg-bg);border:1px solid var(--mg-rule);border-left:3px solid var(--mg-accent);font-size:.9em;line-height:1.4;font-style:normal;font-weight:400;white-space:normal;box-shadow:0 4px 14px rgb(0 0 0 / .18)}
-.mg-def{font-style:italic;font-weight:400;background:var(--mg-bg);border-radius:3px;padding:.1em .15em .1em 0;-webkit-box-decoration-break:clone;box-decoration-break:clone}
+.mg-gloss{color:inherit;border-bottom:var(--mg-line) dotted var(--mg-accent);cursor:help;position:relative}
+.mg-gloss:not([data-open]):is(:hover,:focus-visible)::before{content:attr(data-def);position:absolute;left:0;top:100%;margin-top:var(--mg-s1);z-index:20;width:max-content;max-width:min(46ch,70vw);padding:var(--mg-s2) var(--mg-s3);color:var(--mg-ink);background:var(--mg-bg);border:1px solid var(--mg-rule);border-left:var(--mg-line) solid var(--mg-accent);border-radius:0 var(--mg-r6) var(--mg-r6) 0;font-size:.9em;line-height:1.45;font-style:normal;font-weight:400;white-space:normal;box-shadow:0 var(--mg-s2) var(--mg-s6) var(--mg-shade)}
+.mg-def{font-style:italic;font-weight:400;color:var(--mg-say);background:var(--mg-bg);border-radius:var(--mg-r4);padding:.1em .2em .1em 0;-webkit-box-decoration-break:clone;box-decoration-break:clone}
 .mg-gloss:not([data-open])+.mg-def{display:none}
-.mg-draw{padding:10px 30px 8px 14px}.mg-draw svg{display:block;max-width:100%;height:auto;color:var(--mg-ink)}
-.mg-run{display:flex;flex-wrap:wrap;gap:8px;align-items:center;font-size:.9em}.mg-run code{flex:1 1 30ch;overflow-wrap:anywhere}
-.mg-x,.mg-btn{font:inherit;font-size:max(.8em,13px);font-style:normal;font-weight:400;line-height:1;color:var(--mg-ink);background:none;border:1px solid var(--mg-accent);border-radius:4px;padding:3px 7px;cursor:pointer;user-select:none;-webkit-user-select:none}
+.mg-draw{padding:var(--mg-s3) var(--mg-s8) var(--mg-s2) var(--mg-s4)}.mg-draw svg{display:block;max-width:100%;height:auto;color:var(--mg-ink)}
+.mg-run{display:flex;flex-wrap:wrap;gap:var(--mg-s2) var(--mg-s3);align-items:center;padding-block:var(--mg-s2)}
+.mg-run code{flex:1 1 30ch;min-width:0;font-family:var(--mg-mono);font-size:.86em;line-height:1.6;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.mg-run:is(.mg-cur,:focus-within) code{white-space:pre-wrap;overflow-wrap:anywhere}
+.mg-x,.mg-btn{font:var(--mg-t-ui);font-weight:500;line-height:1;font-style:normal;color:var(--mg-ink);background:none;border:1px solid var(--mg-rule);border-radius:var(--mg-r4);padding:0 var(--mg-s2);cursor:pointer;user-select:none;-webkit-user-select:none}
+.mg-btn{display:inline-flex;align-items:center;min-height:var(--mg-h-sm)}
+.mg-btn:hover{background:var(--mg-code);border-color:var(--mg-accent)}
+.mg-run>.mg-btn{min-height:var(--mg-h-md);font-weight:600}
 .mg-x::before{content:"\\2715"}
-.mg-x{position:absolute;top:3px;right:3px;display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;min-width:24px;min-height:24px;padding:0;font-size:14px;border-color:transparent;opacity:0}
+.mg-x{position:absolute;top:var(--mg-s1);right:var(--mg-s1);display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;min-width:var(--mg-h-sm);min-height:var(--mg-h-sm);padding:0;color:var(--mg-dim);border-color:transparent;opacity:0}
 .mg:hover>.mg-x,.mg-cur>.mg-x,.mg:focus-visible>.mg-x,.mg-x:hover,.mg-x:focus-visible{opacity:1}
-.mg-x:hover,.mg-x:focus-visible{border-color:var(--mg-accent)}
-.mg-def>.mg-x{position:static;opacity:1;vertical-align:middle;margin:-6px 0 -5px 1px}
-.mg-orig-btn,.mg-cmp-btn{float:right;box-sizing:border-box;min-height:24px;margin:.05em 0 0 .8em}
-.mg-orig-btn[aria-pressed="true"]{background:var(--mg-accent);color:var(--mg-bg)}
-.mg:focus-visible,.mg-x:focus-visible,.mg-btn:focus-visible,.mg-tick:focus-visible{outline:2px solid var(--mg-accent);outline-offset:2px}
+.mg-x:hover,.mg-x:focus-visible{border-color:var(--mg-rule);background:var(--mg-code);color:var(--mg-ink)}
+.mg-def>.mg-x{position:static;opacity:1;vertical-align:middle;margin:calc(-1 * var(--mg-s1)) 0 calc(-1 * var(--mg-s1)) 1px}
+.mg-orig-btn,.mg-cmp-btn{float:right;box-sizing:border-box;min-height:var(--mg-h-sm);margin:.05em 0 0 var(--mg-s2)}
+.mg-orig-btn[aria-pressed="true"]{background:var(--mg-accent);border-color:var(--mg-accent);color:var(--mg-bg)}
+.mg:focus-visible,.mg-x:focus-visible,.mg-btn:focus-visible,.mg-tick:focus-visible{outline:var(--mg-focus) solid var(--mg-accent);outline-offset:var(--mg-focus)}
 .mg-off:not(.mg-gloss),.mg-replaced:not(.mg-orig){display:none !important}
 .mg-replaced.mg-orig{text-decoration:line-through;text-decoration-color:var(--mg-accent);text-decoration-thickness:1px;opacity:.8}
 .mg-gloss.mg-off{border:0;cursor:auto}
 .mg-gloss.mg-off::before,.mg-gloss.mg-off+.mg-def{display:none}
-#mg-focus{position:absolute;width:2px;border-radius:1px;background:var(--mg-mark);opacity:.9;pointer-events:none;z-index:9;transition:top .18s ease,height .18s ease,left .18s ease,opacity .3s}
-#mg-focus[data-source="gaze"]{width:0;border-radius:0;background:none;border-left:2px dotted var(--mg-mark)}
+#mg-focus{position:absolute;width:var(--mg-line);border-radius:1px;background:var(--mg-mark);opacity:.9;pointer-events:none;z-index:9;transition:top .16s cubic-bezier(.2,0,0,1),height .16s cubic-bezier(.2,0,0,1),left .16s cubic-bezier(.2,0,0,1),opacity .24s}
+#mg-focus[data-source="gaze"]{width:0;border-radius:0;background:none;border-left:var(--mg-line) dotted var(--mg-mark)}
 #mg-ticks{position:absolute;left:0;top:0;width:0;height:0;z-index:9}
-.mg-tick{position:absolute;width:24px;height:24px;margin:0;padding:0;border:0;border-radius:4px;background:none;cursor:pointer}
-.mg-tick::before{content:"";position:absolute;left:4px;top:5px;height:14px;border-left:3px dotted var(--mg-accent)}
+.mg-tick{position:absolute;width:var(--mg-h-sm);height:var(--mg-h-sm);margin:0;padding:0;border:0;border-radius:var(--mg-r4);background:none;cursor:pointer}
+.mg-tick::before{content:"";position:absolute;left:var(--mg-s1);top:var(--mg-s1);height:var(--mg-s4);border-left:calc(var(--mg-line) + 1px) dotted var(--mg-accent)}
 .mg-tick:hover{background:var(--mg-bg)}
-[data-mg]{scroll-margin-top:90px}
+[data-mg]{scroll-margin-top:calc(var(--mg-s16) + var(--mg-s6))}
 .mg-flash{animation:mg-flash 1.6s ease-out 1}
-.mg-step{outline:2px solid var(--mg-accent);outline-offset:5px;border-radius:2px}
-.mg-at{outline:1px dashed var(--mg-accent);outline-offset:5px;border-radius:2px}
-.mg-phrase{background:color-mix(in srgb,var(--mg-accent) 24%,transparent);border-radius:2px}
+.mg-step{outline:var(--mg-focus) solid var(--mg-accent);outline-offset:var(--mg-s1);border-radius:var(--mg-s0_5)}
+.mg-at{outline:1px dashed var(--mg-accent);outline-offset:var(--mg-s1);border-radius:var(--mg-s0_5)}
+.mg-phrase{background:color-mix(in srgb,var(--mg-accent) 24%,transparent);border-radius:var(--mg-s0_5)}
 @keyframes mg-blink{50%{opacity:0}}
-@keyframes mg-flash{0%{box-shadow:0 0 0 3px var(--mg-accent)}100%{box-shadow:0 0 0 3px transparent}}
+@keyframes mg-flash{0%{box-shadow:0 0 0 calc(var(--mg-line) + 1px) var(--mg-accent)}100%{box-shadow:0 0 0 calc(var(--mg-line) + 1px) transparent}}
 @media (prefers-reduced-motion:reduce){.mg-live::after,.mg-flash{animation:none}#mg-focus{transition:none}}
 `;
 
@@ -156,9 +178,15 @@ export class DocView {
 		this.measureTone();
 		this.#labelCells(d);
 		this.tagBlocks();
+		this.measureHang();
 		this.#wire();
 		for (const e of [...edits].sort((a, b) => a.t - b.t)) this.apply(e, { quiet: true });
 		this.refreshFilter();
+		// The faces of the page and of Claude's boxes load after the first layout and change the height of the
+		// text: wait for them (at most 800 ms), so that the reading place is put back on the final layout.
+		void d.body?.offsetHeight;
+		await Promise.race([d.fonts?.ready, new Promise(r => setTimeout(r, 800))]);
+		this.measureHang();
 		this.hooks.onReady?.();
 	}
 
@@ -271,6 +299,19 @@ export class DocView {
 		return { tone, ground, L };
 	}
 
+	/**
+	 * measureHang() - let Claude's boxes hang their rule into the left margin only where the page has one: the text
+	 * of the first passages starts at least --mg-hang plus 8 px from the left edge of the window. A page set edge to
+	 * edge keeps its boxes inside the text column. The shell calls it before it puts the reading place back after a
+	 * resize, so that the boxes do not change width after the place is put.
+	 */
+	measureHang() {
+		const d = this.dom; if (!d?.documentElement) return;
+		const lefts = this.blocks.slice(0, 40).map(b => b.el.getBoundingClientRect()).filter(r => r.width > 0).map(r => r.left);
+		const hang = TOKENS.space['4'] + TOKENS.line.rule + TOKENS.space['2'];
+		d.documentElement.toggleAttribute('data-mg-hang', lefts.length > 0 && Math.min(...lefts) >= hang);
+	}
+
 	/** calm() - true when the reader asked the system for less motion: scripted scrolls and flights then jump. */
 	calm() { return !!this.win?.matchMedia?.('(prefers-reduced-motion: reduce)').matches; }
 
@@ -332,7 +373,7 @@ export class DocView {
 			raf = w.requestAnimationFrame(() => { raf = 0; const b = this.#blockOf(e.target); if (b) this.hover = { id: b.id, t: Date.now() }; this.hooks.onPointerMove?.(e.clientX, e.clientY); });
 		}, { passive: true });
 		w.addEventListener('scroll', () => { this.#placeMarker(); this.hooks.onScroll?.(); }, { passive: true });
-		w.addEventListener('resize', () => this.#placeMarks());
+		w.addEventListener('resize', () => { this.measureHang(); this.#placeMarks(); });
 		// Text that opens or closes (a definition, an original, a scene step) moves what follows: the marks follow.
 		new w.ResizeObserver(() => this.#placeMarks()).observe(d.body);
 		// The page may follow the desktop's colour scheme: measure it again when that changes.
