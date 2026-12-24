@@ -19,12 +19,13 @@ it does, how it is built, how to run it, and what was measured.
 ## Map
 
       ┌──────────────────────── browser window (--app) ────────────────────────┐
-      │ bar: Margin  title  kind  Edits [Show all|Hide last N unit|Hide all]    │
+      │ bar: Margin  title  kind  repo ⎇ branch  Edits [Show all|Hide last N]   │
       │                                      Audio  Eyes  Settings  Workspace  │
       │ ┌───────────── document (iframe, scripts off) ──────────┐ ┌─ side ────┐ │
       │ │ original text                                         │ │ code      │ │
       │ │ ▌note written by Claude, second colour                │ │ terminal  │ │
       │ │ original text   ◀ pointer + caption                   │ │ machine   │ │
+      │ │                                                        │ │ GitHub    │ │
       │ └────────────────────────────────────────────────────────┘ └───────────┘ │
       │ ask line: [passage in focus]  type, or hold Space and talk  Deeper  Ask │
       └───────────────┬──────────────────────────────────────────────────────────┘
@@ -32,6 +33,7 @@ it does, how it is built, how to run it, and what was measured.
       ┌───────────────┴───────────────┐
       │ margin (Rust, one process)    │──stdin/stdout──▶ claude -p (stream-json)   your subscription
       │ files, edits, sessions        │──HTTPS─────────▶ Mistral Voxtral           only when used
+      │ codebases (git, gh)           │──HTTPS─────────▶ GitHub API                only while its tab is shown
       └───────────────────────────────┘
 
 | Section | Subject |
@@ -83,6 +85,7 @@ Optional parts:
 | `margin FILE ...` | Open each file (HTML, Markdown, text) in a window of its own. The server is started if none runs. |
 | `margin -- FILE` | The same for a name that begins with `-`. |
 | `margin status` | Print the server state, the browser profile, the window class and, under Hyprland, Margin's windows. |
+| `margin codebase FILE [--json]` | Print the codebases a document refers to, with points, reasons and the time taken (section 7.11.1). Writes nothing. |
 | `margin stop` | Stop the server. |
 | `margin serve [--port N]` | Run the server in the foreground. |
 | `margin --wm-class` | Print the window class alone. The install script reads it. |
@@ -272,7 +275,13 @@ Configuration is `~/.config/margin/config.json`; every key is optional.
 | `window.grantMedia` | `true` | Allow camera and microphone in advance for Margin's address. Own profile only. |
 | `server.lingerMinutes` | `10` | Stop the server this long after the last window closed. `0`: never. |
 | `opener` | `"xdg-open"` | Command that opens a web link of a document; the address is added as its last argument. |
-| `projectRoots` | `[]` | Directories that hold your repositories, searched for the project a document refers to (section 7.1). |
+| `projectRoots` | `[]` | Directories that hold your repositories, searched for the codebase a document refers to (sections 7.1, 7.11). |
+| `connections.scanDepth` | `3` | How deep each `projectRoots` entry is searched for checkouts. |
+| `connections.cloneDir` | `"~/src"` | Where **Clone** puts a repository: `<cloneDir>/<name>`, or `<cloneDir>/<owner>/<name>` when the name is taken (7.11.3). |
+| `connections.cloneWith` | `"auto"` | `"gh"`, `"git"`, or `"auto"`: `gh repo clone` when gh is installed and signed in, else `git clone` over HTTPS. |
+| `connections.githubApi` | `"https://api.github.com"` | The GitHub API address (GitHub Enterprise). `MARGIN_GITHUB_API` overrides it. |
+| `connections.defaults` | `{}` | Connectors on for every document of a kind: `{ "spec": ["linear"] }`; a word matches a connector whose name holds it (7.11.5). |
+| `connections.hostMap` | `{}` | More link hosts that suggest a connector: `{ "tracker.example.com": "jira" }`. |
 | `editor` | `"builtin"` | Command for **Open in editor**, with `{file}` and `{line}`. |
 | `follow.enabled`, `follow.maxPerHour` | `true`, `40` | Background Claude calls that link a specification to code (section 7.3). |
 | `coach.enabled` | `true` | Short Claude calls nobody asked for, while the reader types code (section 7.9). `false` stops all of them. |
@@ -360,14 +369,14 @@ The document is never modified on disk. Edits are stored in
 The bar is one row at every window width from 600 px up. Nothing in it wraps and nothing is
 cut off; what gives way is decided by what fits.
 
-    Margin  title  [kind]   EDITS [Show all][Hide last 30 min][Hide all] 3 edits     Audio Eyes Settings Workspace
-    Margin  title  [kind]   [Edits: shown 3]                                         Audio Eyes Settings Workspace
-    Margin  titl…  [Edits: 2 of 3]                                                   Audio Eyes Settings Workspace
+    Margin  title  [kind] [repo ⎇ main ●]  EDITS [Show all][Hide last 30 min][Hide all] 3 edits  Audio Eyes Settings Workspace
+    Margin  title  [kind] [repo ⎇ main]    [Edits: shown 3]                                      Audio Eyes Settings Workspace
+    Margin  titl…  [Edits: 2 of 3]                                                               Audio Eyes Settings Workspace
 
-| Window width | Edits control | Kind chip |
-|--------------|---------------|-----------|
+| Window width | Edits control | Kind chip and codebase chip |
+|--------------|---------------|-----------------------------|
 | 1100 px or more, and it fits | three positions in the bar (section 3) | shown |
-| narrower | one button that opens the same three positions below it | shown while it fits |
+| narrower | one button that opens the same three positions below it | shown while they fit |
 | under 760 px | the button, with a shorter face | not shown |
 
 The title is cut with "…" before any control is; its tooltip is the path. **Calibrate** is in
@@ -1571,9 +1580,13 @@ the way to find out.
 - Claude can open the pane, propose code, give a hint and walk the reader through the document
   (7.8). While the reader writes code a coach may put one line under the code; it never moves
   the caret, takes the keyboard, saves or runs anything (7.10).
+- The project is the codebase the document refers to: the repository it lies in, one it links
+  (found on this machine by its remote address), or one its header names. A second chip shows
+  it with its branch; a linked repository that is not on the machine can be cloned. The GitHub
+  tab shows its issues, pull requests and CI (7.11).
 
     open document
-         │  analyse(): keyword weights, file name, git ancestry, file paths named in the text
+         │  analyse(): keyword weights, file name; resolve(): codebases (7.11.1)
          ▼
     kind + project ───────────▶ chip "spec · shop"
          │
@@ -1599,17 +1612,10 @@ kind
 
 project
 : The repository the document refers to. Each candidate repository collects points; the best
-  one with 3 or more points is taken.
-
-| Signal | Points |
-|--------|--------|
-| The document lies inside the repository | 5 |
-| A file path named in the text exists there (per file, at most 10 files) | 2 |
-| The text holds a `github.com/owner/name` address equal to the repository's origin | 6 |
-| The text names the repository's directory | 2 |
-
-Candidates are the repository the document lies in, the repositories in the document's
-directory and in its parent, and the repositories under each `projectRoots` entry.
+  one with 3 or more points is taken. The candidates and their points come from the codebase
+  resolver, section 7.11.1: the repository the document lies in, the repositories in its
+  directory and in its parent, the checkouts under each `projectRoots` entry, and those the
+  document's links, clone commands and header name.
 
 folder
 : A directory that is no repository can be the project as well: the lesson files beside a
@@ -2486,6 +2492,269 @@ counts at those models' prices; a larger model may think longer, which was not m
 | `Right` or `Enter`, `Left`, `Esc` | In a walk, while the keyboard is in the document: next step, step before, end. |
 | **Coach** in the strip | `calm`, `eager`, `off`, quiet for 5 or 30 minutes. |
 
+### 7.11 Connections: codebases, GitHub, connectors
+
+**Key points**
+
+- Opening a document finds the codebases it refers to: the repository it lies in, the
+  repositories its links name (matched to checkouts on this machine by remote address, linked
+  worktrees included), and one its front matter or `<meta name="codebase">` names. The best one
+  roots the workspace: editor, terminal, Claude's working directory, code links (7.11.1).
+- A chip in the bar names the codebase, its branch and whether anything is uncommitted; a click
+  lists every candidate with its reasons, switches the root, lets Claude read a second
+  codebase, and clones a linked repository that is not on the machine (7.11.2, 7.11.3).
+- The GitHub tab shows the repository's pull requests, issues, CI and README; the Connections
+  tab switches MCP servers and claude.ai connectors per document. The choices are stored in the
+  document's `connections.json`, whose format is fixed in 7.11.4.
+
+Source files
+: `src/connections.rs` (resolver, clone, `connections.json`, routes),
+  `src/connections/github.rs` (GitHub), `src/connections/mcp.rs` (connectors),
+  `web/connections.js`, `web/connections.css`, `web/lib/forge.js`.
+
+    open document ──▶ resolve(): signals of the text  ─┐
+                       checkouts under projectRoots ───┼─▶ candidates, points, reasons
+                       (index kept, checked by mtime)  ─┘        │
+                                                                 ├─▶ best local ≥ 3 ─▶ workspace root
+                                                                 ├─▶ other local ≥ 6 ─▶ Claude --add-dir
+                                                                 └─▶ best remote ≥ 3 ─▶ "clone owner/name?"
+
+#### 7.11.1 The resolver
+
+One plain-language line: every checkout the document could mean collects points for each piece
+of evidence; the reader sees the evidence.
+
+    points(c) = Σₛ wₛ · nₛ(c) · f(c, s)
+
+where
+
+- c: a candidate, a checkout on this machine or a repository address with no checkout;
+- s: one signal of the table below;
+- wₛ: the weight of s;
+- nₛ(c): how often s holds for c, capped as the table says;
+- f(c, s): 1 when s matches the checkout's `origin` (or its only remote), ½ when it matches
+  another remote such as `upstream`.
+
+| Signal s | wₛ | Cap |
+|----------|----|-----|
+| The document lies inside the checkout | 5 | |
+| The header names it: front matter `repo`, `repository`, `codebase`, `project`, `source`, `github`, `root` or `code`; `<meta name="codebase">` or `"repository"`; `<link rel="vcs-git">` | 20 | |
+| The text links the repository (`github.com`, `gitlab.com`, `codeberg.org`, `bitbucket.org`, `git.sr.ht`, raw GitHub addresses, gists, `git@host:owner/name`) | 6 | once per repository |
+| A link to a file at lines (`/blob/REF/PATH#L3-L9`) whose file exists in the checkout | 3 | 5 files |
+| The links point at the branch the checkout has out | 1 | |
+| The text clones it (`git clone URL`, `gh repo clone owner/name`) | 4 | |
+| A file path named in the text exists there (code-block titles such as `title="src/a.rs"` count) | 2 | 10 files |
+| The text names the checkout's directory as a word (not inside an address) | 2 | |
+| The reader chose it, or cloned it, for a document of the same directory | 4 | only with another signal |
+
+A repository the text links that has no checkout scores `6 + min(n − 1, 4)` for n links, 4 for
+a clone command, 20 when the header names it. The best checkout with 3 points or more becomes
+the root; a tie goes to a checkout, then to the main work tree of its repository. Every other
+checkout of a different repository with 6 points or more is an extra codebase (7.11.2).
+
+Worked example, the document `notes/plan.md` of `test/e2e/connections.test.js`, which links
+`acme/widget-lib` three times (once to `src/widget.rs#L3-L5`, once to issue 7):
+
+| Checkout | Signals | Points |
+|----------|---------|--------|
+| `code/libs/widget-lib` (origin `git@github.com:acme/widget-lib.git`) | links 6, linked file exists 3 × 1, branch `main` 1 | 10 |
+| `code/shop` (origin `acme/shop`) | none | 0, not listed |
+
+Git is read from its files, not by running git: `.git` as a directory or as a file (a linked
+worktree), `commondir`, the `[remote]` sections of `config`, loose refs, `packed-refs`. A
+repository in reftable format (`git init --ref-format=reftable`) is asked with
+`git rev-parse` (`--no-optional-locks`, `GIT_TERMINAL_PROMPT=0`). Linked worktrees of an
+indexed repository are candidates even outside `projectRoots`.
+
+The checkouts under `projectRoots` (to `connections.scanDepth`, hidden directories and
+`node_modules`-like names skipped, no descent into a checkout) are kept in an index. Each use
+compares the modification times of the directories read and of each `config`; a change
+rebuilds it.
+
+Program output of `margin codebase` on this machine (`projectRoots: ["~"]`, 30 checkouts,
+44 directories read), three runs per process, five processes, load average 5 on 8 threads:
+
+| Document | First run (builds the index) | Later runs |
+|----------|------------------------------|------------|
+| `test/fixtures/prd.md`, 628 bytes | 3.1 ms | 0.43 to 0.45 ms |
+| a 400-byte note that links a repository not on this machine | 14.0 ms | 0.9 to 1.4 ms |
+| `test/fixtures/lesson.md`, 679 bytes | 3.2 ms | 0.41 to 0.43 ms |
+| `README.md`, 195 kB, 113 file paths named | 9.7 to 18.9 ms | 5.3 to 10.3 ms |
+
+Warning: the 10 ms budget holds for ordinary documents, not for this README. It names 113 file
+paths, and every one of the 30 checkouts is looked at for them: one `stat` per path whose first
+directory exists there, at most 40 per checkout, and one search of the 195 kB text per
+directory name. With the machine loaded by other builds (load average 7 on 8 threads) it took
+12.5 to 13.6 ms with the index kept.
+
+Program output of `margin codebase` on the worked example, rebuilt in a temporary directory
+(shown as `/tmp/x`; `projectRoots` and `connections.cloneDir` inside it):
+
+    $ margin codebase notes/plan.md
+    /tmp/x/notes/plan.md
+      resolved in 0.32, 0.15, 0.16 ms (first run, then the index); 2 checkouts seen, 5 directories read
+       10.0  workspace  /tmp/x/code/libs/widget-lib
+                        the text links to github.com/acme/widget-lib 3 times
+                        1 linked file at lines exists here
+                        the links point at branch main, which is checked out here
+
+#### 7.11.2 The chip, switching, extra codebases
+
+    [widget-lib ⎇ main ●]        name of the root, its branch, ● when git status shows changes
+    [clone acme/tool?]           no checkout: the best candidate is a repository to clone
+    [cloning acme/tool 45%]      a clone under way
+
+The chip stands after the kind chip and gives way with it (2.1). Its tooltip holds the path,
+the branch and upstream with ahead and behind, the count of changed and untracked files, and
+the reasons. The status comes from `git status --porcelain=v2 --branch`, kept 3 s, asked again
+every 15 s while the window has focus and when it gets focus.
+
+A click opens a popover with every candidate: name, branch, points, reasons, `worktree` for a
+linked worktree, and per candidate
+
+- **Root the workspace here**: the same correction as the project list of the kind chip
+  (7.1); it is stored in `work.json` and remembered for the document's directory (the
+  history signal);
+- **Claude may read it too**: an extra codebase. Claude is started with `--add-dir` for each
+  (at most 4); its next question starts a process that has them;
+- **Clone into …** for a repository with no checkout, with the command it runs, and **Not now**.
+
+A click on a link in the document to a file of the root (`/blob/` or a raw address, of the
+origin or of another remote) opens the file in the editor at the linked lines; one to an issue
+or pull request of the repository opens it in the GitHub tab. Shift+click leaves the link to
+the browser.
+
+#### 7.11.3 Clone on demand
+
+Only a repository the document links (a remote candidate) can be cloned, into
+`<cloneDir>/<name>`, or `<cloneDir>/<owner>/<name>` when the name is taken by another
+repository. The destination must not exist; one clone per repository runs at a time.
+
+    gh repo clone OWNER/NAME DEST -- --filter=blob:none --progress     gh installed and signed in
+    git clone --filter=blob:none --progress https://HOST/OWNER/NAME.git DEST    otherwise
+
+`--filter=blob:none` is a partial clone: all commits and trees, file contents fetched when
+first read. The child gets `GIT_TERMINAL_PROMPT=0`, `GCM_INTERACTIVE=never` and
+`GH_PROMPT_DISABLED=1`: a private repository without credentials fails instead of waiting for
+a password. Progress lines (`Receiving objects:  45%`) become events, at most one per 120 ms;
+the chip and the popover show the phase and the percentage. At the end the clone becomes the
+document's root (`work.json`, the history, `connections.json` with `by: "clone"`); a failure
+shows git's last line, with any token removed.
+
+Program output of `node scripts/conntime.mjs --real-clone BurntSushi/ripgrep`: from **Clone**
+to the workspace rooted at the clone, 1.63 s; 6.8 MB on disk.
+
+#### 7.11.4 connections.json
+
+`<data>/docs/<document>/connections.json` holds what was found and what the reader chose. Margin
+writes it when the document is opened and on every change; it is written atomically. The agent
+reads it to start Claude with the codebases and connectors of the document.
+
+    {
+      "version": 1,
+      "codebase": {
+        "primary":  { "root": "/abs/path", "key": "github.com/acme/widget-lib", "branch": "main", "by": "guess" },
+        "extra":    [ { "root": "/abs/other", "key": "github.com/acme/lib" } ],
+        "extraOn":  [ "/abs/path/added/by/the/reader" ],
+        "extraOff": [ "/abs/path/taken/out/by/the/reader" ],
+        "dismissed": [ "github.com/acme/tool" ]
+      },
+      "connectors": {
+        "on":  [ "posthog" ],
+        "off": [ "claude.ai Linear" ],
+        "effective": [ "posthog" ]
+      },
+      "updated": 1766600000000
+    }
+
+| Field | Meaning |
+|-------|---------|
+| `version` | 1. A reader of the file ignores fields it does not know. |
+| `codebase.primary` | The workspace root, or `null` (scratch directory). `key` is `host/owner/name` in lower case, `null` without a forge remote. `by`: `guess`, `reader` (chip or project list) or `clone`. |
+| `codebase.extra` | The extra codebases Claude gets with `--add-dir`, as computed: local candidates of another repository with 6 points or more, minus `extraOff`, plus `extraOn`, at most 4. |
+| `codebase.extraOn`, `extraOff`, `dismissed` | The reader's choices; `dismissed` holds repository keys no longer offered for cloning. |
+| `connectors.on`, `connectors.off` | Names the reader switched on or off for this document, as `claude mcp list` prints them. |
+| `connectors.effective` | The names Claude may use for this document: `on`, plus those `connections.defaults` turns on for the document's kind, minus `off`. Every other known name (`<cache>/connectors.json`) is to be denied. |
+| `updated` | Milliseconds since 1970. |
+
+Note: Margin's own Claude process is started with no MCP servers (section 8). The connectors
+of `effective` are meant for a separate tool session that the agent starts; until it does,
+switching a connector on changes this file and nothing else.
+
+#### 7.11.5 Connectors
+
+The Connections tab lists what `claude mcp list` prints, by name, kind (`claude.ai`, `plugin`
+or an MCP transport) and state (`Connected`, `Needs authentication`, ...). Addresses and
+commands are dropped when the output is read; only names and states are kept, in
+`<cache>/connectors.json`. The listing runs in the background in an empty directory (so no
+project `.mcp.json` is started), at most 40 s, when the tab is shown and the last listing is a
+day old, or on **Check again**. With the claude command replaced (`MARGIN_CLAUDE_CMD`, the
+tests) it runs only when `MARGIN_MCP_LIST_CMD` names a stand-in.
+
+Each connector has a switch per document. None is on unless the reader or
+`connections.defaults` turns it on; a link to a known host (`linear.app`, `sentry.io`,
+`figma.com`, `notion.so`, `slack.com`, `docs.google.com`, `miro.com`, `posthog.com`, ... and
+`connections.hostMap`) only marks the matching connector as suggested.
+
+The tab is offered when connectors are known, when the document has more than one codebase,
+or after **Connections tab** in the chip's popover.
+
+#### 7.11.6 The GitHub tab
+
+Offered when the root, or the best linked repository, is on github.com. Nothing is fetched
+until the tab is shown.
+
+| Part | Source |
+|------|--------|
+| Repository, description, CI of the checked-out branch with its checks | one GraphQL query |
+| Open pull requests (10) and issues (10), by last update; counts | the same query |
+| Issues and pull requests the document links (at most 10) | the same query, one alias each |
+| Workflow runs of the branch (6) | REST `/actions/runs`, with `If-None-Match` |
+| README | the checkout's own file, rendered locally; else REST `/readme` |
+
+Without a token the same tab is built from two unauthenticated REST calls (repository; open
+issues, pull requests among them), and says: "Not signed in to GitHub: public data only, 60
+requests an hour. To see private repositories and CI, run gh auth login in a terminal, then
+Refresh."
+
+The token is taken from `GH_TOKEN` or `GITHUB_TOKEN`, else from `gh auth token` (4 s at most:
+a locked keyring makes gh wait). It is held in memory only: never written, never logged, never
+put in an error message or sent to Claude. A failed lookup is not repeated for 60 s; a 401
+drops the token and asks gh once more.
+
+The last answer is kept in `<cache>/forge/<host>/<owner>/<name>.json` and served for 60 s.
+Offline, the tab shows the kept answer and its age: "Offline: the answer of 40 s ago".
+
+A click on an item opens it in the tab: its text, labels, last comments, and for a pull
+request its branches, size, review and CI state and changed files. Only the document's
+repository, or an item the document links, is fetched. **Ask about this** attaches the item to
+the next question (a chip in the ask line, removable like the others); Claude is told its
+head, its text and its last four comments, at most 2,800 characters (7.6). Nothing else of
+GitHub goes to Claude.
+
+Program output of `node scripts/conntime.mjs` (stand-in API in the same process, 30
+repositories under `projectRoots`):
+
+    resolve: inside a repository              1.04 ms (server, once per document; the first also builds the index); open over HTTP: first 31.4 ms, then median 2.5 ms
+      git status (porcelain v2)               7, 7, 4 ms
+    resolve: links a checkout under projectRoots   1.21 ms; open over HTTP: first 6.1 ms, then median 2.3 ms
+      GitHub panel (stand-in API, token from gh)   first 18.4 ms (server 16 ms), cached 0.9 ms, refresh with ETag 2.0 ms
+    resolve: links a repository not on this machine   0.18 ms; open over HTTP: first 1.7 ms, then median 1.3 ms
+
+The latency of the real GitHub API was not measured.
+
+#### 7.11.7 Routes
+
+| Route | Effect |
+|-------|--------|
+| `GET /api/doc/:id/connections` | The candidates, root, clone offer, GitHub key, linked items, connectors; writes `connections.json` if it changed. |
+| `GET /api/doc/:id/connections/status` | Branch, upstream, ahead, behind, changed, untracked of the root. |
+| `PUT /api/doc/:id/connections` | `{extra: {root, on}}`, `{connector: {name, on}}` or `{dismiss: key}`. |
+| `POST /api/doc/:id/connections/clone` | `{key}`: clone a remote candidate of this document. Events `clone`, `clone_done`, `clone_failed`. |
+| `GET /api/doc/:id/github[?refresh=1]` | The panel of the document's repository. |
+| `GET /api/doc/:id/github/item?number=N[&repo=owner/name]` | One issue or pull request. |
+| `GET /api/connectors[?refresh=1]` | The known connectors, the age of the listing, `running`. |
+
 ## 8. Design and security
 
 - The server is one Rust process: a thread-per-connection HTTP/1.1 server on the standard
@@ -2505,6 +2774,13 @@ counts at those models' prices; a larger model may think longer, which was not m
   `claude.settingSources` sets the value.
 - What Claude writes about files is checked on the server: an `open` or `propose` whose path
   leaves the workspace is dropped (7.8); a coach reply is reduced to four tags (7.9.3).
+- The GitHub token (from `gh auth token` or the environment) is held in memory only: it is
+  not written to disk or the log, is removed from any error text shown, and is not sent to
+  Claude. GitHub is asked only while its tab is shown, and only about the document's own
+  repository and the items the document links (7.11.6). A clone runs with prompts off and
+  only for a repository the document links, into `connections.cloneDir` (7.11.3); Claude is
+  not started with the clone's project settings (`--setting-sources ""`), so its
+  `.mcp.json` and hooks do not run.
 - The workspace reads and writes files only inside the project or scratch directory (checked
   after resolving symbolic links). The terminal is the reader's own shell with the reader's
   rights; Margin types into it only what the reader clicked, and never presses Enter.
@@ -2694,16 +2970,29 @@ model for a prompt of the same kind (the script's header gives the two measureme
       a folder of two lesson files        111 characters  ~42 tokens (estimated)
       40 names of 16 characters each      806 characters  ~301 tokens (estimated)
 
+### 9.6 Connections (program output)
+
+| Step | Value | Source |
+|------|-------|--------|
+| Resolve, 31 repositories under a root, a document that names none | 678 to 793 µs (5 runs) | `cargo test the_index_follows -- --nocapture` |
+| Resolve on this machine, 30 checkouts | 0.41 to 10.3 ms with the index; table in 7.11.1 | `margin codebase FILE` |
+| `git status --porcelain=v2 --branch` of a small repository | 2 to 7 ms | `scripts/conntime.mjs` |
+| GitHub tab, stand-in API: first, kept, refresh with ETag | 18.4, 0.9, 2.0 ms | `scripts/conntime.mjs` |
+| Real partial clone of BurntSushi/ripgrep, **Clone** to rooted workspace | 1.63 s, 6.8 MB | `scripts/conntime.mjs --real-clone BurntSushi/ripgrep` |
+
+Not measured: the real GitHub API from Margin, `claude mcp list` with the reader's servers.
+
 ## 10. Tests
 
-    cargo test                            # 78 tests: HTTP parser, reply parser, store, speech text, terminal,
+    cargo test                            # 90 tests: HTTP parser, reply parser, store, speech text, terminal,
                                           #   document triage, index, links, credential hiding, typed paths, editor
                                           #   excerpt, plugin commands, prompts, coach filter and ceilings, window
-                                          #   class, browser arguments, profile, recording storage
-    node --test test/unit/                # 116 tests: time filter, word differences, placement, scenes, marks, contrast, fuzzy match,
+                                          #   class, browser arguments, profile, recording storage, codebase
+                                          #   resolver (remotes, worktrees, packed refs, reftable, links)
+    node --test test/unit/                # 121 tests: time filter, word differences, placement, scenes, marks, contrast, fuzzy match,
                                           #   highlighter, coach policy, gaze (simulator, model, learning, scroll
-                                          #   rules, recording and evaluator), focus vote
-    node --test --test-concurrency=1 test/e2e/     # 196 browser, launcher and protocol tests
+                                          #   rules, recording and evaluator), focus vote, forge links
+    node --test --test-concurrency=1 test/e2e/     # 201 browser, launcher and protocol tests
     MARGIN_E2E_LIVE=1 node --test test/e2e/live.test.js    # 4 tests against the real services
 
 | File | Tests | Subject |
@@ -2718,6 +3007,7 @@ model for a prompt of the same kind (the script's header gives the two measureme
 | `test/e2e/coach.test.js` | 20 | the page side of 7.10 with real clicks and keys: a lesson opens with its code; `open`, `propose` with Keep and Discard byte for byte, a proposal cut by Stop, a new file; Hint and its three buttons; `goto` while typing; walk keys; no request while typing, one after a pause, a reply after renewed typing dropped; budgets, back-off and away on the coach's clock; a failed command; Quiet, off, off in config.json; `<none/>`; the document follows the code; a coach note; the log in the Machine tab; the strip at 944 x 504. One more test calls the real service and is skipped unless `MARGIN_E2E_LIVE=1`; it has not been run. |
 | `test/unit/coach.test.js` | 20 | the policy against a scripted clock (the 34 checks of the design research and a count of them), attention, places, line difference, proposals |
 | `test/e2e/coachapi.test.js` | 21 | no browser: workspace tags, the path check, coach turns, ceilings, stopping, settings files, the log, the passage lookup, `--setting-sources`. Two more tests in the file call the real service and are skipped unless `MARGIN_E2E_LIVE=1`; they have not been run. |
+| `test/e2e/connections.test.js` | 5 | a document inside a repository roots the workspace, chip with branch and changes, terminal in the codebase; a linked repository found under `projectRoots` by its remote, a deep link opens the file at its lines, an issue in the GitHub tab, **Ask about this**, ETag, offline; clone on demand with a stand-in gh; connectors per document; the tab without a sign-in |
 | `test/e2e/ux.test.js` | 30 | the bar at tile sizes, ask line, keys and the `?` sheet, line editing, palettes, start screen, typed paths and refusals, Workspace placement, reading position, colour scheme |
 | `test/e2e/launch.test.js` | 15 | the `margin` command: own profile and arguments, already open, several files, the page limit, shared profile, a server of an earlier version, an update under a running server, status, stop; the install script in a home of its own |
 | `test/e2e/shell.test.js` | 7 | camera and microphone allowed in advance for one address, lifetime of the server, web links, one window of another program |
@@ -2738,6 +3028,7 @@ the stand-in was started with and was sent; the examples of 7.8 and 7.9 are its 
 | `node scripts/contrast.mjs` | The contrast ratio of every pair of colours the shell uses, in both schemes. |
 | `node scripts/keys.mjs` | The key table of section 2.3. |
 | `node scripts/coach.mjs` | The coach's numbers and places: the two program-output tables of section 7.10. |
+| `node scripts/conntime.mjs [--real-clone owner/name]` | The Connections numbers of 7.11 and 9.6. |
 
 Note: every page of the test browser reports no preference for reduced motion, set per page
 in `test/e2e/harness.js`: the page glides and the pointer flies as on a reader's desktop. Two
@@ -2811,6 +3102,15 @@ is not used: in this browser it makes every page report `reduce`.
 - A `mailto:` link still opens through Margin's browser instance. So does a web link followed
   through the browser's own menu on a link (right click), which the page does not see.
 - `margin serve` in the foreground also stops after `server.lingerMinutes` without a page.
+- Codebases (7.11): GitLab, Codeberg, Bitbucket and sourcehut links find local checkouts and
+  can be cloned, but only GitHub has a tab. A checkout inside another checkout, or under a
+  hidden directory, is not indexed. A repository named only in prose ("the shop repo") is found
+  by its directory name alone (2 points), below the threshold.
+- The connectors switched on in `connections.json` take effect only when the agent starts a
+  tool session with them; Margin's own Claude process has no MCP servers (7.11.4).
+- With gh present but its keyring locked, `gh auth token` does not answer; the GitHub tab waits
+  4 s for it, then uses public data. Not tried: the GitHub tab against the real API, a private
+  repository, GitHub Enterprise.
 
 ## 12. Why a browser engine
 
