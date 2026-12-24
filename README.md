@@ -19,14 +19,14 @@ it does, how it is built, how to run it, and what was measured.
 ## Map
 
       ┌──────────────────────── browser window (--app) ────────────────────────┐
-      │ bar: Margin  title  kind  Edits [Show all|Hide last N unit|Hide all]    │
-      │                                      Audio  Eyes  Settings  Workspace  │
+      │ bar: ▌= title  kind  [Show all|Hide last N unit|Hide all]  N edits      │
+      │                                   Audio  Eyes  Settings │ Workspace    │
       │ ┌───────────── document (iframe, scripts off) ──────────┐ ┌─ side ────┐ │
       │ │ original text                                         │ │ code      │ │
       │ │ ▌note written by Claude, second colour                │ │ terminal  │ │
       │ │ original text   ◀ pointer + caption                   │ │ machine   │ │
       │ └────────────────────────────────────────────────────────┘ └───────────┘ │
-      │ ask line: [passage in focus]  type, or hold Space and talk  Deeper  Ask │
+      │ ask line: [passage in focus]  Ask about this passage   / Deeper  Ask    │
       └───────────────┬──────────────────────────────────────────────────────────┘
                       │ HTTP + server-sent events, 127.0.0.1 only, token cookie
       ┌───────────────┴───────────────┐
@@ -357,42 +357,50 @@ The document is never modified on disk. Edits are stored in
 
 ### 2.1 The bar
 
-The bar is one row at every window width from 600 px up. Nothing in it wraps and nothing is
-cut off; what gives way is decided by what fits.
+The bar is one row, 40 px high, at every window width from 600 px up. Nothing in it wraps and
+nothing is cut off; what gives way is decided by what fits. Every control in it is 28 px high
+with a 6 px radius and no outline at rest; groups stand 12 px apart, controls in a group 4 px.
 
-    Margin  title  [kind]   EDITS [Show all][Hide last 30 min][Hide all] 3 edits     Audio Eyes Settings Workspace
-    Margin  title  [kind]   [Edits: shown 3]                                         Audio Eyes Settings Workspace
-    Margin  titl…  [Edits: 2 of 3]                                                   Audio Eyes Settings Workspace
+    ▌= title  [kind]   [Show all|Hide last 30 min|Hide all] 3 edits     Audio  Eyes  ⚙ │ Workspace
+    ▌= title  [kind]   [Edits: shown 3]                                 Audio  Eyes  ⚙ │ Workspace
+    ▌= titl…  [Edits: 2 of 3]                                           Audio  Eyes  ⚙ │ Workspace
 
-| Window width | Edits control | Kind chip |
-|--------------|---------------|-----------|
-| 1100 px or more, and it fits | three positions in the bar (section 3) | shown |
-| narrower | one button that opens the same three positions below it | shown while it fits |
-| under 760 px | the button, with a shorter face | not shown |
+`▌=` is the mark (section 8.1). **Audio**, **Eyes** and **Workspace** carry a 16 px icon before
+the word; **Settings** is the icon alone, named by its tooltip. A 1 px rule stands before
+**Workspace**, which opens the second pane and is always last.
+
+| Window width | Edits control | Kind chip | Icons |
+|--------------|---------------|-----------|-------|
+| 1100 px or more, and it fits | three positions in the bar (section 3) | shown | shown |
+| narrower | one button that opens the same three positions below it | shown while it fits | words only once the bar is short of room |
+| under 760 px | the button, with a shorter face | not shown | words only |
 
 The title is cut with "…" before any control is; its tooltip is the path. **Calibrate** is in
-the bar only while eye tracking is on. With no document open the bar holds **Margin** and
-**Settings** only. The tooltip of every control ends with its key in parentheses.
+the bar only while eye tracking is on. With no document open the bar holds the mark with the
+word **Margin**, and **Settings**. The tooltip of every control ends with its key in parentheses.
 
-A pressed toggle is ink on a neutral ground. The accent colour is kept for what Claude wrote,
-the focus marker, the keyboard focus ring and **Ask**. The shell takes the light or the dark
-scheme from the brightness of the document's own background, so a white page is not framed in
-black. The window title is "<document> · Margin".
+A pressed toggle is ink on the neutral pressed ground, with a hairline inside its edge; its
+weight does not change, so nothing beside it moves. The accent colour is kept for what Claude
+wrote, the focus marker, the keyboard focus ring and **Ask**. The shell takes the light or the
+dark scheme from the brightness of the document's own background, so a white page is not
+framed in black. The window title is "<document> · Margin".
 
 Program output of `node scripts/shots.mjs` at the four tile sizes of a 1920x1080 screen
-(1900x1020, 944x1020, 944x504, 624x1020), 73 pictures: the bar is 34 px high in every picture,
-no page scrolls sideways, no control is cut off. Program output of `node scripts/contrast.mjs`,
-28 pairs of colours in two schemes: lowest contrast of text 5.43:1 (floor 4.5), of a control's
-outline 3.43:1 (floor 3).
+(1900x1020, 944x1020, 944x504, 624x1020), 85 pictures: the bar is 40 px high in every
+picture, no page scrolls sideways, no control is cut off. Program output of
+`node scripts/contrast.mjs`, the 22 pairs of `design/tokens.json` in both schemes (44 checks): lowest
+contrast of text 5.64:1 (floor 4.5), of a control's outline or a mark 3.10:1 (floor 3).
 
 ### 2.2 The ask line
 
-The ask line is a row under the document, as wide as the document, separated by a rule. It
-does not cover the text. It holds the passage in focus (quoted, not shown under 420 px of
-width), the chips for what goes with the question (section 7.6), the ask box, **Deeper** and
-**Ask**; while Claude answers, **Ask** is **Stop**. Status and errors appear in the same row.
-The row never wraps. Where it is short, the quoted passage is shortened first, then the chips;
-the ask box keeps room for 12 characters.
+The ask line is a row under the document, separated by a rule. It does not cover the text. Its
+box is 36 px high, at most 960 px wide and centred, on the raised ground with an 8 px radius;
+the edge turns to the accent while the box has the keyboard. It holds the passage in focus
+(quoted, not shown under 420 px of width), the chips for what goes with the question (section
+7.6), the ask box, the key cap `/` while the box does not have the keyboard, **Deeper** and
+**Ask**; while Claude answers, **Ask** is **Stop**. Status and errors appear in the same row. The
+row never wraps. Where it is short, the quoted passage is shortened first, then the chips; the
+ask box keeps room for 12 characters.
 
 `Enter` asks and returns the keys to the document. `Up` in the empty box recalls earlier
 questions. `Esc` in the box leaves the box and nothing else; the next `Esc` stops the pointer,
@@ -575,6 +583,25 @@ The key table of the interface calls three functions.
 
 ### 2.9 Colours
 
+**Key points**
+
+- Every colour is a token of `design/tokens.json`, with a light and a dark value (section 8.1).
+- The dark scheme is chosen, not inverted: near-black grounds, an accent lightened for dark.
+- Claude's palette in the document is taken from the same tokens, by the page's brightness.
+
+The shell's colours, light and dark (program output of `node scripts/tokens.mjs`, abridged):
+
+| Token | Light | Dark | Used for |
+|-------|-------|------|----------|
+| `canvas` | #fdfdfb | #111113 | window ground, start screen |
+| `chrome` | #f6f6f3 | #171719 | bar, ask line, pane headers |
+| `raised` | #ffffff | #202023 | menus, palette, dialogs, the ask box |
+| `rule` | #dfdeda | #2d2d31 | 1 px rules and edges |
+| `ink` | #1e1d1a | #e7e6e3 | text |
+| `ink2` | #5c5b56 | #b6b4b0 | secondary text, placeholders |
+| `accent` | #733ab9 | #c3a5f9 | Claude's marks, focus ring, **Ask** |
+| `note` | #f7f4fe | #201b2a | ground of Claude's boxes |
+
 Claude's palette is chosen from the page as it is painted, not from the colour scheme the page
 declares: a page that is dark by its own style sheet declares nothing.
 
@@ -615,29 +642,31 @@ Program output of `node scripts/contrast-edits.mjs` (text needs 4.5, a rule or a
     #111111  test/fixtures/dark.html             0.0056  dark
 
     #111111: c = 17/255 = 0.0667; linear = ((c + 0.055)/1.055)^2.4 = 0.00561; L = (0.2126 + 0.7152 + 0.0722) x 0.00561 = 0.0056
-    #4f1f80 on #f7f1fc: L = 0.0420 and 0.8971; ratio = (0.8971 + 0.05)/(0.0420 + 0.05) = 10.29
+    #1e1d1a on #f7f4fe: L = 0.0123 and 0.9163; ratio = (0.9163 + 0.05)/(0.0123 + 0.05) = 15.51
 
     tone   pair                                        colours               ratio  needs
-    light  text of a note, a rewrite, an open gloss    #4f1f80 on #f7f1fc    10.29  4.5
-    light  label "Claude · 10:47"                      #6d28a8 on #f7f1fc     7.52  4.5
-    light  code inside a note                          #4f1f80 on #efe4f8     9.31  4.5
-    light  "original", pressed                         #f7f1fc on #6d28a8     7.52  4.5
-    light  labels inside an explainer (80 %)           #4f1f80 on #f7f1fc     6.09  4.5
-    light  step counter of an explainer (75 %)         #4f1f80 on #f7f1fc     5.31  4.5
-    light  hint under a pointer caption (70 %)         #4f1f80 on #f7f1fc     4.64  4.5
-    light  rule, underline, tick on the page           #6d28a8 on #ffffff     8.34  3
-    light  rule against Claude's ground                #6d28a8 on #f7f1fc     7.52  3
-    light  marker of the passage in focus (90 %)       #5f6b7a on #ffffff     4.37  3
-    dark   text of a note, a rewrite, an open gloss    #dcc6fb on #261c36    10.38  4.5
-    dark   label "Claude · 10:47"                      #c9a0f7 on #261c36     7.57  4.5
-    dark   code inside a note                          #dcc6fb on #1b1326    11.57  4.5
-    dark   "original", pressed                         #261c36 on #c9a0f7     7.57  4.5
-    dark   labels inside an explainer (80 %)           #dcc6fb on #261c36     7.13  4.5
-    dark   step counter of an explainer (75 %)         #dcc6fb on #261c36     6.44  4.5
-    dark   hint under a pointer caption (70 %)         #dcc6fb on #261c36     5.79  4.5
-    dark   rule, underline, tick on the page           #c9a0f7 on #121212     8.79  3
-    dark   rule against Claude's ground                #c9a0f7 on #261c36     7.57  3
-    dark   marker of the passage in focus (90 %)       #9aa7b5 on #121212     6.39  3
+    light  text of a note and a rewrite                #1e1d1a on #f7f4fe    15.51  4.5
+    light  meaning in an open gloss                    #5b3291 on #f7f4fe     8.37  4.5
+    light  label "Claude · 10:47"                      #733ab9 on #f7f4fe     6.37  4.5
+    light  code inside a note                          #1e1d1a on #efe9fa    14.21  4.5
+    light  "original", pressed                         #f7f4fe on #733ab9     6.37  4.5
+    light  labels inside an explainer (80 %)           #1e1d1a on #f7f4fe     8.38  4.5
+    light  step counter of an explainer (75 %)         #1e1d1a on #f7f4fe     7.07  4.5
+    light  muted: ×, BEFORE / AFTER, a caption's keys  #5c5b56 on #f7f4fe     6.26  4.5
+    light  rule, underline, tick on the page           #733ab9 on #ffffff     6.92  3
+    light  rule against Claude's ground                #733ab9 on #f7f4fe     6.37  3
+    light  marker of the passage in focus (90 %)       #82807b on #ffffff     3.33  3
+    dark   text of a note and a rewrite                #e7e6e3 on #201b2a    13.44  4.5
+    dark   meaning in an open gloss                    #d5c2fb on #201b2a    10.34  4.5
+    dark   label "Claude · 10:47"                      #c3a5f9 on #201b2a     8.05  4.5
+    dark   code inside a note                          #e7e6e3 on #191520    14.39  4.5
+    dark   "original", pressed                         #201b2a on #c3a5f9     8.05  4.5
+    dark   labels inside an explainer (80 %)           #e7e6e3 on #201b2a     9.01  4.5
+    dark   step counter of an explainer (75 %)         #e7e6e3 on #201b2a     8.07  4.5
+    dark   muted: ×, BEFORE / AFTER, a caption's keys  #b6b4b0 on #201b2a     8.11  4.5
+    dark   rule, underline, tick on the page           #c3a5f9 on #121212     8.98  3
+    dark   rule against Claude's ground                #c3a5f9 on #201b2a     8.05  3
+    dark   marker of the passage in focus (90 %)       #81807c on #121212     4.06  3
 
 `test/e2e/edits.test.js` measures the same in a browser: on a white page, on a page that is dark
 by its own style sheet and on a page with no colours in the dark scheme, the contrast of every
@@ -654,36 +683,39 @@ the colour of its text: light text means a dark page.
 - A right click on a block lists its versions; a click on one shows it in the document.
 - `compare` renders two versions of the block side by side and marks the words that differ.
 
-    right click on a block
-    ┌─────────────────────────────────────────┐
-    │   Compare before and after            v │
-    │ ○ Author's text                         │
-    │ ○ Claude · 10:47  "make it simpler"     │
-    │ ● Claude · 10:52  "and shorter"         │   ● the version the document shows
-    │ ─────────────────────────────────────── │
-    │   Ask about this                      / │
-    │   Ask for another version               │
-    │   Copy the text                         │
-    │ ─────────────────────────────────────── │
-    │   Remove this edit                    x │
-    └─────────────────────────────────────────┘
+    right click on a block: the menu opens beside the block, in the margin, where there is room
+    ┌──────────────────────────────────────────┐
+    │ VERSIONS                                 │
+    │  ○ Author's text                         │
+    │  ○ Claude · 10:47  "make it simpler"     │
+    │  ● Claude · 10:52  "and shorter"         │   ● the version the document shows
+    │   Compare before and after             v │
+    │ ──────────────────────────────────────── │
+    │   Ask about this                       / │
+    │   Ask for another version                │
+    │   Copy the text                          │
+    │ ──────────────────────────────────────── │
+    │   Remove this edit                     x │
+    └──────────────────────────────────────────┘
 
-The menu key opens the same menu on the block that holds the keyboard. A selection, a link, a
+The menu is 288 px wide with 28 px rows. It stands 24 px right of the block when the margin
+holds it, else under the pointer. The menu key opens the same menu on the block that holds the
+keyboard, with the first line, the author's text, under the keyboard. A selection, a link, a
 picture and a field keep the browser's menu; so does any place with `Shift` held.
 
-The comparison stands in the place of the block:
+The comparison stands in the place of the block, as a card with a 2 px accent rule:
 
-    ┌ ‹  Change 2 of 2 · 3 out, 1 in · "and shorter"                 ›  [Close] ┐
-    │ BEFORE [Claude · 10:47 v] [Show this version] │ AFTER [Claude · 10:52 v]  │
-    │ the block, the words taken out struck         │ the block, the new words  │
-    │ through on a red ground                       │ underlined on a green one │
-    └───────────────────────────────────────────────┴───────────────────────────┘
+    ┌ ‹ ›  Change 2 of 2 · 3 out, 1 in · "and shorter"                         Close ┐
+    │ BEFORE [Claude · 10:47 v]   Show this │ AFTER [Claude · 10:52 v]     ● Shown │
+    │ the block, the words taken out struck │ the block, the new words on a green  │
+    │ through on a red ground               │ ground                               │
+    └───────────────────────────────────────┴──────────────────────────────────────┘
 
 | Control | Effect |
 |---------|--------|
 | `‹` `›`, `Left` `Right` | The change before, the next change: each version against the one before it. |
 | The two lists | Put any version on either side. |
-| `Show this version` | Make that version the one the document shows. |
+| `Show this` | Make that version the one the document shows; the side that shows says **● Shown**. |
 | `Close`, `Esc`, `v` | Back to the document. |
 
 Both sides use the document's own style, so a table is compared as a table and a formula as a
@@ -2546,19 +2578,92 @@ counts at those models' prices; a larger model may think longer, which was not m
   | `screen.w`, `screen.h` | size of that monitor in logical pixels: its mode divided by its scale (3840 / 2 = 1920); exchanged when the monitor is turned by a quarter |
   | `screen.mmW`, `screen.mmH` | size of that monitor in millimetres as the monitor states it; `null` when it states none |
 
+### 8.1 Visual design
+
+**Key points**
+
+- One file, `design/tokens.json`, holds every measure and colour; `scripts/tokens.mjs` writes
+  `web/tokens.css` and `web/lib/tokens.js` from it, and a unit test fails when they differ.
+- Three faces, bundled and subset: Margin Sans (IBM Plex Sans), Margin Mono (JetBrains Mono),
+  Margin Serif (Source Serif 4). An HTML document keeps its own faces.
+- The mark is drawn on a 64-unit grid so that it is sharp at 16 px; `design/logo.py` draws it.
+
+| Token group | Values |
+|-------------|--------|
+| `space` | 2, 4, 8, 12, 16, 24, 32, 48, 64 px |
+| `size` (heights) | 20 key cap, 24 chip, 28 control, 32 dialog button, 36 input box, 40 bar, 44 row, 48 ask line |
+| `radius` | 4, 6, 8, 12 px |
+| `type` | 11/16 caps, 12/16 meta, 13/20 interface, 15/24 input, 16/24 title, 32/40 display; mono 11/16 keys, 13/20 code, 13/18 editor; serif 17/28 body |
+| `measure` | 34em line length for Markdown documents |
+| `motion` | 120, 160, 240 ms, `cubic-bezier(.2,0,0,1)` |
+
+The interface's style sheets write no length of their own: program output of
+`node scripts/pxcount.mjs`, lengths in px that do not come from a token, before (commit
+85afe49) and after:
+
+    file                  before  after
+    web/app.css              409      0
+    web/doc.js                67      0
+    web/versions.js           25      0
+    web/draw.js               17      0
+    web/scene.js              14      3
+    web/gaze/screen.js        17      1
+    web/gaze/recui.js         43     41
+    total                    592     45
+    font sizes written as px  22     14
+
+What remains is inside the pictures of an explainer (`scene.js`: SVG text sizes, which scale
+with the picture), one width of the calibration screen, and the full-screen recording guide of
+the eye tracker (`gaze/recui.js`), which was not redrawn. `test/unit/tokens.test.js` keeps
+`app.css`, `doc.js` and `versions.js` at zero.
+
+Faces. `design/fonts.py` takes the variable fonts, fixes the optical size at 17 and the width at
+100, keeps weights 400 to 700 and the characters of Latin-1, Latin Extended-A, Greek, general
+punctuation, super- and subscripts, arrows, mathematical operators, box drawing and geometric
+shapes, and writes woff2. A subset is a Modified Version under the SIL Open Font License 1.1, and the
+Reserved Font Names "Source" and "Plex" may not name it, so the faces are called Margin Serif,
+Margin Sans and Margin Mono. The licence and the copyright lines are in `web/fonts/OFL.txt`.
+
+    file                        bytes
+    margin-serif.woff2          71688   Source Serif 4 4.004, roman
+    margin-serif-italic.woff2   69728   Source Serif 4 4.004, italic
+    margin-sans.woff2           66948   IBM Plex Sans 3.201
+    margin-mono.woff2           41672   JetBrains Mono 2.211
+    total                      250036
+
+The faces are served from `/fonts/`; the woff2 files are stored as they are, since they are
+already compressed.
+
+Mark. Two lines of the author's text in paper colour, and between them a longer line in the
+accent hung from a short rule in the left margin: Claude's note in a document.
+
+| File | Use |
+|------|-----|
+| `design/logo/mark-small.svg` | 16 to 32 px: square line ends, every edge on a whole pixel |
+| `design/logo/mark.svg` | 48 px and up, `share/margin.svg`: round line ends |
+| `design/logo/mark-mono.svg` | one colour (`currentColor`), no tile: the bar |
+| `design/logo/lockup.svg`, `lockup-dark.svg` | mark and the word "margin" as outlines |
+| `share/icons/hicolor/<n>x<n>/apps/margin.png` | n = 16, 22, 24, 32, 48, 64, 128, 256, 512; installed by `scripts/install.sh` |
+| `web/icon.svg` | the window's icon (favicon) |
+
+The companion overlay of the Nudge work (pointer, caption cards, drawn strokes, confirm pill,
+listening indicator) is specified in `design/companion.md`, with the same tokens.
+
 ## 9. Measurements
 
 All numbers are from one laptop (Intel i7-8550U, 8 GB, Linux). `scripts/measure.sh` prints 9.1.
 
 ### 9.1 Size and start-up (program output)
 
-    binary size:        2285560 bytes
-    web UI embedded:    942109 bytes of source, gzip-compressed inside the binary
-    process start:      2.11 ms (median of 20 runs of --version)
-    server listening:   8.00 ms after exec (median of 5)
-    server idle memory: 6108 kB resident, 4 threads
+    binary size:        2452440 bytes
+    web UI embedded:    1224729 bytes of source; text gzip-compressed inside the binary, fonts as they are
+    process start:      3.57 ms (median of 20 runs of --version)
+    server listening:   3.35 ms after exec (median of 5)
+    server idle memory: 5580 kB resident, 4 threads
 
-The time to listening varied between 2.4 and 8.8 ms over four runs of the script on this day.
+The time to listening varied between 2.4 and 8.8 ms over four runs of the script on an earlier
+day. The three bundled faces (section 8.1) add 250,036 bytes: the same build of the commit before
+them (85afe49) is 2,191,576 bytes, so the binary grew by 260,864 bytes, 11.9 %.
 
 The `margin FILE` command returns in 18 ms when it has to start the server first (median of
 10 runs, 13 to 36 ms) and in 6 ms when a server runs (4 to 19 ms): program output of
@@ -2700,7 +2805,7 @@ model for a prompt of the same kind (the script's header gives the two measureme
                                           #   document triage, index, links, credential hiding, typed paths, editor
                                           #   excerpt, plugin commands, prompts, coach filter and ceilings, window
                                           #   class, browser arguments, profile, recording storage
-    node --test test/unit/                # 116 tests: time filter, word differences, placement, scenes, marks, contrast, fuzzy match,
+    node --test test/unit/                # 121 tests: design tokens, time filter, word differences, placement, scenes, marks, contrast, fuzzy match,
                                           #   highlighter, coach policy, gaze (simulator, model, learning, scroll
                                           #   rules, recording and evaluator), focus vote
     node --test --test-concurrency=1 test/e2e/     # 196 browser, launcher and protocol tests
