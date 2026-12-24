@@ -104,6 +104,9 @@ pub struct Reader {
     pub trace: Trace,
     last_frame: Option<Instant>,
     error: Option<String>,
+    /// draw no strips (the shot harness times the GPU cost of the strips with it)
+    pub hide_tiles: bool,
+    status_timer: Option<Instant>,
 }
 
 impl Reader {
@@ -192,6 +195,8 @@ impl Reader {
             trace: Trace { t0: Some(t0), ..Default::default() },
             last_frame: None,
             error: None,
+            hide_tiles: false,
+            status_timer: None,
         };
         (r, rx)
     }
@@ -522,12 +527,36 @@ impl Render for Reader {
         if self.status.as_ref().is_some_and(|(_, t)| t.elapsed().as_secs_f32() > 2.5) {
             self.status = None;
         }
+        // a status line goes away by itself: one timer per message, no frames while idle
+        if let Some((_, at)) = &self.status {
+            if self.status_timer != Some(*at) {
+                self.status_timer = Some(*at);
+                let wait = std::time::Duration::from_millis(2600).saturating_sub(at.elapsed());
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(wait).await;
+                    let _ = this.update(cx, |_, cx| cx.notify());
+                })
+                .detach();
+            }
+        }
         let t = theme(self.dark);
         let scroll = self.scroll;
         let vh = self.view.1;
-        // strips that meet the window, in paint order
-        let mut draw: Vec<Tile> = self.tiles.values().filter(|tl| tl.y < scroll + vh && tl.y + tl.h > scroll).cloned().collect();
+        // strips that meet the window, in paint order: unpacked while in view, packed again
+        // (image dropped, and gpui frees its texture) once out of view
+        let mut draw: Vec<Tile> = vec![];
+        for tl in self.tiles.values_mut() {
+            if tl.y < scroll + vh && tl.y + tl.h > scroll {
+                tl.unpacked();
+                draw.push(tl.clone());
+            } else if tl.image.is_some() && tl.packed.is_some() {
+                tl.image = None;
+            }
+        }
         draw.sort_by(|a, b| a.y.partial_cmp(&b.y).unwrap());
+        if self.hide_tiles {
+            draw.clear();
+        }
         let mark = self.mark.and_then(|i| self.boxes.get(i)).map(|b| (b.x, b.y, b.h));
         let mark_color = t.mark;
         let painted_any = !draw.is_empty();

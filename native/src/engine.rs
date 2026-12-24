@@ -83,6 +83,26 @@ pub struct Engine {
     pub ui_scroll: f64,
 }
 
+/// parse_rgba() - "rgb(r, g, b)" or "rgba(r, g, b, a)" as [r, g, b, a] (0-255, alpha 0-1).
+fn parse_rgba(s: &str) -> Option<[f64; 4]> {
+    let inner = s.trim().strip_prefix("rgba(").or_else(|| s.trim().strip_prefix("rgb("))?.strip_suffix(')')?;
+    let v: Vec<f64> = inner.split([',', ' ', '/']).filter(|x| !x.is_empty()).map(|x| x.trim().parse::<f64>()).collect::<Result<_, _>>().ok()?;
+    match v.as_slice() {
+        [r, g, b] => Some([*r, *g, *b, 1.0]),
+        [r, g, b, a] => Some([*r, *g, *b, *a]),
+        _ => None,
+    }
+}
+
+/// luminance() - relative luminance of an sRGB colour (web/lib/mark.js luminance).
+fn luminance(c: [f64; 3]) -> f64 {
+    let lin = |v: f64| {
+        let v = v / 255.0;
+        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2])
+}
+
 pub fn ms(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1000.0
 }
@@ -173,6 +193,9 @@ impl Engine {
         e.timings.push(("prepare".into(), ms(t)));
         let t = Instant::now();
         e.resolve();
+        if e.measure_tone() {
+            e.resolve();
+        }
         e.timings.push(("first-layout".into(), ms(t)));
         let t = Instant::now();
         e.after_part();
@@ -305,8 +328,50 @@ impl Engine {
         self.doc.root_element().final_layout().size.height
     }
 
+    /// bg() - the canvas: dark only when the system is dark and the page allows a dark scheme
+    /// (color-scheme on the root), as in Chrome.
     pub fn bg(&self) -> Color {
-        if self.opts.dark { Color::from_rgb8(0x12, 0x12, 0x12) } else { Color::WHITE }
+        let allows_dark = self.doc.query_selector("html").ok().flatten().is_some_and(|h| self.doc.resolved_style_value(h, "color-scheme").contains("dark"));
+        if self.opts.dark && allows_dark { Color::from_rgb8(0x12, 0x12, 0x12) } else { Color::WHITE }
+    }
+
+    /// measure_tone() - Claude's palette from the page as painted (web/doc.js measureTone):
+    /// the first opaque background from the content up, else the canvas; light text on a
+    /// picture means a dark ground. Return: whether the tone changed.
+    fn measure_tone(&mut self) -> bool {
+        let mut ground: Option<[f64; 3]> = None;
+        let mut picture = false;
+        let mut cur = self.container.or_else(|| blocks::root_of(&self.doc));
+        while let (Some(id), None, false) = (cur, ground, picture) {
+            let Some(n) = self.doc.get_node(id) else { break };
+            if n.is_element() && n.primary_styles().is_some() {
+                match parse_rgba(&self.doc.resolved_style_value(id, "background-color")) {
+                    Some(c) if c[3] > 0.5 => ground = Some([c[0], c[1], c[2]]),
+                    _ => picture = self.doc.resolved_style_value(id, "background-image") != "none",
+                }
+            }
+            cur = n.parent;
+        }
+        let ground = match ground {
+            Some(g) => g,
+            None if !picture => {
+                let c = self.bg().to_rgba8();
+                [c.r as f64, c.g as f64, c.b as f64]
+            }
+            None => {
+                let root = self.container.unwrap_or(self.doc.root_element().id);
+                let ink = parse_rgba(&self.doc.resolved_style_value(root, "color")).unwrap_or([0.0, 0.0, 0.0, 1.0]);
+                if luminance([ink[0], ink[1], ink[2]]) >= 0.18 { [18.0, 18.0, 18.0] } else { [255.0, 255.0, 255.0] }
+            }
+        };
+        let tone = if luminance(ground) < 0.18 { "dark" } else { "light" };
+        let Some(h) = self.doc.query_selector("html").ok().flatten() else { return false };
+        let now = self.doc.get_node(h).and_then(|n| n.attr("data-mg-tone".into())).map(str::to_string);
+        if now.as_deref() == Some(tone) {
+            return false;
+        }
+        self.doc.mutate().set_attribute(h, QualName::new(None, ns!(), "data-mg-tone".into()), tone);
+        true
     }
 
     /// render() - the strip of the page from @y_css, @h_phys physical pixels high and the
@@ -373,11 +438,12 @@ impl Engine {
             for (id, name, c) in sets {
                 m.set_attribute(id, QualName::new(None, ns!(), (*name).into()), &c);
             }
-            if let Some(h) = html {
-                m.set_attribute(h, QualName::new(None, ns!(), "data-mg-tone".into()), if dark { "dark" } else { "light" });
-            }
+            let _ = html;
         }
         self.resolve();
+        if self.measure_tone() {
+            self.resolve();
+        }
     }
 
     /// abs_rect() - the border box of @node in document CSS px.

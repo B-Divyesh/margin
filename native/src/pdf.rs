@@ -3,7 +3,7 @@
 //! Each page is one tile: rendered at the window's scale when it comes near the window, and
 //! drawn by gpui like the strips of an HTML page. There is no text layer yet (README 4).
 use crate::engine::Opts;
-use crate::tiles::{Tile, to_image};
+use crate::tiles::{Tile, to_packed};
 use hayro::hayro_interpret::InterpreterSettings;
 use hayro::hayro_syntax::Pdf;
 use hayro::vello_cpu::color::palette::css::WHITE;
@@ -89,6 +89,6 @@ impl PdfDoc {
         let (w, h) = (pix.width() as u32, pix.height() as u32);
         let rgba: Vec<u8> = pix.data_as_u8_slice().to_vec();
         let (cw, ch) = (pw * self.zoom, ph * self.zoom);
-        Some(Tile { key, x: ((self.view_w - cw) / 2.0).max(0.0), y: self.tops[i], w: cw, h: ch, fill: 0, image: Some(to_image(&rgba, w, h, 0, w)) })
+        Some(Tile { key, x: ((self.view_w - cw) / 2.0).max(0.0), y: self.tops[i], w: cw, h: ch, fill: 0, px: (w, h), packed: Some(to_packed(&rgba, w, h, 0, w)), image: None })
     }
 }

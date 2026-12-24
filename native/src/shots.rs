@@ -68,7 +68,7 @@ fn frame(cx: &mut HeadlessAppContext, win: WindowHandle<Reader>) -> f64 {
     let t = Instant::now();
     let _ = cx.update_window(win.into(), |_, window, cx| {
         window.refresh();
-        window.draw(cx);
+        window.draw(cx).clear(cx);
     });
     t.elapsed().as_secs_f64() * 1000.0
 }
@@ -225,8 +225,12 @@ pub fn shots(args: &Args) -> Result<(), String> {
     let t0 = Instant::now();
     let mb = || pss_kb(None) as f64 / 1024.0;
     println!("PSS at start: {:.1} MB", mb());
+    let t = Instant::now();
     let ts = gpui_platform::current_platform(true).text_system();
+    let t_text = t.elapsed().as_secs_f64() * 1000.0;
+    let t = Instant::now();
     let mut cx = HeadlessAppContext::with_platform(ts, Arc::new(()), gpui_platform::current_headless_renderer);
+    let t_app = t.elapsed().as_secs_f64() * 1000.0;
     cx.allow_parking();
     cx.update(|app| {
         let _ = app.text_system().add_fonts(crate::fonts::ui_fonts());
@@ -245,6 +249,7 @@ pub fn shots(args: &Args) -> Result<(), String> {
             })
         })
         .map_err(|e| format!("headless window: {e}"))?;
+    println!("gpui start-up: platform and text system {t_text:.0} ms, app {t_app:.0} ms, window with GPU renderer {:.0} ms", t0.elapsed().as_secs_f64() * 1000.0 - t_text - t_app);
     let mut rx = slot.borrow_mut().take().ok_or("no event channel")?;
     println!("headless window {w}x{h} CSS px, scale 2, renderer ready after {:.0} ms", t0.elapsed().as_secs_f64() * 1000.0);
 
@@ -264,7 +269,7 @@ pub fn shots(args: &Args) -> Result<(), String> {
     frame(&mut cx, win);
     let img = cx.capture_screenshot(win.into()).map_err(|e| e.to_string())?;
     save(&img, &out.join(format!("{tag}-top.png")))?;
-    println!("PSS with the page loaded and the first screen drawn: {:.1} MB", pss_kb(None) as f64 / 1024.0);
+    println!("PSS with the page loaded and the first screen drawn: {}", crate::bench::mem());
 
     // figure-heavy places: five figures spread over the page
     let figs: Vec<f32> = win.read_with(&cx, |r, _| r.figure_tops()).unwrap_or_default();
@@ -314,6 +319,22 @@ pub fn shots(args: &Args) -> Result<(), String> {
         gpu_ms.len()
     );
     let held = win.read_with(&cx, |r, _| (r.tiles.len(), r.tiles.values().map(|t| t.bytes()).sum::<usize>())).unwrap_or_default();
+    // the GPU's share of a frame: render + read-back with and without the strips
+    let mut timed = |cx: &mut HeadlessAppContext, hide: bool| -> f64 {
+        let _ = win.update(cx, |r, _, _| r.hide_tiles = hide);
+        let mut v = vec![];
+        for _ in 0..12 {
+            frame(cx, win);
+            let t = Instant::now();
+            let _ = cx.capture_screenshot(win.into());
+            v.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        pct(&mut v, 0.5)
+    };
+    let with = timed(&mut cx, false);
+    let without = timed(&mut cx, true);
+    let _ = timed(&mut cx, false);
+    println!("GPU render + read-back at 3840x2160: {with:.1} ms with the strips, {without:.1} ms without: drawing the strips costs {:.1} ms a frame", with - without);
     if args.flags.iter().any(|f| f == "--interact") {
         let fails = interact(&mut cx, win, &mut rx, &out, h, tag)?;
         println!("interaction: {fails} failed");
@@ -321,7 +342,7 @@ pub fn shots(args: &Args) -> Result<(), String> {
             return Err(format!("{fails} interaction checks failed"));
         }
     }
-    println!("PSS after scrolling: {:.1} MB; strips held by the window: {} ({:.1} MB); GPU driver memory (DRM fdinfo, not in PSS): {:.1} MB", pss_kb(None) as f64 / 1024.0, held.0, held.1 as f64 / 1048576.0, crate::bench::gpu_kb() as f64 / 1024.0);
+    println!("PSS after scrolling: {}; strips held by the window: {} ({:.1} MB); GPU driver memory (DRM fdinfo, not in PSS): {:.1} MB", crate::bench::mem(), held.0, held.1 as f64 / 1048576.0, crate::bench::gpu_kb() as f64 / 1024.0);
     if std::env::var_os("MARGIN_NATIVE_SMAPS").is_some() {
         println!("{}", crate::bench::smaps_top(14));
     }

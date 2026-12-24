@@ -22,6 +22,18 @@ pub fn pss_kb(pid: Option<u32>) -> u64 {
     s.lines().find(|l| l.starts_with("Pss:")).and_then(|l| l.split_whitespace().nth(1)).and_then(|v| v.parse().ok()).unwrap_or(0)
 }
 
+/// swap_pss_kb() - SwapPss of this process: its share of pages the kernel moved to swap.
+/// Under memory pressure Pss alone shrinks as pages leave; Pss + SwapPss does not.
+pub fn swap_pss_kb() -> u64 {
+    let s = std::fs::read_to_string("/proc/self/smaps_rollup").unwrap_or_default();
+    s.lines().find(|l| l.starts_with("SwapPss:")).and_then(|l| l.split_whitespace().nth(1)).and_then(|v| v.parse().ok()).unwrap_or(0)
+}
+
+/// mem() - "Pss X MB (+ SwapPss Y MB)" for reports.
+pub fn mem() -> String {
+    format!("{:.1} MB (+ SwapPss {:.1} MB)", pss_kb(None) as f64 / 1024.0, swap_pss_kb() as f64 / 1024.0)
+}
+
 /// cpu_ticks() - user + system clock ticks of this process (all threads).
 pub fn cpu_ticks() -> u64 {
     let s = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
@@ -160,7 +172,7 @@ pub fn bench(args: &Args) -> Result<(), String> {
     println!("page:                          {doc_height:.0} CSS px, {} blocks", boxes.len());
     println!("strip paint ({}x{} px):      median {:.1} ms, p90 {:.1} ms, n={}", (o.width_css * o.scale) as u32, (TILE_CSS * o.scale) as u32, pct(&mut tile_ms.clone(), 0.5), pct(&mut tile_ms.clone(), 0.9), tile_ms.len());
     println!("strips held:                   {} ({:.1} MB of pixels)", tiles.len(), tiles.values().map(|t| t.bytes() as f64).sum::<f64>() / 1e6);
-    println!("memory after open (PSS):       {:>8.1} MB", pss_kb(None) as f64 / 1024.0);
+    println!("memory after open (PSS):       {}", mem());
 
     // 2. idle: nothing to paint, nothing to load
     let c0 = cpu_ticks();
@@ -205,7 +217,7 @@ pub fn bench(args: &Args) -> Result<(), String> {
                 stale_px.push(gap as f64);
             }
         }
-        println!("{label}: {missing}/{frames} frames with a strip not yet painted (blank rows), PSS {:.1} MB", pss_kb(None) as f64 / 1024.0);
+        println!("{label}: {missing}/{frames} frames with a strip not yet painted (blank rows), PSS {}", mem());
     }
     drop(h);
 

@@ -13,7 +13,7 @@
 use crate::engine::{BlockBox, Engine, Heading, Opts, ms};
 use crate::pdf::PdfDoc;
 use crate::source::{Kind, kind_of};
-use crate::tiles::{inked, TILE_CSS, Tile, tiles_in, to_image};
+use crate::tiles::{inked, TILE_CSS, Tile, tiles_in, to_packed};
 use futures::channel::mpsc::UnboundedSender;
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -245,11 +245,11 @@ fn paint(be: &mut Backend, st: &mut State, key: u32) {
             e.render(y as f64, full, &mut st.buf);
             let bg = u32::from_le_bytes([st.buf[0], st.buf[1], st.buf[2], st.buf[3]]);
             let rows = &st.buf[..(w_phys * h_phys * 4) as usize];
-            let (image, x, w) = match inked(rows, w_phys, h_phys, bg) {
-                Some((x0, x1)) => (Some(to_image(rows, w_phys, h_phys, x0, x1)), x0 as f32 / scale, (x1 - x0) as f32 / scale),
-                None => (None, 0.0, 0.0),
+            let (packed, x, w, px) = match inked(rows, w_phys, h_phys, bg) {
+                Some((x0, x1)) => (Some(to_packed(rows, w_phys, h_phys, x0, x1)), x0 as f32 / scale, (x1 - x0) as f32 / scale, (x1 - x0, h_phys)),
+                None => (None, 0.0, 0.0, (0, 0)),
             };
-            Tile { key, x, y, w, h: h_phys as f32 / scale, fill: bg, image }
+            Tile { key, x, y, w, h: h_phys as f32 / scale, fill: bg, px, packed, image: None }
         }
         Backend::Pdf(p) => match p.render(key) {
             Some(t) => t,
