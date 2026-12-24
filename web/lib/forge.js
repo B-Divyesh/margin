@@ -71,12 +71,14 @@ export function localFile(link, cands = []) {
  * chipText() - the words of the codebase chip: "name ⎇ branch ●".
  * @p: the primary codebase.  @st: its git status (branch, changed, untracked, ahead, behind).
  * @clone: a clone under way {repo, pct, phase}.  @offer: a repository to clone.
+ * @ask: a directory the document's header names that is used only when the reader chooses it.
  *
  * Return: {text, title, dirty}; text is '' when there is nothing to show.
  */
-export function chipText(p, st, clone, offer) {
+export function chipText(p, st, clone, offer, ask) {
 	if (clone) return { text: `cloning ${clone.repo}${clone.pct != null ? ` ${clone.pct}%` : ''}`, title: `${clone.phase || 'Cloning'} …`, dirty: false };
 	if (!p) {
+		if (!offer && ask) return { text: `${ask.name}?`, title: `The document's header names ${ask.root}.\n${(ask.why || []).join('; ')}\nClick to root the workspace there, or to see the other codebases.`, dirty: false };
 		if (!offer) return { text: '', title: '', dirty: false };
 		return { text: `clone ${offer.repo}?`, title: `The document links ${offer.repo}, which is not on this machine.\nClick to clone it, or to choose another codebase.`, dirty: false };
 	}
@@ -113,4 +115,22 @@ export function ciWord(state) {
 	if (['FAILURE', 'ERROR', 'TIMED_OUT', 'CANCELLED', 'ACTION_REQUIRED', 'STARTUP_FAILURE'].includes(s)) return { word: 'failing', cls: 'bad' };
 	if (['PENDING', 'EXPECTED', 'IN_PROGRESS', 'QUEUED', 'WAITING', 'REQUESTED'].includes(s)) return { word: 'running', cls: 'wait' };
 	return { word: s ? s.toLowerCase() : 'no checks', cls: 'none' };
+}
+
+/**
+ * rebaseHref() - where a link in a README, an issue or a comment points, read against the page
+ * it came from on the forge, never against Margin's own address.
+ * @raw: the href as written.  @base: the address relative links are read against, such as
+ *       https://github.com/o/n/blob/main/ for a README.
+ *
+ * Return: an absolute http, https or mailto address; '' for a link that leads nowhere outside
+ * (a fragment, javascript: or data:, or a relative link with no @base).
+ */
+export function rebaseHref(raw, base) {
+	const h = String(raw ?? '').trim();
+	if (!h || h.startsWith('#')) return '';
+	try {
+		const u = base ? new URL(h, base) : new URL(h);
+		return /^(https?|mailto):$/.test(u.protocol) ? u.href : '';
+	} catch { return ''; }
 }

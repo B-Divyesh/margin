@@ -109,7 +109,7 @@ const KINDS: &[(&str, &[(&str, f64)])] = &[
 /// Project: every candidate repository gets points; the best with 3 or more wins. The candidates
 /// and their points come from connections::resolve() (README 7.11.1): the document lies inside
 /// the repository (+5), a file path the text names exists there (+2 each, at most 10), the text
-/// links to it (+6), names its directory (+2), its header names it (+20), and more.
+/// links to it (+6), names its directory (+2), its header names it (+20; a directory only where connections::header_trust() allows), and more.
 /// A folder that is no repository is a candidate too when it is the document's directory or one
 /// of the two above it (never the home directory): the lesson files beside a course document.
 /// It scores by the files named and needs two code files, or one named three times; see
@@ -137,7 +137,8 @@ pub fn analyse_with(doc: &Doc, fix: &Value) -> Space {
     let refs = path_refs(&text);
     // Repositories (and a directory the document's header names): found and scored by the resolver.
     let res = crate::connections::resolve(doc, &refs, &low, kind);
-    let mut cands: Vec<PathBuf> = res.cands.iter().filter_map(|c| c.root.clone()).collect();
+    // A directory only the header names, outside the reader's roots (Cand::ask), is offered in the codebase chip, never chosen here.
+    let mut cands: Vec<PathBuf> = res.cands.iter().filter(|c| !c.ask).filter_map(|c| c.root.clone()).collect();
     let repos = cands.len();
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let mut up = Some(doc.dir.as_path());

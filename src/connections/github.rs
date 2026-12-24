@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// How long `gh auth token` may take: it reads the keyring, which may be locked and wait.
@@ -26,54 +26,87 @@ const GH_TIME: Duration = Duration::from_secs(4);
 /// A panel younger than this is served from the cache without asking GitHub.
 const FRESH: Duration = Duration::from_secs(60);
 
-enum Tok { Unknown, Have(String, &'static str), Missing(String, Instant) }
-fn tok() -> &'static Mutex<Tok> { static T: OnceLock<Mutex<Tok>> = OnceLock::new(); T.get_or_init(|| Mutex::new(Tok::Unknown)) }
+/// Tok - what is known of the token. Pending: a lookup runs, with the lock released.
+enum Tok { Unknown, Pending, Have(String, &'static str), Missing(String, Instant, Duration) }
+fn tok() -> &'static (Mutex<Tok>, Condvar) { static T: OnceLock<(Mutex<Tok>, Condvar)> = OnceLock::new(); T.get_or_init(|| (Mutex::new(Tok::Unknown), Condvar::new())) }
+/// How long a failure is remembered: a minute when gh answered (not signed in, not installed);
+/// ten minutes when it did not answer at all (a locked keyring), so that a request does not wait
+/// for it again every minute. Refresh in the tab asks again at once (retry_token()).
+const MISSING_FOR: Duration = Duration::from_secs(60);
+const SILENT_FOR: Duration = Duration::from_secs(600);
 
 /// gh_token() - run `gh auth token` with a time limit. The token arrives on a pipe, never in argv.
-fn gh_token() -> Result<String, String> {
-    let gh = crate::shell::which("gh").ok_or("gh is not installed: install it (pacman -S github-cli) and run `gh auth login`")?;
+/// Return: the token, or why there is none and whether gh failed to answer in time.
+fn gh_token() -> Result<String, (String, bool)> {
+    let gh = crate::shell::which("gh").ok_or(("gh is not installed: install it (pacman -S github-cli) and run `gh auth login`".to_string(), false))?;
     let mut child = Command::new(gh).args(["auth", "token", "--hostname", "github.com"]).env("GH_PROMPT_DISABLED", "1").env("NO_COLOR", "1")
-        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| format!("gh: {e}"))?;
-    let mut out = child.stdout.take().ok_or("gh: no output")?;
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| (format!("gh: {e}"), false))?;
+    let mut out = child.stdout.take().ok_or(("gh: no output".to_string(), false))?;
     let reader = std::thread::spawn(move || { let mut s = String::new(); use std::io::Read; let _ = out.read_to_string(&mut s); s });
     let t = Instant::now();
     loop {
         match child.try_wait() {
-            Ok(Some(st)) if st.success() => { let s = reader.join().unwrap_or_default().trim().to_string(); return if s.len() >= 20 && !s.contains(char::is_whitespace) { Ok(s) } else { Err("gh gave no token: run `gh auth login`".into()) }; }
-            Ok(Some(_)) => return Err("not signed in to GitHub: run `gh auth login` in the terminal".into()),
+            Ok(Some(st)) if st.success() => { let s = reader.join().unwrap_or_default().trim().to_string(); return if s.len() >= 20 && !s.contains(char::is_whitespace) { Ok(s) } else { Err(("gh gave no token: run `gh auth login`".into(), false)) }; }
+            Ok(Some(_)) => return Err(("not signed in to GitHub: run `gh auth login` in the terminal".into(), false)),
             Ok(None) if t.elapsed() < GH_TIME => std::thread::sleep(Duration::from_millis(10)),
-            _ => { let _ = child.kill(); let _ = child.wait(); return Err(format!("gh did not answer within {} s (is the keyring locked?)", GH_TIME.as_secs())); }
+            _ => { let _ = child.kill(); let _ = child.wait(); return Err((format!("gh did not answer within {} s (is the keyring locked?)", GH_TIME.as_secs()), true)); }
         }
     }
 }
 
-/// token() - the GitHub token, asked for once per run. A failure is remembered for a minute.
+/// known() - the token or the remembered failure, if either is current. None: look it up.
+fn known(t: &Tok) -> Option<Result<(String, &'static str), String>> {
+    match t {
+        Tok::Have(s, from) => Some(Ok((s.clone(), from))),
+        Tok::Missing(why, at, ttl) if at.elapsed() < *ttl => Some(Err(why.clone())),
+        _ => None,
+    }
+}
+
+/// token() - the GitHub token, asked for once per run. A failure is remembered (MISSING_FOR,
+/// SILENT_FOR). The lookup runs with the lock released: a request that only asks whether a token
+/// is known (signed_in()) never waits for gh; one that needs the token waits for the lookup
+/// another request started, never runs a second one.
 /// Return: (token, where it came from: "env" or "gh").
 pub fn token() -> Result<(String, &'static str), String> {
-    let mut t = tok().lock().unwrap();
-    match &*t {
-        Tok::Have(s, from) => return Ok((s.clone(), from)),
-        Tok::Missing(why, at) if at.elapsed() < Duration::from_secs(60) => return Err(why.clone()),
-        _ => {}
+    let (m, cv) = tok();
+    let mut t = m.lock().unwrap();
+    loop {
+        if let Some(r) = known(&t) { return r; }
+        if !matches!(*t, Tok::Pending) { break; }
+        let (g, w) = cv.wait_timeout(t, GH_TIME + Duration::from_secs(2)).unwrap();
+        t = g;
+        if w.timed_out() && matches!(*t, Tok::Pending) { return Err(format!("gh did not answer within {} s (is the keyring locked?)", GH_TIME.as_secs())); }
     }
-    if let Some(e) = offline_in_tests() { return Err(e); }
-    let got = ["GH_TOKEN", "GITHUB_TOKEN"].iter().find_map(|v| std::env::var(v).ok().filter(|s| s.len() >= 20)).map(|s| (s, "env")).map(Ok).unwrap_or_else(|| gh_token().map(|s| (s, "gh")));
-    *t = match &got { Ok((s, from)) => Tok::Have(s.clone(), from), Err(e) => Tok::Missing(e.clone(), Instant::now()) };
-    got
+    *t = Tok::Pending;
+    drop(t);
+    let got = match offline_in_tests() {
+        Some(e) => Err((e, false)),
+        None => ["GH_TOKEN", "GITHUB_TOKEN"].iter().find_map(|v| std::env::var(v).ok().filter(|s| s.len() >= 20)).map(|s| Ok((s, "env"))).unwrap_or_else(|| gh_token().map(|s| (s, "gh"))),
+    };
+    let mut t = m.lock().unwrap();
+    *t = match &got { Ok((s, from)) => Tok::Have(s.clone(), from), Err((e, silent)) => Tok::Missing(e.clone(), Instant::now(), if *silent { SILENT_FOR } else { MISSING_FOR }) };
+    cv.notify_all();
+    got.map_err(|(e, _)| e)
 }
 /// forget_token() - after a 401: the next call asks gh again.
-fn forget_token() { *tok().lock().unwrap() = Tok::Unknown; }
-/// signed_in() - whether a token is known now. Never waits: an unknown state is looked up in the background.
+fn forget_token() { *tok().0.lock().unwrap() = Tok::Unknown; }
+/// retry_token() - a failure is forgotten: the next call asks gh again (Refresh in the tab).
+pub fn retry_token() { let mut t = tok().0.lock().unwrap(); if matches!(*t, Tok::Missing(..)) { *t = Tok::Unknown; } }
+/// signed_in() - whether a token is known now. Never waits, not even for the lock: an unknown
+/// state is looked up in the background, and reads as false meanwhile.
 pub fn signed_in() -> bool {
-    let unknown = matches!(&*tok().lock().unwrap(), Tok::Unknown);
-    if unknown { std::thread::spawn(|| { let _ = token(); }); return false; }
-    matches!(&*tok().lock().unwrap(), Tok::Have(..))
+    let Ok(t) = tok().0.try_lock() else { return false };
+    match known(&t) {
+        Some(r) => r.is_ok(),
+        None => { if !matches!(*t, Tok::Pending) { drop(t); std::thread::spawn(|| { let _ = token(); }); } false }
+    }
 }
 
 /// redact_token() - text that may hold the token (an error from a child), with it hidden.
 pub fn redact_token(s: &str) -> String {
     let mut out = crate::work::redact(s, false);
-    if let Tok::Have(t, _) = &*tok().lock().unwrap() { out = out.replace(t.as_str(), "[hidden]"); }
+    if let Tok::Have(t, _) = &*tok().0.lock().unwrap() { out = out.replace(t.as_str(), "[hidden]"); }
     out
 }
 
@@ -266,6 +299,7 @@ pub fn panel(k: &RemoteKey, branch: &str, local: Option<&Path>, refresh: bool, i
         let mut p = cache["panel"].clone(); p["age"] = json!(age(&cache)); p["cached"] = json!(true); return p;
     }
     let t0 = Instant::now();
+    if refresh { retry_token(); }
     let auth = token();
     let linked: Vec<u64> = items.as_array().into_iter().flatten().filter(|i| i["key"] == k.id().as_str()).filter_map(|i| i["number"].as_u64()).take(10).collect();
     let got = match &auth {

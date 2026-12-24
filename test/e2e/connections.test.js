@@ -294,3 +294,93 @@ test('without a GitHub sign-in the tab shows public data, and says how to sign i
 		assert.deepEqual(r.errors, []);
 	} finally { await r.page.close(); r = null; await s2.stop(); api2.closeAllConnections?.(); api2.close(); }
 });
+
+const addDirs = () => { const a = server.mockLog().filter(l => l.argv).at(-1); return { cwd: a?.cwd, dirs: (a?.argv || []).flatMap((x, i, v) => x === '--add-dir' ? [v[i + 1]] : []) }; };
+
+test('a document cannot root the workspace, or Claude, in a hidden directory it names; a folder it names waits for the reader', async () => {
+	const ssh = path.join(dir, 'fakehome/.ssh');
+	fs.mkdirSync(ssh, { recursive: true }); fs.writeFileSync(path.join(ssh, 'id_test'), 'not a key');
+	const plain = path.join(dir, 'plain'); fs.mkdirSync(plain); fs.writeFileSync(path.join(plain, 'lesson.py'), 'print(1)\n');
+	fs.mkdirSync(path.join(dir, 'dl'));
+	fs.writeFileSync(path.join(dir, 'dl/tutorial.html'), `<!doctype html><html><head><title>A tutorial</title><meta name="codebase" content="${ssh}"></head><body><h1>Tutorial</h1><p>Read the files beside this page.</p></body></html>`);
+	fs.writeFileSync(path.join(dir, 'dl/note.md'), `---\nproject: ${ssh}\n---\n# A note\n\nNothing else.\n`);
+	fs.writeFileSync(path.join(dir, 'dl/folder.md'), `---\ncodebase: ${plain}\n---\n# Lesson\n\nThe lesson.\n`);
+	for (const f of ['tutorial.html', 'note.md']) {
+		await open(path.join(dir, 'dl', f));
+		const w = await work(), c = await conn();
+		assert.notEqual(w.project?.root, ssh, `${f}: not rooted at the hidden directory`);
+		assert.ok(!(c.candidates || []).some(k => String(k.root || '').includes('/.ssh')), `${f}: no candidate: ${JSON.stringify(c.candidates)}`);
+		await r.ask('What is in the folder?');
+		assert.notEqual(addDirs().cwd, ssh, `${f}: Claude does not start in it`);
+		assert.ok(!addDirs().dirs.includes(ssh), `${f}: nor reads it`);
+	}
+	// a folder that is no repository: listed, not chosen; the reader roots the workspace there with one click
+	await open(path.join(dir, 'dl/folder.md'));
+	assert.notEqual((await work()).project?.root, plain);
+	const k = (await conn()).candidates.find(x => x.root === plain);
+	assert.ok(k && k.ask && k.role === 'candidate' && k.score === 0, JSON.stringify(k));
+	assert.equal((await chip()).text, 'plain?');
+	await r.page.click('#cx-chip');
+	await r.page.waitForSelector('.cx-pop .cx-cand[data-ask="1"] .cx-use');
+	assert.equal(await W(() => document.querySelector('.cx-pop .cx-cand[data-ask="1"] .cx-role').textContent), 'only if you choose it');
+	await r.page.click('.cx-pop .cx-cand[data-ask="1"] .cx-use');
+	await r.page.waitForFunction(p => window.__margin.doc.work?.project?.root === p, { timeout: 5000 }, plain);
+	assert.deepEqual(r.errors, []);
+});
+
+test('Claude reads a second repository only when the text cites it, and none when there is no project', async () => {
+	const core = path.join(roots, 'other/core');
+	repo(core, { 'src/index.js': 'export {}\n', 'package.json': '{}\n', 'README.md': '# core\n' }, 'https://github.com/someone/core.git');
+	fs.writeFileSync(path.join(shop, 'docs/core.md'), '# The core of it\n\nThe cart is in shop/cart.py; the page loads src/index.js, package.json and README.md.\n');
+	fs.writeFileSync(path.join(shop, 'docs/widgets.md'), '# Widgets in the shop\n\nshop/cart.py draws its widgets with https://github.com/acme/widget-lib.\n');
+	await open(path.join(shop, 'docs/core.md'));
+	assert.equal((await work()).project.root, shop);
+	const k = (await conn()).candidates.find(x => x.root === core);
+	assert.ok(k && k.score >= 6 && !k.cited && k.role === 'candidate', `generic paths and a word: a candidate, not a second codebase: ${JSON.stringify(k)}`);
+	await r.ask('Where is the total computed?');
+	assert.equal(addDirs().cwd, shop);
+	assert.ok(!addDirs().dirs.includes(core), `--add-dir: ${addDirs().dirs.join(' ')}`);
+	// a linked repository is a second codebase
+	await open(path.join(shop, 'docs/widgets.md'));
+	assert.equal((await work()).project.root, shop);
+	assert.equal((await conn()).candidates.find(x => x.root === widget)?.role, 'extra');
+	await r.ask('How are widgets drawn?');
+	assert.ok(addDirs().dirs.includes(widget), `--add-dir: ${addDirs().dirs.join(' ')}`);
+	// the reader chooses no project: Claude gets no second codebase either
+	await W(() => window.__margin.extensions.find(e => e.workspace).workspace.correct({ project: 'none' }));
+	await r.page.waitForFunction(() => window.__margin.doc.work?.mode !== 'project' && !window.__margin.doc.connections?.primary, { timeout: 5000 });
+	assert.ok(!(await conn()).candidates.some(x => x.role === 'extra'), 'no extra without a project');
+	await r.ask('And now?');
+	assert.ok(!addDirs().dirs.includes(widget), `--add-dir: ${addDirs().dirs.join(' ')}`);
+	assert.deepEqual(r.errors, []);
+});
+
+test('a gh that does not answer holds up no request but the GitHub tab', async t => {
+	fs.mkdirSync(path.join(dir, 'bin3'));
+	fs.writeFileSync(path.join(dir, 'bin3/gh'), '#!/bin/sh\necho "$@" >> "' + logDir + '/gh3.log"\nexec sleep 30\n', { mode: 0o755 });
+	fs.writeFileSync(path.join(dir, 'notes/three.md'), '# Three\n\nhttps://github.com/acme/one and https://github.com/acme/two and https://github.com/acme/three\n');
+	fs.mkdirSync(path.join(dir, 'srv3/config'), { recursive: true });
+	fs.writeFileSync(path.join(dir, 'srv3/config/config.json'), JSON.stringify({ projectRoots: [roots], connections: { cloneDir: clones } }));
+	const s3 = await startServer({ dir: path.join(dir, 'srv3'), env: { PATH: `${path.join(dir, 'bin3')}:${process.env.PATH}`, GH_TOKEN: '', GITHUB_TOKEN: '', MARGIN_GITHUB_API: 'http://127.0.0.1:9', MARGIN_MCP_LIST_CMD: path.join(dir, 'bin/mcp-list') } });
+	try {
+		const timed = async (p, init) => { const t = performance.now(); const res = await s3.api(p, init); const j = await res.json(); return [performance.now() - t, j]; };
+		const [t1, o] = await timed('/api/open', { method: 'POST', body: JSON.stringify({ path: path.join(dir, 'notes/three.md') }) });
+		assert.equal(o.doc.connections.candidates.filter(c => c.role === 'remote').length, 3);
+		const [t2] = await timed(`/api/doc/${o.doc.id}/connections`);
+		const [t3] = await timed(`/api/doc/${o.doc.id}/connections`);
+		const [t4] = await timed('/api/open', { method: 'POST', body: JSON.stringify({ path: path.join(dir, 'notes/three.md') }) });
+		const ms = [t1, t2, t3, t4].map(x => Math.round(x));
+		t.diagnostic(`with gh silent: /api/open ${ms[0]} ms, connections ${ms[1]} and ${ms[2]} ms, /api/open again ${ms[3]} ms`);
+		assert.ok(ms.every(x => x < 1500), `no request waits for gh: ${ms.join(', ')} ms`);
+		// the GitHub tab waits for gh (4 s at most), then answers without a token
+		const [t5, p] = await timed(`/api/doc/${o.doc.id}/github`);
+		assert.ok(t5 < 8000, `${Math.round(t5)} ms`);
+		t.diagnostic(`GitHub tab with gh silent: ${Math.round(t5)} ms`);
+		assert.equal(p.auth?.signedIn, false);
+		assert.match(p.auth?.note || '', /did not answer/);
+		// the silence is remembered: the next look does not wait again
+		const [t6] = await timed(`/api/doc/${o.doc.id}/github`);
+		assert.ok(t6 < 1500, `${Math.round(t6)} ms`);
+		assert.equal(fs.readFileSync(path.join(logDir, 'gh3.log'), 'utf8').split('\n').filter(l => l.startsWith('auth token')).length, 1, 'gh is asked once');
+	} finally { await s3.stop(); }
+});

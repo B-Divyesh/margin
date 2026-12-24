@@ -55,6 +55,10 @@ test('the chip says name, branch and whether anything changed', () => {
 	assert.equal(chipText(null, null, null, { repo: 'acme/tool' }).text, 'clone acme/tool?');
 	assert.equal(chipText(null, null, { repo: 'acme/tool', pct: 45, phase: 'Receiving objects' }).text, 'cloning acme/tool 45%');
 	assert.equal(chipText(null, null, null, null).text, '');
+	const ask = chipText(null, null, null, null, { name: 'plain', root: '/n/plain', why: ['the document\'s header names this directory; it is no git repository, so it is used only when you choose it'] });
+	assert.equal(ask.text, 'plain?', 'a directory only the header names waits for the reader');
+	assert.match(ask.title, /used only when you choose it/);
+	assert.equal(chipText(null, null, null, { repo: 'acme/tool' }, { name: 'plain' }).text, 'clone acme/tool?', 'a clone offer comes first');
 });
 
 test('an issue tells Claude its head, text and last comments, and no more', () => {
@@ -70,4 +74,19 @@ test('an issue tells Claude its head, text and last comments, and no more', () =
 	assert.deepEqual(ciWord('FAILURE'), { word: 'failing', cls: 'bad' });
 	assert.equal(ciWord(null).word, 'no checks');
 	assert.equal(ciWord('IN_PROGRESS').cls, 'wait');
+});
+
+test('links in a README or an issue are read against the forge, not against Margin', async () => {
+	const { rebaseHref } = await import('../../web/lib/forge.js');
+	const base = 'https://github.com/acme/shop/blob/main/';
+	assert.equal(rebaseHref('docs/setup.md', base), 'https://github.com/acme/shop/blob/main/docs/setup.md');
+	assert.equal(rebaseHref('./CONTRIBUTING.md', base), 'https://github.com/acme/shop/blob/main/CONTRIBUTING.md');
+	assert.equal(rebaseHref('/acme/shop/issues/3', base), 'https://github.com/acme/shop/issues/3');
+	assert.equal(rebaseHref('https://example.com/x', base), 'https://example.com/x', 'an absolute address stays');
+	assert.equal(rebaseHref('mailto:a@example.invalid', base), 'mailto:a@example.invalid');
+	assert.equal(rebaseHref('#install', base), '', 'a fragment leads nowhere outside');
+	assert.equal(rebaseHref('javascript:alert(1)', base), '');
+	assert.equal(rebaseHref('data:text/html,x', base), '');
+	assert.equal(rebaseHref('docs/a.md', ''), '', 'no base: a relative link is dropped');
+	assert.equal(rebaseHref('', base), '');
 });

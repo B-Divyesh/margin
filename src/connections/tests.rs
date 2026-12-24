@@ -214,12 +214,13 @@ fn the_index_follows_the_disk() {
     let roots = vec![(d.clone(), 2u32)];
     for i in 0..30 { repo(&d.join(format!("g{}/r{i}", i % 3)), &[], &[("origin", &format!("https://github.com/o/r{i}"))]); }
     let a = index(&roots);
-    assert_eq!(a.repos.len(), 30);
+    let mine = |ix: &Index| ix.repos.iter().filter(|c| c.root.starts_with(&d)).count();          // clones other tests made are indexed too
+    assert_eq!(mine(&a), 30);
     let b = index(&roots);
     assert!(Arc::ptr_eq(&a, &b), "nothing changed: the same index");
     repo(&d.join("g1/new"), &[], &[]);
     let c = index(&roots);
-    assert_eq!(c.repos.len(), 31, "a repository added under a root is seen at once");
+    assert_eq!(mine(&c), 31, "a repository added under a root is seen at once");
     git(&d.join("g0/r0"), &["remote", "add", "extra", "https://github.com/o/extra"]);
     let e = index(&roots);
     assert!(!Arc::ptr_eq(&c, &e), "a changed config rebuilds the index");
@@ -254,4 +255,158 @@ fn clone_progress_lines() {
     assert_eq!(progress_of("Receiving objects:  45% (1076/2391), 1.20 MiB | 2.3 MiB/s"), Some(("Receiving objects".into(), 45)));
     assert_eq!(progress_of("remote: Counting objects: 100% (12/12), done."), Some(("Counting objects".into(), 100)));
     assert_eq!(progress_of("Cloning into '/x/y'..."), None);
+}
+
+#[test]
+fn letters_that_change_length_when_lower_cased_never_cut_a_character() {
+    // İ (2 bytes) lower-cases to i̇ (3 bytes); the Kelvin sign K (3 bytes) to k (1 byte); ẞ (3) to ß (2); Ω (Ohm, 3) to ω (2).
+    let page = "<html><head><title>İstanbul ve İzmir</title><meta name=\"repository\" content=\"acme/widget\"></head><body>Ürün</body></html>";
+    let s = signals(page);
+    assert_eq!(s.front, vec![("repository".to_string(), "acme/widget".to_string())]);
+    let page = "<html><head><title>\u{212A}elvin \u{2126}hm \u{1E9E}</title><META NAME=\"codebase\" CONTENT=\"https://github.com/Acme/Web\"></head></html>";
+    assert_eq!(signals(page).front, vec![("codebase".to_string(), "https://github.com/Acme/Web".to_string())], "upper-case tags, value as written");
+    // every such letter, at every distance before the tag, in every hint form
+    let tags = ["<meta name=\"codebase\" content=\"o/n\">", "<link rel=\"vcs-git\" href=\"https://github.com/o/n\">", "<meta name='repository' content='o/n'>", "<meta name=\"codebase\" content=\"o/n"];
+    for ch in ['İ', '\u{212A}', '\u{2126}', '\u{1E9E}', 'Ⱥ', 'ı', 'ſ', 'Ü'] {
+        for n in 0..12 {
+            for t in tags {
+                let page = format!("<html>{}{t}{}</html>", ch.to_string().repeat(n), ch.to_string().repeat(n));
+                let s = signals(&page);
+                assert_eq!(s.front.len(), 1, "{page}");
+            }
+        }
+    }
+}
+
+/// A directory the header names: a repository under the roots roots the workspace; a hidden
+/// directory never does; a folder that is no repository, or a repository elsewhere, is offered.
+#[test]
+fn a_header_cannot_root_the_workspace_in_a_secret_directory() {
+    let d = tmp("trust");
+    let roots = d.join("code");
+    repo(&roots.join("shop"), &[("a.py", "")], &[("origin", "https://github.com/acme/shop")]);
+    let fake_home = d.join("fakehome");
+    let ssh = fake_home.join(".ssh");
+    mkdirs(&ssh); fs::write(ssh.join("id_ed25519"), "secret").unwrap();
+    repo(&fake_home.join(".config"), &[("nvim/init.lua", "")], &[]);          // a dotfiles repository is still hidden
+    let plain = d.join("elsewhere/plain"); mkdirs(&plain); fs::write(plain.join("x.py"), "").unwrap();
+    repo(&d.join("elsewhere/repo"), &[("y.py", "")], &[("origin", "https://github.com/acme/elsewhere")]);
+    let rs = vec![(roots.clone(), 3)];
+    let top = |text: &str, name: &str| { let r = run(&doc_at(&d.join("dl").join(name), text), &rs); r };
+    for (name, text) in [
+        ("a.html", format!("<html><head><meta name=\"codebase\" content=\"{}\"></head><body>tutorial</body></html>", ssh.display())),
+        ("b.md", format!("---\nproject: {}\n---\n# Notes\n", ssh.display())),
+        ("c.md", format!("---\nrepo: {}\n---\n# Notes\n", fake_home.join(".config").display())),
+        ("d.md", format!("---\ncodebase: {}\n---\n# Notes\n", ssh.join("..").join(".ssh").display())),
+    ] {
+        let r = top(&text, name);
+        assert!(r.cands.iter().all(|c| c.root.as_ref().is_none_or(|p| !p.to_string_lossy().contains("/."))), "{name}: a hidden directory is no candidate: {:?}", names(&r));
+    }
+    // a folder that is no repository: offered with no points, never chosen
+    let r = top(&format!("---\ncodebase: {}\n---\n# Notes\n", plain.display()), "e.md");
+    let c = r.local(&plain).expect("listed");
+    assert!(c.ask && c.score == 0.0 && c.folder, "{c:?}");
+    assert!(c.why[0].contains("no git repository"), "{:?}", c.why);
+    // a repository outside the roots: offered, and not a second codebase
+    let r = top(&format!("---\ncodebase: {}\n---\n# Notes\n", d.join("elsewhere/repo").display()), "f.md");
+    let c = r.local(&d.join("elsewhere/repo")).expect("listed");
+    assert!(c.ask && c.score == 0.0 && !c.folder, "{c:?}");
+    assert!(c.why[0].contains("outside your project roots"), "{:?}", c.why);
+    assert!(extra_of(&r, Some(&roots.join("shop")), &json!({})).is_empty());
+    // a repository under the roots: the header roots the workspace there
+    let r = top(&format!("---\ncodebase: {}\n---\n# Notes\n", roots.join("shop").display()), "g.md");
+    assert_eq!(r.cands[0].root.as_deref(), Some(roots.join("shop").as_path()));
+    assert!(r.cands[0].score >= W_FRONT && !r.cands[0].ask && r.cands[0].cited);
+    // the reader chose the repository elsewhere for this directory before: then the header counts
+    remember(&d.join("dl"), &d.join("elsewhere/repo"), "reader");
+    let r = top(&format!("---\ncodebase: {}\n---\n# Notes\n", d.join("elsewhere/repo").display()), "h.md");
+    assert_eq!(r.cands[0].root.as_deref(), Some(d.join("elsewhere/repo").as_path()), "{:?}", names(&r));
+    assert!(!r.cands[0].ask);
+    assert_eq!(header_trust(&ssh, &rs, None), Trust::Never("it is a hidden directory".into()));
+    fs::remove_dir_all(&d).unwrap();
+}
+
+/// Claude's second codebases: only a repository the text cites, and only beside a project.
+#[test]
+fn generic_paths_never_make_a_second_codebase() {
+    let d = tmp("extra");
+    let roots = d.join("code");
+    let shop = roots.join("shop");
+    repo(&shop, &[("shop/cart.py", ""), ("docs/x.md", "")], &[("origin", "https://github.com/acme/shop")]);
+    // a repository called "core" that holds the usual files
+    repo(&roots.join("other/core"), &[("src/index.js", ""), ("package.json", "{}"), ("README.md", "")], &[("origin", "https://github.com/someone/core")]);
+    repo(&roots.join("lib"), &[("src/lib.rs", "")], &[("origin", "https://github.com/acme/lib")]);
+    let rs = vec![(roots.clone(), 3)];
+    let doc = doc_at(&shop.join("docs/plan.md"), "# Plan\n\nThe core of it: shop/cart.py, src/index.js, package.json and README.md.\n");
+    let r = run(&doc, &rs);
+    let core = r.local(&roots.join("other/core")).expect("a candidate");
+    assert!(core.score >= EXTRA && !core.cited, "8 points from generic signals: {:?}", core.why);
+    assert!(extra_of(&r, Some(&shop), &json!({})).is_empty(), "named paths and a word are no reason to give Claude another repository");
+    // the reader may still switch it on
+    let on = json!({ "codebase": { "extraOn": [roots.join("other/core")] } });
+    assert_eq!(extra_of(&r, Some(&shop), &on).len(), 1);
+    // a repository the text links: a second codebase
+    let doc = doc_at(&shop.join("docs/plan2.md"), "# Plan\n\nshop/cart.py uses https://github.com/acme/lib.\n");
+    let r = run(&doc, &rs);
+    let e: Vec<PathBuf> = extra_of(&r, Some(&shop), &json!({})).iter().filter_map(|c| c.root.clone()).collect();
+    assert_eq!(e, vec![roots.join("lib")]);
+    // no project (a scratch directory, or the reader chose none): only what the reader switched on
+    assert!(extra_of(&r, None, &json!({})).is_empty());
+    assert_eq!(extra_of(&r, None, &json!({ "codebase": { "extraOn": [roots.join("lib")] } })).len(), 1);
+    fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn a_reason_has_single_spaces() {
+    let d = tmp("why");
+    let roots = d.join("code");
+    repo(&roots.join("pk"), &[("a.go", "")], &[("origin", "https://gitlab.com/me/pk"), ("upstream", "https://gitlab.com/grp/pk")]);
+    let r = run(&doc_at(&d.join("n/a.md"), "# N\n\nhttps://gitlab.com/grp/pk\n"), &[(roots.clone(), 2)]);
+    assert!(r.cands[0].why.iter().any(|w| w == "the text links to gitlab.com/grp/pk (remote upstream)"), "{:?}", r.cands[0].why);
+    assert!(r.cands.iter().flat_map(|c| &c.why).all(|w| !w.contains("  ")));
+    fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn only_the_first_part_of_a_long_document_is_read() {
+    let d = tmp("long");
+    let roots = d.join("code");
+    repo(&roots.join("near"), &[], &[("origin", "https://github.com/acme/near")]);
+    repo(&roots.join("far"), &[], &[("origin", "https://github.com/acme/far")]);
+    let mut text = String::from("# Long\n\nhttps://github.com/acme/near\n\n");
+    while text.len() < SCAN_BYTES + 10_000 { text.push_str("A line of ordinary prose that names nothing at all.\n"); }
+    text.push_str("https://github.com/acme/far\n");
+    let r = run(&doc_at(&d.join("n/long.md"), &text), &[(roots.clone(), 2)]);
+    assert_eq!(names(&r), vec!["near 6"], "a link past the first 256 kB is not read");
+    fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn clones_margin_made_are_indexed_wherever_they_are() {
+    let d = tmp("made");
+    let elsewhere = d.join("clones/tool");
+    repo(&elsewhere, &[("main.rs", "")], &[("origin", "https://github.com/acme/tool")]);
+    let doc = doc_at(&d.join("n/t.md"), "# T\n\nhttps://github.com/acme/tool\n");
+    let r = run(&doc, &[(d.join("code"), 2)]);
+    assert_eq!(names(&r), vec!["remote:acme/tool 6"], "the clone directory is not searched");
+    remember(&d.join("n"), &elsewhere, "clone");
+    let r = run(&doc, &[(d.join("code"), 3)]);          // another index (forget_index() would race the other tests)
+    assert_eq!(names(&r), vec!["tool 10"], "a clone Margin made is found by its remote: link 6, cloned for this directory 4");
+    fs::remove_dir_all(&d).unwrap();
+}
+
+/// signals() never panics (a panic ends the whole server: the release profile aborts): text made of
+/// the pieces the parsers look for, in random order, with letters of every byte length between them.
+#[test]
+fn signals_survive_any_text() {
+    let parts = ["https://github.com/", "github.com/", "raw.githubusercontent.com/", "gist.github.com/", "gitlab.com/", "/-/blob/", "/blob/", "/tree/", "/issues/", "/pull/", "#L", "-L",
+        "3", "a", "/", ".", "..", "~", "@", ":", "git@github.com:", "git clone ", "gh repo clone ", "$ ", "```", "~~~", "rust title=\"", "\n", "\r", " ", "---\n", "+++\n", "repo: ",
+        "<meta name=\"codebase\" content=\"", "<link rel='vcs-git' href='", "<META NAME=\"REPOSITORY\" CONTENT=\"", "\"", "'", ">", "<", "İ", "\u{212A}", "ẞ", "é", "😀", "\u{0}", "://", "#", "?"];
+    let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+    for _ in 0..3000 {
+        let mut t = String::new();
+        let n = { x ^= x << 13; x ^= x >> 7; x ^= x << 17; (x % 60) as usize };
+        for _ in 0..n { x ^= x << 13; x ^= x >> 7; x ^= x << 17; t.push_str(parts[(x % parts.len() as u64) as usize]); }
+        let _ = signals(&t);
+    }
 }

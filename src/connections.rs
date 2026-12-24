@@ -7,7 +7,8 @@
 //!        ▼
 //!   candidates ── local checkouts (scored, with reasons) ──▶ work.rs roots the workspace at the best
 //!        │                                                   (editor, terminal, Claude's directory)
-//!        ├─ extra local codebases (score 6 or more) ──────────▶ Claude's --add-dir list
+//!        ├─ extra local codebases (cited, 6 or more) ─────────▶ Claude's --add-dir list
+//!        ├─ a directory only the header names, not trusted ───▶ offered; the reader's choice
 //!        └─ repositories with no checkout ────────────────────▶ clone offer (gh repo clone / git clone)
 //!
 //!   github.rs  issues, pull requests, CI, README of the codebase's GitHub repository
@@ -25,7 +26,7 @@ use crate::server::Ctx;
 use crate::store::{self, Doc};
 use crate::util::*;
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -150,13 +151,21 @@ fn run_git(root: &Path, args: &[&str], limit: Duration) -> Option<String> {
 pub fn head(root: &Path) -> (String, String) {
     let Some((gd, common)) = git_dirs(root) else { return Default::default() };
     if reftable(&common) {
+        // git is asked once per change of the tables (every ref update rewrites tables.list)
+        let stamp = (mtime_ns(&common.join("reftable/tables.list")), mtime_ns(&gd.join("reftable/tables.list")));
+        if let Some((st, v)) = reftable_heads().lock().unwrap().get(root) { if *st == stamp { return v.clone(); } }
         let out = run_git(root, &["rev-parse", "HEAD", "--symbolic-full-name", "HEAD"], Duration::from_secs(2)).unwrap_or_default();
         let mut l = out.lines();
         let (sha, name) = (l.next().unwrap_or(""), l.next().unwrap_or(""));
         let branch = name.strip_prefix("refs/heads/").unwrap_or("").to_string();
-        if sha.len() >= 12 { return (branch, sha[..12].to_string()); }
-        let sym = run_git(root, &["symbolic-ref", "-q", "HEAD"], Duration::from_secs(2)).unwrap_or_default();
-        return (sym.trim().strip_prefix("refs/heads/").unwrap_or("").to_string(), String::new());
+        let v = if sha.len() >= 12 { (branch, sha[..12].to_string()) } else {
+            let sym = run_git(root, &["symbolic-ref", "-q", "HEAD"], Duration::from_secs(2)).unwrap_or_default();
+            (sym.trim().strip_prefix("refs/heads/").unwrap_or("").to_string(), String::new())
+        };
+        let mut c = reftable_heads().lock().unwrap();
+        if c.len() >= 500 { c.clear(); }
+        c.insert(root.to_path_buf(), (stamp, v.clone()));
+        return v;
     }
     let h = fs::read_to_string(gd.join("HEAD")).unwrap_or_default();
     let Some(r) = h.trim().strip_prefix("ref: ") else { return (String::new(), h.trim().chars().take(12).collect()) };
@@ -167,6 +176,9 @@ pub fn head(root: &Path) -> (String, String) {
     }
     (branch, String::new())
 }
+
+type Head = (String, String);
+fn reftable_heads() -> &'static Mutex<HashMap<PathBuf, ((u128, u128), Head)>> { static S: OnceLock<Mutex<HashMap<PathBuf, ((u128, u128), Head)>>> = OnceLock::new(); S.get_or_init(Default::default) }
 
 /// worktrees() - the linked worktrees of a repository, wherever they lie: <common>/worktrees/*/gitdir.
 pub fn worktrees(common: &Path) -> Vec<PathBuf> {
@@ -189,7 +201,9 @@ pub struct Checkout { pub root: PathBuf, pub remotes: Vec<(String, RemoteKey)>, 
 
 /// Index - every checkout under the scanned roots, and what proves it is still current: the
 /// modification time of every directory read, and of every repository's config.
-struct Index { sig: String, repos: Vec<Checkout>, stamps: Vec<(PathBuf, u128)>, dirs_read: u32 }
+/// @leaves: a directory at the depth limit is stamped too, so that a repository made in it is seen
+/// at once (the index of the document's own neighbourhood; the big one would stat too much).
+struct Index { sig: String, repos: Vec<Checkout>, stamps: Vec<(PathBuf, u128)>, dirs_read: u32, leaves: bool }
 
 /// Directories never entered: dependencies, build output, caches.
 const SKIP: &[&str] = &["node_modules", "target", "dist", "build", "vendor", "venv", "__pycache__", "go", "snap", "Downloads", "pkg", "site-packages"];
@@ -215,7 +229,7 @@ fn scan(dir: &Path, depth: u32, ix: &mut Index) {
         }
         return;
     }
-    if depth == 0 { return; }
+    if depth == 0 { if ix.leaves { ix.stamps.push((dir.to_path_buf(), mtime_ns(dir))); } return; }
     let Ok(rd) = fs::read_dir(dir) else { return };
     ix.dirs_read += 1;
     ix.stamps.push((dir.to_path_buf(), mtime_ns(dir)));
@@ -230,33 +244,93 @@ fn scan(dir: &Path, depth: u32, ix: &mut Index) {
 }
 
 /// scan_roots() - the directories searched for checkouts, with their depth: projectRoots
-/// (connections.scanDepth, default 3) and the clone directory (2: <dir>/<name>, <dir>/<owner>/<name>).
+/// (connections.scanDepth, default 3). The clone directory is not searched: of it, only the
+/// clones Margin made are indexed (made_clones()).
 pub fn scan_roots() -> Vec<(PathBuf, u32)> {
     let c = config();
     let depth = c["connections"]["scanDepth"].as_u64().unwrap_or(3).min(6) as u32;
-    let mut out: Vec<(PathBuf, u32)> = c["projectRoots"].as_array().into_iter().flatten().filter_map(Value::as_str).filter_map(|r| fs::canonicalize(if r == "~" { home() } else { expand(r) }).ok()).filter(|p| p.is_dir()).map(|p| (p, depth)).collect();
-    if let Ok(cd) = fs::canonicalize(clone_dir()) { if cd.is_dir() && !out.iter().any(|(p, d)| cd.starts_with(p) && cd.components().count() - p.components().count() < *d as usize) { out.push((cd, 2)); } }
-    out
+    c["projectRoots"].as_array().into_iter().flatten().filter_map(Value::as_str).filter_map(|r| fs::canonicalize(if r == "~" { home() } else { expand(r) }).ok()).filter(|p| p.is_dir()).map(|p| (p, depth)).collect()
+}
+
+/// made_clones() - the checkouts Margin cloned (history.json, by "clone") that are still there.
+fn made_clones() -> Vec<PathBuf> {
+    let _g = history_lock().lock().unwrap();
+    let mut v: Vec<PathBuf> = read_json(&history_file()).and_then(|m| m.as_object().map(|o| o.values().filter(|e| e["by"] == "clone").filter_map(|e| e["root"].as_str().map(PathBuf::from)).collect())).unwrap_or_default();
+    v.sort(); v.dedup();
+    v.retain(|p| p.join(".git").exists());
+    v
 }
 
 fn index_slot() -> &'static Mutex<HashMap<String, Arc<Index>>> { static S: OnceLock<Mutex<HashMap<String, Arc<Index>>>> = OnceLock::new(); S.get_or_init(Default::default) }
 
 /// index() - the checkouts under the scanned roots. Rebuilt only when a directory read for it,
 /// or a repository's config, changed since; that check is one stat per entry.
-fn index(roots: &[(PathBuf, u32)]) -> Arc<Index> {
-    let sig = format!("{roots:?}");
+fn index(roots: &[(PathBuf, u32)]) -> Arc<Index> { index_with(roots, false) }
+fn index_with(roots: &[(PathBuf, u32)], leaves: bool) -> Arc<Index> {
+    let sig = format!("{leaves} {roots:?}");
     let kept = index_slot().lock().unwrap().get(&sig).cloned();
     if let Some(ix) = kept { if ix.stamps.iter().all(|(p, t)| mtime_ns(p) == *t) { return ix; } }
-    let mut ix = Index { sig, repos: Vec::new(), stamps: Vec::new(), dirs_read: 0 };
+    let mut ix = Index { sig, repos: Vec::new(), stamps: Vec::new(), dirs_read: 0, leaves };
     for (r, d) in roots { scan(r, *d, &mut ix); }
+    // the clones Margin made, wherever the clone directory is (a new clone drops the indexes: forget_index())
+    for c in made_clones() { if !ix.repos.iter().any(|x| x.root == c) { scan(&c, 0, &mut ix); } }
     let ix = Arc::new(ix);
     let mut slot = index_slot().lock().unwrap();
-    if slot.len() >= 8 { slot.clear(); }
+    if slot.len() >= 64 { slot.clear(); }
     slot.insert(ix.sig.clone(), ix.clone());
     ix
 }
 /// forget_index() - drop the indexes: the next resolve() scans again (after a clone).
 fn forget_index() { index_slot().lock().unwrap().clear(); }
+
+/// Top - the names directly in a checkout, split into directories and files, and the
+/// modification time of the checkout's directory when they were read.
+struct Top { mtime: u128, dirs: HashSet<String>, files: HashSet<String> }
+fn top_slot() -> &'static Mutex<HashMap<PathBuf, Arc<Top>>> { static S: OnceLock<Mutex<HashMap<PathBuf, Arc<Top>>>> = OnceLock::new(); S.get_or_init(Default::default) }
+
+/// top() - the names directly in @root: read once, and again only when the directory changed
+/// (one stat). A file name the text gives without a directory is looked up here, not on disk; a
+/// path is looked for on disk only where its first directory exists.
+fn top(root: &Path) -> Arc<Top> {
+    let m = mtime_ns(root);
+    if let Some(t) = top_slot().lock().unwrap().get(root) { if t.mtime == m { return t.clone(); } }
+    let mut t = Top { mtime: m, dirs: HashSet::new(), files: HashSet::new() };
+    if let Ok(rd) = fs::read_dir(root) {
+        for e in rd.flatten().take(5000) {
+            let n = e.file_name().to_string_lossy().into_owned();
+            let (d, f) = match e.file_type() { Ok(ft) if ft.is_symlink() => { let p = e.path(); (p.is_dir(), p.is_file()) } Ok(ft) => (ft.is_dir(), ft.is_file()), Err(_) => (false, false) };
+            if d { t.dirs.insert(n); } else if f { t.files.insert(n); }
+        }
+    }
+    let t = Arc::new(t);
+    let mut slot = top_slot().lock().unwrap();
+    if slot.len() >= 2000 { slot.clear(); }
+    slot.insert(root.to_path_buf(), t.clone());
+    t
+}
+
+/// words_present() - which of @names (lower case, each made only of ASCII letters, digits, `-`
+/// and `_`, shorter than 64 bytes) @low names as names_word() means it. One pass over the text,
+/// whatever the number of names: a word is compared only with the names of its length and first
+/// letter, and checked for a web address around it only when it is one of them.
+fn words_present<'a>(low: &str, names: &[&'a str]) -> HashSet<&'a str> {
+    let mut out = HashSet::new();
+    let mut by_len: Vec<Vec<&'a str>> = vec![Vec::new(); 64];
+    let mut first = [false; 256];
+    for n in names.iter().filter(|n| !n.is_empty() && n.len() < 64) { by_len[n.len()].push(n); first[n.as_bytes()[0] as usize] = true; }
+    let mut part = [false; 256];
+    for c in 0..=255u8 { part[c as usize] = c.is_ascii_alphanumeric() || c == b'-' || c == b'_'; }
+    let b = low.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if !part[b[i] as usize] { i += 1; continue; }
+        let s = i;
+        while i < b.len() && part[b[i] as usize] { i += 1; }
+        if i - s >= 64 || !first[b[s] as usize] { continue; }
+        if let Some(n) = by_len[i - s].iter().find(|n| n.as_bytes() == &b[s..i]) { if !out.contains(n) && !in_address(b, s, i) { out.insert(*n); } }
+    }
+    out
+}
 
 // ------------------------------------------------------------------------------------ what the document says
 
@@ -295,21 +369,27 @@ fn front_matter(text: &str, s: &mut Signals) {
 
 /// html_hints() - <meta name="codebase|repository" content>, <link rel="vcs-git" href>, read from
 /// the first 64 kB (the head of a page).
+///
+/// The tags are found in an ASCII-lower-cased copy, whose byte offsets are those of @text: full
+/// Unicode lower-casing changes the length of some letters (İ, the Kelvin sign), and an offset
+/// found in it would cut @text inside a character.
 fn html_hints(text: &str, s: &mut Signals) {
     let mut end = text.len().min(65_536);
     while !text.is_char_boundary(end) { end -= 1; }
     let text = &text[..end];
-    if !text.contains("<meta") && !text.contains("<link") && !text.contains("<META") && !text.contains("<LINK") { return; }
-    let low = text.to_lowercase();
-    for (needle, attr) in [("name=\"codebase\"", "content=\""), ("name=\"repository\"", "content=\""), ("rel=\"vcs-git\"", "href=\""), ("name='codebase'", "content='")] {
+    let low = text.to_ascii_lowercase();
+    if !low.contains("<meta") && !low.contains("<link") { return; }
+    for (needle, attr) in [("name=\"codebase\"", "content=\""), ("name=\"repository\"", "content=\""), ("rel=\"vcs-git\"", "href=\""),
+                           ("name='codebase'", "content='"), ("name='repository'", "content='"), ("rel='vcs-git'", "href='")] {
         let mut from = 0;
         while let Some(i) = low[from..].find(needle).map(|i| i + from) {
             from = i + needle.len();
             let start = low[..i].rfind('<').unwrap_or(i);
             let end = low[i..].find('>').map(|j| i + j).unwrap_or(low.len());
-            let tag = &text[start..end];
             let q = attr.chars().last().unwrap_or('"');
-            if let Some(v) = tag.split(attr).nth(1).and_then(|r| r.split(q).next()) {
+            // the attribute is found in the lower-cased tag; its value is read from the original
+            if let Some(a) = low[start..end].find(attr) {
+                let v = text[start + a + attr.len()..end].split(q).next().unwrap_or("");
                 let key = if needle.contains("codebase") { "codebase" } else { "repository" };
                 if !v.trim().is_empty() { s.front.push((key.to_string(), html_unescape(v.trim()))); }
             }
@@ -323,49 +403,59 @@ fn html_unescape(s: &str) -> String { s.replace("&amp;", "&").replace("&quot;", 
 fn links(text: &str, s: &mut Signals) {
     let mut counts: Vec<(RemoteKey, u32)> = Vec::new();
     let count = |k: RemoteKey, counts: &mut Vec<(RemoteKey, u32)>| match counts.iter_mut().find(|c| c.0 == k) { Some(c) => c.1 += 1, None => counts.push((k, 1)) };
-    for host in FORGES.iter().chain(["raw.githubusercontent.com", "gist.github.com"].iter()) {
-        if !text.contains(host) { continue; }          // one fast pass; most hosts are absent
-        let mut at = 0;
-        while let Some(i) = text[at..].find(host) {
-            let start = at + i;
-            at = start + host.len();
-            if start > 0 && text[..start].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '-' || c == '.') && !text[..start].ends_with("www.") { continue; }      // api.github.com, or gist.github.com for github.com
-            if text[..start].ends_with('@') { continue; }                                                                                                            // git@host:o/n, below
-            let tail: String = text[at..].chars().take_while(|c| !c.is_whitespace() && !"\"'<>()[]{}`,|\\".contains(*c)).take(400).collect();
-            if !tail.starts_with('/') { continue; }
-            let tail = tail.trim_start_matches('/').trim_end_matches(['.', ';', '!', '?', ':']);
-            let seg: Vec<&str> = tail.split('/').collect();
-            if *host == "gist.github.com" {
-                if let Some(k) = parse_remote(&format!("https://gist.github.com/{}", seg.iter().take(2).map(|x| x.split('#').next().unwrap_or("")).collect::<Vec<_>>().join("/"))) { count(k, &mut counts); }
-                continue;
-            }
-            if seg.len() < 2 || seg[0].is_empty() || seg[1].is_empty() { continue; }
-            let raw = *host == "raw.githubusercontent.com";
-            let h = if raw { "github.com" } else { host };
-            if h == "github.com" && GH_RESERVED.contains(&seg[0].to_lowercase().as_str()) { continue; }
-            let (name, frag) = seg[1].split_once('#').map(|(a, b)| (a, Some(b))).unwrap_or((seg[1], None));
-            let Some(key) = parse_remote(&format!("https://{h}/{}/{}", seg[0], name.split('?').next().unwrap_or(name).trim_end_matches(".git"))) else { continue };
-            count(key.clone(), &mut counts);
-            // /blob/REF/PATH#L3-L9, /tree/REF/PATH, /raw/REF/PATH; raw host: /REF/PATH; GitLab: /-/blob/REF/PATH
-            let base = if seg.get(2) == Some(&"-") { 3 } else { 2 };
-            let (kind, rest): (&str, &[&str]) = if raw { ("blob", &seg[2..]) } else if seg.len() > base + 1 && ["blob", "tree", "raw"].contains(&seg[base]) { (seg[base], &seg[base + 1..]) } else { ("", &[]) };
-            if rest.len() >= 2 {
-                let last = rest[rest.len() - 1];
-                let (file_last, lines) = last.split_once('#').map(|(a, b)| (a, Some(b))).unwrap_or((last, frag));
-                let path = rest[1..rest.len() - 1].iter().copied().chain(std::iter::once(file_last.split('?').next().unwrap_or(file_last))).collect::<Vec<_>>().join("/");
-                let (a, b) = lines.and_then(|l| l.strip_prefix('L')).map(|l| { let mut p = l.split("-L"); (p.next().and_then(|x| x.parse::<u32>().ok()), p.next().and_then(|x| x.parse::<u32>().ok())) }).unwrap_or((None, None));
-                if s.deep.len() < 60 && !path.is_empty() && !path.contains("..") { s.deep.push(json!({ "key": key.id(), "repo": key.slug(), "host": key.host, "kind": kind, "ref": rest[0], "path": path, "start": a, "end": b.or(a) })); }
-            } else if seg.len() > base + 1 && (seg[base] == "issues" || seg[base] == "pull" || seg[base] == "pulls" || seg[base] == "merge_requests") {
-                if let Ok(n) = seg[base + 1].split(['#', '?']).next().unwrap_or("").parse::<u64>() {
-                    let kind = if seg[base] == "issues" { "issue" } else { "pr" };
-                    if s.items.len() < 60 && !s.items.iter().any(|x| x["key"] == key.id().as_str() && x["number"] == n) { s.items.push(json!({ "key": key.id(), "repo": key.slug(), "host": key.host, "kind": kind, "number": n })); }
-                }
+    // Where a host name starts, found in one pass over the dots of the text: a search per host
+    // would read a long text seven times. Then host by host, in the order of HOSTS.
+    const HOSTS: [&str; 7] = ["github.com", "gitlab.com", "codeberg.org", "bitbucket.org", "git.sr.ht", "raw.githubusercontent.com", "gist.github.com"];
+    let b = text.as_bytes();
+    let mut hits: Vec<(usize, usize)> = Vec::new();
+    for (i, _) in text.match_indices('.') {
+        for (h, host) in HOSTS.iter().enumerate() {
+            let dot = host.find('.').unwrap_or(0);
+            if i >= dot && b[i - dot..].starts_with(host.as_bytes()) { hits.push((h, i - dot)); }
+        }
+    }
+    hits.sort_unstable();
+    for (h, start) in hits {
+        let host = &HOSTS[h];
+        let at = start + host.len();
+        if start > 0 && text[..start].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '-' || c == '.') && !text[..start].ends_with("www.") { continue; }      // api.github.com, or gist.github.com for github.com
+        if text[..start].ends_with('@') { continue; }                                                                                                            // git@host:o/n, below
+        let tail: String = text[at..].chars().take_while(|c| !c.is_whitespace() && !"\"'<>()[]{}`,|\\".contains(*c)).take(400).collect();
+        if !tail.starts_with('/') { continue; }
+        let tail = tail.trim_start_matches('/').trim_end_matches(['.', ';', '!', '?', ':']);
+        let seg: Vec<&str> = tail.split('/').collect();
+        if *host == "gist.github.com" {
+            if let Some(k) = parse_remote(&format!("https://gist.github.com/{}", seg.iter().take(2).map(|x| x.split('#').next().unwrap_or("")).collect::<Vec<_>>().join("/"))) { count(k, &mut counts); }
+            continue;
+        }
+        if seg.len() < 2 || seg[0].is_empty() || seg[1].is_empty() { continue; }
+        let raw = *host == "raw.githubusercontent.com";
+        let h = if raw { "github.com" } else { host };
+        if h == "github.com" && GH_RESERVED.contains(&seg[0].to_lowercase().as_str()) { continue; }
+        let (name, frag) = seg[1].split_once('#').map(|(a, b)| (a, Some(b))).unwrap_or((seg[1], None));
+        let Some(key) = parse_remote(&format!("https://{h}/{}/{}", seg[0], name.split('?').next().unwrap_or(name).trim_end_matches(".git"))) else { continue };
+        count(key.clone(), &mut counts);
+        // /blob/REF/PATH#L3-L9, /tree/REF/PATH, /raw/REF/PATH; raw host: /REF/PATH; GitLab: /-/blob/REF/PATH
+        let base = if seg.get(2) == Some(&"-") { 3 } else { 2 };
+        let (kind, rest): (&str, &[&str]) = if raw { ("blob", &seg[2..]) } else if seg.len() > base + 1 && ["blob", "tree", "raw"].contains(&seg[base]) { (seg[base], &seg[base + 1..]) } else { ("", &[]) };
+        if rest.len() >= 2 {
+            let last = rest[rest.len() - 1];
+            let (file_last, lines) = last.split_once('#').map(|(a, b)| (a, Some(b))).unwrap_or((last, frag));
+            let path = rest[1..rest.len() - 1].iter().copied().chain(std::iter::once(file_last.split('?').next().unwrap_or(file_last))).collect::<Vec<_>>().join("/");
+            let (a, b) = lines.and_then(|l| l.strip_prefix('L')).map(|l| { let mut p = l.split("-L"); (p.next().and_then(|x| x.parse::<u32>().ok()), p.next().and_then(|x| x.parse::<u32>().ok())) }).unwrap_or((None, None));
+            if s.deep.len() < 60 && !path.is_empty() && !path.contains("..") { s.deep.push(json!({ "key": key.id(), "repo": key.slug(), "host": key.host, "kind": kind, "ref": rest[0], "path": path, "start": a, "end": b.or(a) })); }
+        } else if seg.len() > base + 1 && (seg[base] == "issues" || seg[base] == "pull" || seg[base] == "pulls" || seg[base] == "merge_requests") {
+            if let Ok(n) = seg[base + 1].split(['#', '?']).next().unwrap_or("").parse::<u64>() {
+                let kind = if seg[base] == "issues" { "issue" } else { "pr" };
+                if s.items.len() < 60 && !s.items.iter().any(|x| x["key"] == key.id().as_str() && x["number"] == n) { s.items.push(json!({ "key": key.id(), "repo": key.slug(), "host": key.host, "kind": kind, "number": n })); }
             }
         }
     }
     counts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-    // the ssh form: git@github.com:o/n.git
-    for w in text.split_whitespace().filter(|w| w.starts_with("git@")).take(if text.contains("git@") { usize::MAX } else { 0 }) {
+    // the ssh form: git@github.com:o/n.git, as a word of its own
+    for (i, _) in text.match_indices("git@") {
+        if i > 0 && !text[..i].ends_with(char::is_whitespace) { continue; }
+        let w = text[i..].split(char::is_whitespace).next().unwrap_or("");
         if let Some(k) = parse_remote(w.trim_end_matches(['`', '.', ',', ')'])) { count(k, &mut counts); }
     }
     s.repos = counts;
@@ -435,7 +525,8 @@ pub const W_HISTORY: f64 = 4.0;       // the reader chose or cloned it for a doc
 pub const W_BRANCH: f64 = 1.0;        // the links point at the branch this checkout has out
 /// A candidate needs this many points to be the workspace.
 pub const THRESHOLD: f64 = 3.0;
-/// A second local codebase with this many points goes into Claude's directories as well.
+/// A second local codebase the text cites (Cand::cited) with this many points goes into
+/// Claude's directories as well.
 pub const EXTRA: f64 = 6.0;
 
 /// Cand - one codebase a document may refer to.
@@ -456,6 +547,13 @@ pub struct Cand {
     pub common: Option<PathBuf>,
     /// The main work tree of its repository, not a linked one.
     pub main: bool,
+    /// The text refers to this repository by name: a link, the header, a clone command or a link
+    /// to one of its files, matched to its remotes. Only such a candidate becomes a second
+    /// codebase by itself (extra_of()); named file paths and the directory's name never do.
+    pub cited: bool,
+    /// The header names this directory, but it may not become the workspace by itself
+    /// (header_trust()): it is offered, and used only when the reader chooses it.
+    pub ask: bool,
 }
 
 /// Resolution - the result of resolve() for one document.
@@ -514,10 +612,59 @@ fn front_targets(front: &[(String, String)], doc_dir: &Path) -> (Vec<RemoteKey>,
     (keys, paths)
 }
 
-/// clone_dir() - where clones are made: connections.cloneDir, default ~/src.
+/// Trust - what a directory named by a document's header may become without the reader's say.
+#[derive(Debug, PartialEq)]
+pub enum Trust {
+    /// The workspace, with the header's points.
+    Root,
+    /// A candidate the reader may choose; no points. The text says why.
+    Ask(String),
+    /// Nothing: not listed, not chosen. The text says why.
+    Never(String),
+}
+
+/// hidden_below_home() - true if a directory of @p's path below the home directory (or below /
+/// for a path outside it) starts with a dot: ~/.ssh, ~/.config, ~/.local/share/margin.
+fn hidden_below_home(p: &Path) -> bool {
+    let h = home();
+    let h = fs::canonicalize(&h).unwrap_or(h);
+    p.strip_prefix(&h).unwrap_or(p).components().any(|c| matches!(c, std::path::Component::Normal(n) if n.to_string_lossy().starts_with('.')))
+}
+
+/// header_trust() - whether @root, a directory a document's header names (front matter, <meta
+/// name="codebase">, <link rel="vcs-git">), may become the workspace by the header alone.
+/// @roots: the scanned roots (projectRoots).  @inside: the repository the document lies in.
+///
+/// A document is text from anywhere; its header must not steer Claude, the editor or the
+/// terminal into a directory the reader keeps secrets in. So a header counts only for a git work
+/// tree under projectRoots, the clone directory or the document's own repository, with no hidden
+/// directory in its path and nothing coach::refused() objects to (the home directory, system and
+/// shared temporary directories, another user's).
+///
+/// Return: Root; Ask for a folder that is no repository or a repository elsewhere (the reader
+/// may choose it in the popover); Never for a hidden or refused directory.
+pub fn header_trust(root: &Path, roots: &[(PathBuf, u32)], inside: Option<&Path>) -> Trust {
+    if hidden_below_home(root) { return Trust::Never("it is a hidden directory".into()); }
+    let why = crate::coach::refused(root);
+    if !why.is_empty() { return Trust::Never(why.into()); }
+    if !root.join(".git").exists() { return Trust::Ask("it is no git repository, so it is used only when you choose it".into()); }
+    let cd = fs::canonicalize(clone_dir()).unwrap_or_else(|_| clone_dir());
+    if roots.iter().any(|(r, _)| root.starts_with(r)) || root.starts_with(&cd) || inside.is_some_and(|i| root.starts_with(i)) { return Trust::Root; }
+    Trust::Ask("it lies outside your project roots, so it is used only when you choose it".into())
+}
+
+/// mock() - true under the tests' stand-in for Claude (MARGIN_CLAUDE_CMD).
+fn mock() -> bool { std::env::var("MARGIN_CLAUDE_CMD").is_ok_and(|c| !c.trim().is_empty()) }
+
+/// clone_dir() - where clones are made: connections.cloneDir, default ~/src. Under the tests'
+/// stand-in for Claude with no cloneDir set, <data>/clones: a test never touches the reader's ~/src.
 pub fn clone_dir() -> PathBuf {
     if cfg!(test) { return dirs().data.join("clones"); }          // unit tests never look at the reader's own directories
-    expand(config()["connections"]["cloneDir"].as_str().filter(|s| !s.trim().is_empty()).unwrap_or("~/src"))
+    match config()["connections"]["cloneDir"].as_str().filter(|s| !s.trim().is_empty()) {
+        Some(d) => expand(d),
+        None if mock() => dirs().data.join("clones"),
+        None => expand("~/src"),
+    }
 }
 
 /// clone_dest() - the directory a clone of @k goes to: <cloneDir>/<name>; when that is taken by
@@ -544,22 +691,42 @@ pub fn clone_dest(k: &RemoteKey) -> PathBuf {
 /// (latest()) so that a request after the analysis need not read the file again.
 pub fn resolve(doc: &Doc, refs: &[(String, u32)], low: &str, kind: &str) -> Arc<Resolution> { resolve_in(doc, refs, low, kind, &scan_roots()) }
 
+/// How much of a document the resolver reads for links, code blocks and words: the first 256 kB.
+/// Front matter and <meta> lie at the start; a longer text adds time, not codebases.
+pub const SCAN_BYTES: usize = 262_144;
+
 /// resolve_in() - resolve() over the given roots, each with its depth.
 pub fn resolve_in(doc: &Doc, refs: &[(String, u32)], low: &str, kind: &str, roots: &[(PathBuf, u32)]) -> Arc<Resolution> {
     let t0 = Instant::now();
-    let raw = fs::read(&doc.path).map(|b| String::from_utf8_lossy(&b[..b.len().min(1_000_000)]).into_owned()).unwrap_or_default();
+    let raw = {
+        use std::io::Read;
+        let mut b = Vec::new();
+        if let Ok(f) = fs::File::open(&doc.path) { let _ = f.take(SCAN_BYTES as u64).read_to_end(&mut b); }
+        String::from_utf8_lossy(&b).into_owned()
+    };
+    let low = { let mut e = low.len().min(SCAN_BYTES); while !low.is_char_boundary(e) { e -= 1; } &low[..e] };
     let s = signals(&raw);
     let ix = index(roots);
-    let mut near = Index { sig: String::new(), repos: Vec::new(), stamps: Vec::new(), dirs_read: 0 };
+    // the repository the document is in, and those beside it: an index of their own, kept as the big one is
     let inside = repo_root(&doc.dir);
-    if let Some(r) = &inside { scan(r, 0, &mut near); }
-    scan(&doc.dir, 1, &mut near);
-    if let Some(p) = doc.dir.parent() { scan(p, 1, &mut near); }
+    let near_roots: Vec<(PathBuf, u32)> = inside.iter().map(|r| (r.clone(), 0)).chain(std::iter::once((doc.dir.clone(), 1))).chain(doc.dir.parent().map(|p| (p.to_path_buf(), 1))).collect();
+    let near = index_with(&near_roots, true);
     let mut checkouts: Vec<&Checkout> = ix.repos.iter().chain(near.repos.iter()).collect();
     checkouts.sort_by(|a, b| a.root.cmp(&b.root)); checkouts.dedup_by(|a, b| a.root == b.root);
 
     let (front_keys, front_paths) = front_targets(&s.front, &doc.dir);
     let hist = remembered(&doc.dir);
+    // The header's word for a directory counts only where header_trust() allows, or where the reader chose it before.
+    let trust_of = |p: &Path, root: &Path| -> Trust {
+        let t = if hidden_below_home(p) { Trust::Never("it is a hidden directory".into()) } else { header_trust(root, roots, inside.as_deref()) };
+        if matches!(t, Trust::Ask(_)) && hist.as_deref() == Some(root) { Trust::Root } else { t }
+    };
+    let names_dir = |p: &Path, root: &Path| p == root || (p.starts_with(root) && repo_root(p).as_deref() == Some(root));
+    // The directory-name signal: which checkouts' names the text holds as a word, found in one pass.
+    let dir_names: Vec<String> = checkouts.iter().map(|c| c.root.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default()).collect();
+    let mut simple: Vec<&str> = dir_names.iter().map(String::as_str).filter(|n| n.len() >= 4 && n.len() < 64 && n.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')).collect();
+    simple.sort_unstable(); simple.dedup();
+    let present = words_present(low, &simple);
     let mut words: HashMap<String, bool> = HashMap::new();
     let named: Vec<(String, u32)> = refs.iter().cloned().chain(s.titled.iter().map(|t| (t.clone(), 0))).fold(Vec::new(), |mut v, (p, l)| { if !v.iter().any(|(q, _): &(String, u32)| *q == p) { v.push((p, l)); } v });
     let mut cands: Vec<Cand> = Vec::new();
@@ -568,22 +735,29 @@ pub fn resolve_in(doc: &Doc, refs: &[(String, u32)], low: &str, kind: &str, root
         let mut cand = Cand { root: Some(c.root.clone()), key: c.remotes.first().map(|(_, k)| k.clone()), remotes: c.remotes.clone(), main: c.main, common: Some(c.common.clone()), ..Default::default() };
         let (pts, why) = (&mut cand.score, &mut cand.why);
         if inside.as_ref() == Some(&c.root) { *pts += W_INSIDE; why.push("the document is inside this repository".into()); }
-        if front_paths.iter().any(|p| p == &c.root || (p.starts_with(&c.root) && repo_root(p).as_ref() == Some(&c.root))) { *pts += W_FRONT; why.push("the document's header names this directory".into()); }
+        let mut header_asks = false;
+        if let Some(p) = front_paths.iter().find(|p| names_dir(p, &c.root)) {
+            match trust_of(p, &c.root) {
+                Trust::Root => { *pts += W_FRONT; why.push("the document's header names this directory".into()); cand.cited = true; }
+                Trust::Ask(w) => { why.push(format!("the document's header names this directory; {w}")); header_asks = true; }
+                Trust::Never(w) => why.push(format!("the document's header names this directory; it is not used: {w}")),
+            }
+        }
         let mut seen_keys: Vec<&RemoteKey> = Vec::new();
         for (rname, k) in &c.remotes {
             if seen_keys.contains(&k) { continue; }
             seen_keys.push(k);
             let f = if rname == "origin" || c.remotes.len() == 1 { 1.0 } else { 0.5 };
             let via = if f < 1.0 { format!(" (remote {rname})") } else { String::new() };
-            if front_keys.contains(k) { *pts += W_FRONT * f; why.push(format!("the document's header names {}{via}", k.slug())); matched.push(k.clone()); continue; }          // its address in the header is no second signal
-            if let Some((_, n)) = s.repos.iter().find(|(r, _)| r == k) { *pts += W_LINK * f; why.push(format!("the text links to {}/{}{} {via}", k.host, k.slug(), if *n > 1 { format!(" {n} times") } else { String::new() }).trim_end().to_string()); matched.push(k.clone()); }
-            if s.clones.contains(k) { *pts += W_CLONECMD * f; why.push(format!("the text clones {}{via}", k.slug())); matched.push(k.clone()); }
+            if front_keys.contains(k) { *pts += W_FRONT * f; why.push(format!("the document's header names {}{via}", k.slug())); matched.push(k.clone()); cand.cited = true; continue; }          // its address in the header is no second signal
+            if let Some((_, n)) = s.repos.iter().find(|(r, _)| r == k) { *pts += W_LINK * f; why.push(format!("the text links to {}/{}{}{via}", k.host, k.slug(), if *n > 1 { format!(" {n} times") } else { String::new() })); matched.push(k.clone()); cand.cited = true; }
+            if s.clones.contains(k) { *pts += W_CLONECMD * f; why.push(format!("the text clones {}{via}", k.slug())); matched.push(k.clone()); cand.cited = true; }
         }
-        // links to files at lines of this repository whose file exists here
-        let mut deep_found = 0;
-        let (branch, _) = if s.deep.is_empty() { Default::default() } else { head(&c.root) };
-        let mut on_branch = false;
-        for d in s.deep.iter().filter(|d| c.remotes.iter().any(|(_, k)| d["key"] == k.id().as_str())) {
+        // links to files at lines of this repository whose file exists here; the branch is read only for a repository linked so
+        let mine: Vec<&Value> = s.deep.iter().filter(|d| c.remotes.iter().any(|(_, k)| d["key"] == k.id().as_str())).collect();
+        let branch = if mine.is_empty() { String::new() } else { head(&c.root).0 };
+        let (mut deep_found, mut on_branch) = (0, false);
+        for d in mine {
             let path = d["path"].as_str().unwrap_or("");
             if d["ref"] == branch.as_str() && !branch.is_empty() { on_branch = true; }
             if deep_found < 5 && c.root.join(path).is_file() {
@@ -591,37 +765,49 @@ pub fn resolve_in(doc: &Doc, refs: &[(String, u32)], low: &str, kind: &str, root
                 if !cand.found.iter().any(|f| f["path"] == path) { cand.found.push(json!({ "path": path, "line": d["start"].as_u64().unwrap_or(0), "end": d["end"], "linked": true })); }
             }
         }
-        if deep_found > 0 { cand.score += W_DEEP * deep_found as f64; cand.why.push(format!("{deep_found} linked file{} at lines exist{} here", if deep_found == 1 { "" } else { "s" }, if deep_found == 1 { "s" } else { "" })); }
+        if deep_found > 0 { cand.score += W_DEEP * deep_found as f64; cand.cited = true; cand.why.push(format!("{deep_found} linked file{} at lines exist{} here", if deep_found == 1 { "" } else { "s" }, if deep_found == 1 { "s" } else { "" })); }
         if on_branch && deep_found > 0 { cand.score += W_BRANCH; cand.why.push(format!("the links point at branch {branch}, which is checked out here")); }
         // Named files: at most 10 found, 40 looked for; a path whose first directory is not here is not looked for.
         let (mut n_found, mut tried) = (0, 0);
-        let mut tops: Vec<(&str, bool)> = Vec::new();
+        let listing = (!named.is_empty()).then(|| top(&c.root));
         for (p, line) in &named {
             if n_found >= 10 || tried >= 40 { break; }
-            if let Some((top, _)) = p.split_once('/') {
-                let here = match tops.iter().find(|(t, _)| *t == top) { Some((_, h)) => *h, None => { let h = c.root.join(top).is_dir(); tops.push((top, h)); h } };
-                if !here { continue; }
-            }
-            tried += 1;
-            if c.root.join(p).is_file() { n_found += 1; if !cand.found.iter().any(|f| f["path"] == p.as_str()) { cand.found.push(json!({ "path": p, "line": line })); } }
+            let Some(l) = &listing else { break };
+            let here = match p.split_once('/') {
+                Some((first, _)) => { if !l.dirs.contains(first) { continue; } tried += 1; c.root.join(p).is_file() }
+                None => l.files.contains(p.as_str()),
+            };
+            if here { n_found += 1; if !cand.found.iter().any(|f| f["path"] == p.as_str()) { cand.found.push(json!({ "path": p, "line": line })); } }
         }
         if n_found > 0 { cand.score += W_PATH * n_found as f64; cand.why.push(format!("{n_found} file path{} named in the text exist{} here", if n_found == 1 { "" } else { "s" }, if n_found == 1 { "s" } else { "" })); }
         let dn = c.root.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-        if dn.len() >= 4 && *words.entry(dn.clone()).or_insert_with(|| names_word(low, &dn)) { cand.score += W_DIRNAME; cand.why.push(format!("the text names \"{dn}\"")); }
+        // a simple name was looked for in the one pass; any other (with a dot, say) is searched for here
+        let named_here = if simple.binary_search(&dn.as_str()).is_ok() { present.contains(dn.as_str()) } else { *words.entry(dn.clone()).or_insert_with(|| names_word(low, &dn)) };
+        if dn.len() >= 4 && named_here { cand.score += W_DIRNAME; cand.why.push(format!("the text names \"{dn}\"")); }
         if hist.as_ref() == Some(&c.root) && cand.score > 0.0 { cand.score += W_HISTORY; cand.why.push("you chose it for a document of this directory before".into()); }
-        if cand.score > 0.0 { cands.push(cand); }
+        // A checkout only the header names, and may not root by itself: offered, never chosen.
+        if cand.score == 0.0 && header_asks { cand.ask = true; }
+        if cand.score > 0.0 || cand.ask { cands.push(cand); }
     }
-    // A directory the header names that is no repository: what the author said.
+    // A directory the header names that no checkout above holds: a repository elsewhere, or a folder.
     for p in &front_paths {
-        if cands.iter().any(|c| c.root.as_ref().is_some_and(|r| p.starts_with(r))) || !crate::coach::refused(p).is_empty() { continue; }
-        let found = named.iter().filter(|(f, _)| p.join(f).is_file()).take(10).map(|(f, l)| json!({ "path": f, "line": l })).collect();
-        cands.push(Cand { root: Some(p.clone()), score: W_FRONT, why: vec!["the document's header names this directory".into()], found, folder: true, ..Default::default() });
+        if checkouts.iter().any(|c| names_dir(p, &c.root)) { continue; }
+        let (root, folder) = match repo_root(p) { Some(r) => (r, false), None => (p.clone(), true) };
+        if cands.iter().any(|c| c.root.as_ref() == Some(&root)) { continue; }
+        let found: Vec<Value> = named.iter().filter(|(f, _)| root.join(f).is_file()).take(10).map(|(f, l)| json!({ "path": f, "line": l })).collect();
+        let (remotes, common, main) = match git_dirs(&root) { Some((gd, c)) if !folder => (forge_remotes(&c), fs::canonicalize(&c).ok(), gd == c), _ => (Vec::new(), None, false) };
+        let base = Cand { root: Some(root.clone()), key: remotes.first().map(|(_, k)| k.clone()), remotes, common, main, found, folder, ..Default::default() };
+        match trust_of(p, &root) {
+            Trust::Root => cands.push(Cand { score: W_FRONT, why: vec!["the document's header names this directory".into()], cited: true, ..base }),
+            Trust::Ask(w) => cands.push(Cand { why: vec![format!("the document's header names this directory; {w}")], ask: true, ..base }),
+            Trust::Never(_) => {}
+        }
     }
     // Repositories the text points at that no checkout here holds: offered for cloning.
     let mut remote_only: Vec<Cand> = Vec::new();
     let add = |k: &RemoteKey, pts: f64, why: String, remote_only: &mut Vec<Cand>| {
         if matched.contains(k) || (front_keys.contains(k) && !why.contains("header")) { return; }
-        match remote_only.iter_mut().find(|c| c.key.as_ref() == Some(k)) { Some(c) => { c.score += pts; c.why.push(why); } None => remote_only.push(Cand { key: Some(k.clone()), score: pts, why: vec![why], ..Default::default() }) }
+        match remote_only.iter_mut().find(|c| c.key.as_ref() == Some(k)) { Some(c) => { c.score += pts; c.why.push(why); } None => remote_only.push(Cand { key: Some(k.clone()), score: pts, why: vec![why], cited: true, ..Default::default() }) }
     };
     for (k, n) in &s.repos { add(k, W_LINK + (*n as f64 - 1.0).min(4.0), format!("the text links to {}/{}{}; it is not on this machine", k.host, k.slug(), if *n > 1 { format!(" {n} times") } else { String::new() }), &mut remote_only); }
     for k in &s.clones { add(k, W_CLONECMD, format!("the text clones {}", k.slug()), &mut remote_only); }
@@ -647,14 +833,21 @@ fn names_word(low: &str, word: &str) -> bool {
     for (i, _) in low.match_indices(word) {
         let j = i + word.len();
         if (i > 0 && part(b[i - 1])) || (j < b.len() && part(b[j])) { continue; }
-        let from = b[i.saturating_sub(300)..i].iter().rposition(u8::is_ascii_whitespace).map(|x| i.saturating_sub(300) + x + 1).unwrap_or(i.saturating_sub(300));
-        let to = b[j..(j + 300).min(b.len())].iter().position(u8::is_ascii_whitespace).map(|x| j + x).unwrap_or((j + 300).min(b.len()));
-        let tok = &b[from..to];
-        let has = |n: &[u8]| tok.windows(n.len()).any(|w| w == n);
-        if has(b"://") || tok.starts_with(b"git@") || (tok.contains(&b'/') && FORGES.iter().any(|f| has(f.as_bytes()))) { continue; }
+        if in_address(b, i, j) { continue; }
         return true;
     }
     false
+}
+
+/// in_address() - true if bytes @i..@j of @b lie in a web address or a forge path: the
+/// whitespace-separated word around them holds `://`, starts with `git@`, or names a forge host
+/// with a `/`. That word belongs to the link signal.
+fn in_address(b: &[u8], i: usize, j: usize) -> bool {
+    let from = b[i.saturating_sub(300)..i].iter().rposition(u8::is_ascii_whitespace).map(|x| i.saturating_sub(300) + x + 1).unwrap_or(i.saturating_sub(300));
+    let to = b[j..(j + 300).min(b.len())].iter().position(u8::is_ascii_whitespace).map(|x| j + x).unwrap_or((j + 300).min(b.len()));
+    let tok = &b[from..to];
+    let has = |n: &[u8]| tok.windows(n.len()).any(|w| w == n);
+    has(b"://") || tok.starts_with(b"git@") || (tok.contains(&b'/') && FORGES.iter().any(|f| has(f.as_bytes())))
 }
 
 fn latest_slot() -> &'static Mutex<HashMap<String, Arc<Resolution>>> { static S: OnceLock<Mutex<HashMap<String, Arc<Resolution>>>> = OnceLock::new(); S.get_or_init(Default::default) }
@@ -696,32 +889,40 @@ fn update(doc_id: &str, f: impl FnOnce(&mut Value)) -> Value {
 
 fn strs(v: &Value) -> Vec<String> { v.as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect() }
 
-/// extra_of() - the second codebases of a document: local candidates with EXTRA points or more
-/// whose repository differs from the workspace's, minus those the reader took out, plus those
-/// the reader added. At most 4.
+/// extra_of() - the second codebases of a document: local candidates the text cites (a link, the
+/// header, a clone command, a link to a file: Cand::cited) with EXTRA points or more, whose
+/// repository differs from the workspace's, minus those the reader took out, plus those the
+/// reader added. Named file paths and a directory's name alone never make a second codebase:
+/// such a candidate is offered unticked. At most 4.
+/// @primary: the workspace's root; None when the workspace is no project (a scratch directory,
+///           or the reader chose "none"): then only the reader's own additions count.
 fn extra_of<'a>(res: &'a Resolution, primary: Option<&Path>, conn: &Value) -> Vec<&'a Cand> {
     let off = strs(&conn["codebase"]["extraOff"]);
     let on = strs(&conn["codebase"]["extraOn"]);
     let p = primary.and_then(|p| res.local(p));
     let (pkey, pcommon) = (p.and_then(|c| c.key.clone()), p.and_then(|c| c.common.clone()).or_else(|| primary.and_then(git_dirs).and_then(|(_, g)| fs::canonicalize(g).ok())));
     let mut out: Vec<&Cand> = Vec::new();
-    for c in res.cands.iter().filter(|c| c.root.is_some() && c.root.as_deref() != primary) {
+    for c in res.cands.iter().filter(|c| c.root.is_some() && !c.folder && c.root.as_deref() != primary) {
         let root = c.root.as_ref().unwrap().to_string_lossy().into_owned();
         // another checkout of the same repository (a worktree, a second clone) adds nothing
         let same = (pkey.is_some() && c.key == pkey) || (pcommon.is_some() && c.common == pcommon);
         if off.contains(&root) || (same && !on.contains(&root)) { continue; }
-        if (c.score >= EXTRA || on.contains(&root)) && !out.iter().any(|o| (o.key.is_some() && o.key == c.key) || (o.common.is_some() && o.common == c.common)) { out.push(c); }
+        let auto = primary.is_some() && c.cited && !c.ask && c.score >= EXTRA;
+        if (auto || on.contains(&root)) && !out.iter().any(|o| (o.key.is_some() && o.key == c.key) || (o.common.is_some() && o.common == c.common)) { out.push(c); }
         if out.len() >= 4 { break; }
     }
     out
 }
 
-/// extra_dirs() - the directories Claude is given beside its working directory for @doc_id
-/// (server.rs, session_for()): the document's second codebases.
+/// extra_dirs() - the directories Claude is given beside its working directory @cwd for @doc_id
+/// (server.rs, session_for()): the document's second codebases. When @cwd is not the project
+/// connections.json names (the workspace is a scratch directory, or the reader chose none),
+/// only the codebases the reader switched on.
 pub fn extra_dirs(doc_id: &str, cwd: &Path) -> Vec<PathBuf> {
     let Some(res) = latest(doc_id) else { return vec![] };
     let conn = stored(doc_id);
-    extra_of(&res, Some(cwd), &conn).into_iter().filter_map(|c| c.root.clone()).collect()
+    let project = conn["codebase"]["primary"]["root"].as_str().is_some_and(|r| Path::new(r) == cwd);
+    extra_of(&res, project.then_some(cwd), &conn).into_iter().filter_map(|c| c.root.clone()).collect()
 }
 
 // ------------------------------------------------------------------------------------ git status
@@ -757,7 +958,7 @@ fn cand_json(c: &Cand, primary: Option<&Path>, extra: &[&Cand]) -> Value {
     let (branch, head) = root.filter(|_| !c.folder).map(head).unwrap_or_default();
     let role = if root.is_some() && root == primary { "primary" } else if extra.iter().any(|e| e.root.as_deref() == root && root.is_some()) { "extra" } else if root.is_none() { "remote" } else { "candidate" };
     let name = root.and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned()).or_else(|| c.key.as_ref().map(|k| k.name.clone())).unwrap_or_default();
-    let mut v = json!({ "name": name, "root": root, "role": role, "score": c.score, "why": c.why, "found": c.found.len(), "folder": c.folder,
+    let mut v = json!({ "name": name, "root": root, "role": role, "score": c.score, "why": c.why, "found": c.found.len(), "folder": c.folder, "ask": c.ask, "cited": c.cited,
         "key": c.key.as_ref().map(RemoteKey::id), "repo": c.key.as_ref().map(RemoteKey::slug), "host": c.key.as_ref().map(|k| k.host.clone()), "web": c.key.as_ref().map(RemoteKey::web),
         "remotes": c.remotes.iter().map(|(n, k)| json!({ "name": n, "key": k.id() })).collect::<Vec<_>>(), "branch": branch, "head": head,
         "worktree": root.and_then(git_dirs).map(|(g, c)| g != c).unwrap_or(false) });
@@ -850,55 +1051,79 @@ fn start_clone(ctx: &Arc<Ctx>, doc: &Doc, key: &str) -> Result<Value, (u16, Stri
         if running.get(key).is_some_and(|v| v["running"] == true) { return Ok(json!({ "started": false, "running": true, "dest": dest })); }
         running.insert(key.to_string(), json!({ "running": true }));
     }
-    let gh_ok = k.host == "github.com" && github::token().is_ok();
-    let argv = clone_command(&k, &dest, gh_ok);
-    if let Some(p) = dest.parent() { mkdirs(p); }
-    let mut cmd = Command::new(&argv[0]);
-    cmd.args(&argv[1..]).current_dir(dest.parent().unwrap_or(Path::new("/"))).env("GIT_TERMINAL_PROMPT", "0").env("GCM_INTERACTIVE", "never").env("GH_PROMPT_DISABLED", "1")
-        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = match cmd.spawn() { Ok(c) => c, Err(e) => { clones().lock().unwrap().remove(key); return Err((500, format!("{}: {e}", argv[0]))); } };
-    let shown = argv.join(" ").replace(&dest.to_string_lossy().into_owned(), &tilde(&dest));
+    // The answer goes back at once with the command as it looks now; the thread asks for the token
+    // (which may wait for gh) and runs the command it decides on.
+    let guess = clone_command(&k, &dest, k.host == "github.com" && github::signed_in()).join(" ").replace(&dest.to_string_lossy().into_owned(), &tilde(&dest));
     let (ctx2, doc2, key2, dest2, k2) = (ctx.clone(), doc.clone(), key.to_string(), dest.clone(), k.clone());
-    let stderr = child.stderr.take();
-    let stdout = child.stdout.take();
     std::thread::spawn(move || {
-        use std::io::Read;
         let t0 = Instant::now();
-        // stdout of gh is drained so that it never blocks; git writes its progress to stderr
-        if let Some(mut o) = stdout { std::thread::spawn(move || { let mut sink = Vec::new(); let _ = o.read_to_end(&mut sink); }); }
-        let mut tail: Vec<String> = Vec::new();
-        let mut last_push = Instant::now() - Duration::from_secs(1);
-        if let Some(mut e) = stderr {
-            let (mut buf, mut chunk) = (Vec::<u8>::new(), [0u8; 4096]);
-            while let Ok(n) = e.read(&mut chunk) {
-                if n == 0 { break; }
-                buf.extend_from_slice(&chunk[..n]);
-                while let Some(i) = buf.iter().position(|b| *b == b'\r' || *b == b'\n') {
-                    let line = String::from_utf8_lossy(&buf[..i]).trim().to_string();
-                    buf.drain(..=i);
-                    if line.is_empty() { continue; }
-                    let p = progress_of(&line);
-                    if p.is_none() { tail.push(redact_token(&line)); if tail.len() > 8 { tail.remove(0); } }
-                    if last_push.elapsed() > Duration::from_millis(120) || p.as_ref().is_some_and(|(_, pct)| *pct == 100) {
-                        last_push = Instant::now();
-                        let (phase, pct) = p.unwrap_or_else(|| (clip(&redact_token(&line), 80), 0));
-                        ctx2.hub.push(&doc2.id, &json!({ "kind": "connections", "type": "clone", "key": key2, "phase": phase, "pct": pct, "ms": t0.elapsed().as_millis() as u64 }));
+        let failed = |error: String| { clones().lock().unwrap().remove(&key2); ctx2.hub.push(&doc2.id, &json!({ "kind": "connections", "type": "clone_failed", "key": key2, "ms": t0.elapsed().as_millis() as u64, "error": error })); };
+        let gh_ok = k2.host == "github.com" && github::token().is_ok();
+        let argv = clone_command(&k2, &dest2, gh_ok);
+        let shown = argv.join(" ").replace(&dest2.to_string_lossy().into_owned(), &tilde(&dest2));
+        if let Some(p) = dest2.parent() { mkdirs(p); }
+        let mut cmd = Command::new(&argv[0]);
+        {
+            use std::os::unix::process::CommandExt;
+            // its own process group: at the time limit gh and the git it started are stopped together
+            cmd.process_group(0);
+        }
+        cmd.args(&argv[1..]).current_dir(dest2.parent().unwrap_or(Path::new("/"))).env("GIT_TERMINAL_PROMPT", "0").env("GCM_INTERACTIVE", "never").env("GH_PROMPT_DISABLED", "1")
+            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = match cmd.spawn() { Ok(c) => c, Err(e) => return failed(format!("{}: {e}", argv[0])) };
+        ctx2.hub.push(&doc2.id, &json!({ "kind": "connections", "type": "clone", "key": key2, "phase": "Starting", "pct": 0, "ms": 0, "command": shown }));
+        // stdout of gh is drained so that it never blocks; git writes its progress to stderr, read
+        // line by line (\r or \n) in a thread of its own, so that the time limit holds while it is quiet
+        if let Some(mut o) = child.stdout.take() { std::thread::spawn(move || { use std::io::Read; let mut sink = Vec::new(); let _ = o.read_to_end(&mut sink); }); }
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        if let Some(mut e) = child.stderr.take() {
+            std::thread::spawn(move || {
+                use std::io::Read;
+                let (mut buf, mut chunk) = (Vec::<u8>::new(), [0u8; 4096]);
+                while let Ok(n) = e.read(&mut chunk) {
+                    if n == 0 { break; }
+                    buf.extend_from_slice(&chunk[..n]);
+                    while let Some(i) = buf.iter().position(|b| *b == b'\r' || *b == b'\n') {
+                        let line = String::from_utf8_lossy(&buf[..i]).trim().to_string();
+                        buf.drain(..=i);
+                        if !line.is_empty() && tx.send(line).is_err() { return; }
                     }
                 }
-            }
+            });
         }
+        let mut tail: Vec<String> = Vec::new();
+        let mut last_push = Instant::now() - Duration::from_secs(1);
+        let mut on_line = |line: String, tail: &mut Vec<String>| {
+            let p = progress_of(&line);
+            if p.is_none() { tail.push(redact_token(&line)); if tail.len() > 8 { tail.remove(0); } }
+            if last_push.elapsed() > Duration::from_millis(120) || p.as_ref().is_some_and(|(_, pct)| *pct == 100) {
+                last_push = Instant::now();
+                let (phase, pct) = p.unwrap_or_else(|| (clip(&redact_token(&line), 80), 0));
+                ctx2.hub.push(&doc2.id, &json!({ "kind": "connections", "type": "clone", "key": key2, "phase": phase, "pct": pct, "ms": t0.elapsed().as_millis() as u64 }));
+            }
+        };
         let ok = loop {
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(line) => { on_line(line, &mut tail); continue; }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(Duration::from_millis(20)),
+            }
             match child.try_wait() {
-                Ok(Some(st)) => break st.success(),
-                Ok(None) if t0.elapsed() < Duration::from_secs(1200) => std::thread::sleep(Duration::from_millis(20)),
-                _ => { let _ = child.kill(); let _ = child.wait(); break false; }
+                Ok(Some(st)) => { while let Ok(line) = rx.recv_timeout(Duration::from_millis(100)) { on_line(line, &mut tail); } break st.success(); }
+                Ok(None) if t0.elapsed() < CLONE_LIMIT => {}
+                _ => {
+                    unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL); }
+                    let _ = child.kill(); let _ = child.wait();
+                    tail.push(format!("stopped after {} s", CLONE_LIMIT.as_secs()));
+                    break false;
+                }
             }
         };
         let ms = t0.elapsed().as_millis() as u64;
-        clones().lock().unwrap().remove(&key2);
         if ok && dest2.join(".git").exists() {
-            forget_index();
+            clones().lock().unwrap().remove(&key2);
             remember(&doc2.dir, &dest2, "clone");
+            forget_index();
             // the clone is the reader's choice of project for this document, as if picked in the chip
             let wfile = store::doc_dir(&doc2.id).join("work.json");
             let mut fix = read_json(&wfile).filter(Value::is_object).unwrap_or_else(|| json!({}));
@@ -910,11 +1135,14 @@ fn start_clone(ctx: &Arc<Ctx>, doc: &Doc, key: &str) -> Result<Value, (u16, Stri
             publish(&doc2, root.as_deref(), "clone");
             ctx2.hub.push(&doc2.id, &json!({ "kind": "connections", "type": "clone_done", "key": key2, "root": dest2, "repo": k2.slug(), "ms": ms, "work": w, "connections": summary(&doc2, root.as_deref()) }));
         } else {
-            ctx2.hub.push(&doc2.id, &json!({ "kind": "connections", "type": "clone_failed", "key": key2, "ms": ms, "error": if tail.is_empty() { "the clone did not finish".to_string() } else { tail.join("\n") } }));
+            failed(if tail.is_empty() { "the clone did not finish".to_string() } else { tail.join("\n") });
         }
     });
-    Ok(json!({ "started": true, "dest": dest, "destShown": tilde(&dest), "command": shown }))
+    Ok(json!({ "started": true, "dest": dest, "destShown": tilde(&dest), "command": guess }))
 }
+
+/// How long a clone may take before it is stopped.
+const CLONE_LIMIT: Duration = Duration::from_secs(1200);
 
 // ------------------------------------------------------------------------------------ routes
 
@@ -1032,7 +1260,7 @@ pub fn cli(args: &[String]) -> Result<bool, String> {
         if r.cands.is_empty() { let _ = writeln!(out, "  no codebase: the workspace is a scratch directory"); }
         for c in r.cands.iter() {
             let place = c.root.as_deref().map(tilde).unwrap_or_else(|| format!("not on this machine: {}", c.key.as_ref().map(RemoteKey::web).unwrap_or_default()));
-            let mark = if c.root.is_some() && c.root == best { "workspace" } else if extra.iter().any(|e| e.root == c.root) { "extra" } else if c.root.is_none() && c.score >= THRESHOLD { "clone?" } else { "" };
+            let mark = if c.root.is_some() && c.root == best { "workspace" } else if extra.iter().any(|e| e.root == c.root) { "extra" } else if c.root.is_none() && c.score >= THRESHOLD { "clone?" } else if c.ask { "choose?" } else { "" };
             if writeln!(out, "  {:>5.1}  {:<9}  {}", c.score, mark, place).is_err() { return Ok(true); }
             for w in &c.why { let _ = writeln!(out, "                    {w}"); }
         }

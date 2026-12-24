@@ -11,7 +11,7 @@
  * A click on a link to a file of a local checkout opens the file in the editor (Shift+click: the
  * browser).
  */
-import { forgeLink, localFile, chipText, itemContext, ciWord } from '/lib/forge.js';
+import { forgeLink, localFile, chipText, itemContext, ciWord, rebaseHref } from '/lib/forge.js';
 import { ago } from '/palette.js';
 
 const STATUS_MS = 15000;          // how often the chip looks at git status while the window has focus
@@ -25,9 +25,11 @@ export function init(app) {
 	const put = body => app.getJson(`/api/doc/${C.id}/connections`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
 	const wsExt = () => app.extensions.find(x => x.workspace);
 	const when = t => { const d = Date.parse(t); return Number.isFinite(d) ? ago(d) : ''; };
-	const external = url => { if (/^https?:\/\//i.test(url)) app.api('/api/external', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url }) }).catch(() => {}); };
+	const external = url => { let u; try { u = new URL(url); } catch { return; } if (/^https?:$/.test(u.protocol) && u.origin !== location.origin) app.api('/api/external', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url: u.href }) }).catch(() => {}); };
 	const RICH = ['p', 'b', 'i', 'em', 'strong', 'code', 'pre', 'sub', 'sup', 'ul', 'ol', 'li', 'br', 'span', 'table', 'thead', 'tbody', 'tr', 'td', 'th', 'dl', 'dt', 'dd', 'kbd', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'blockquote', 'hr', 'a', 'del', 's', 'details', 'summary'];
 	const clean = html => window.DOMPurify.sanitize(String(html || ''), { ALLOWED_TAGS: RICH, ALLOWED_ATTR: ['href', 'colspan', 'rowspan'] });
+	/** rich() - cleaned HTML into @box, its links read against @base, the page on the forge it came from (a relative one would point into Margin). */
+	const rich = (box, html, base) => { box.innerHTML = clean(html); for (const a of box.querySelectorAll('a[href]')) { const h = rebaseHref(a.getAttribute('href'), base); if (h) a.setAttribute('href', h); else a.removeAttribute('href'); } return box; };
 
 	/** C - the state of the document open now. */
 	const C = { id: null, conn: null, st: null, clone: null, gh: null, ghKey: '', ghBusy: false, item: null, asked: null, cx: null, cxTimer: 0, stTimer: 0, wantConn: false };
@@ -42,10 +44,11 @@ export function init(app) {
 
 	function drawChip() {
 		const c = C.conn, p = c?.primary && !c.primary.folder ? c.primary : null;
-		const t = chipText(p, C.st, C.clone, c?.offer);
+		const ask = !p && !c?.offer ? (c?.candidates || []).find(k => k.ask) : null;
+		const t = chipText(p, C.st, C.clone, c?.offer, ask);
 		chip.hidden = !t.text;
 		chip.textContent = t.text; chip.title = t.title;
-		chip.dataset.dirty = t.dirty ? '1' : ''; chip.dataset.offer = !p && c?.offer && !C.clone ? '1' : '';
+		chip.dataset.dirty = t.dirty ? '1' : ''; chip.dataset.offer = !p && (c?.offer || ask) && !C.clone ? '1' : '';
 	}
 	function hidePop() { if (pop.hidden) return; pop.hidden = true; chip.setAttribute('aria-expanded', 'false'); }
 	function showPop() {
@@ -72,13 +75,13 @@ export function init(app) {
 		if (!cands.length) box.append(el('p', 'cx-mute', 'This document names no repository, here or on a code forge. The workspace is a scratch directory.'));
 		const list = el('ul', 'cx-cands');
 		for (const k of cands) {
-			const li = el('li', 'cx-cand'); li.dataset.role = k.role; if (k.key) li.dataset.key = k.key;
+			const li = el('li', 'cx-cand'); li.dataset.role = k.role; if (k.key) li.dataset.key = k.key; if (k.ask) li.dataset.ask = '1';
 			const top = el('div', 'cx-cand-top');
 			const name = el('span', 'cx-name', k.name); name.title = k.root || k.web || '';
 			top.append(name);
 			if (k.branch) top.append(el('span', 'cx-branch', '⎇ ' + k.branch));
 			if (k.worktree) top.append(el('span', 'cx-tag', 'worktree'));
-			const role = { primary: 'workspace', extra: 'Claude reads it too', remote: 'not on this machine', candidate: '' }[k.role];
+			const role = { primary: 'workspace', extra: 'Claude reads it too', remote: 'not on this machine', candidate: k.ask ? 'only if you choose it' : '' }[k.role];
 			if (role) top.append(el('span', 'cx-tag cx-role', role));
 			top.append(el('span', 'cx-score', `${Math.round(k.score * 10) / 10} pts`));
 			li.append(top);
@@ -245,7 +248,8 @@ export function init(app) {
 		}
 		if (p.readme?.html) {
 			const d = el('details', 'cx-readme'); const s = el('summary', '', `${p.readme.name || 'README'}${p.readme.from === 'checkout' ? ' (from the checkout)' : ''}`);
-			const body = el('div', 'cx-body'); body.innerHTML = clean(p.readme.html);
+			const ref = p.branch && p.branchOnGitHub !== false ? p.branch : p.defaultBranch || 'HEAD';
+			const body = rich(el('div', 'cx-body'), p.readme.html, p.url ? `${p.url}/blob/${encodeURIComponent(ref)}/` : '');
 			d.append(s, body); gh.append(d);
 		}
 	}
@@ -279,10 +283,10 @@ export function init(app) {
 		acts.append(btn('primary cx-ask', 'Ask about this', `Claude gets #${it.number} with your next question`, () => askAbout(it)));
 		const a = el('a', 'chip cx-open', 'Open on GitHub'); a.href = it.url || `https://github.com/${it.repo}/issues/${it.number}`; acts.append(a);
 		gh.append(acts);
-		const body = el('div', 'cx-body'); body.innerHTML = clean(it.html || '<p><i>No description.</i></p>'); gh.append(body);
+		const body = rich(el('div', 'cx-body'), it.html || '<p><i>No description.</i></p>', it.url || ''); gh.append(body);
 		if (it.comments?.length) {
 			const s = el('section', 'cx-sec'); s.append(el('h3', '', `Comments${it.commentCount > it.comments.length ? ` (last ${it.comments.length} of ${it.commentCount})` : ''}`));
-			for (const c of it.comments) { const d = el('div', 'cx-comment'); d.append(el('div', 'cx-meta', [c.author, when(c.created)].filter(Boolean).join(' · '))); const b = el('div', 'cx-body'); b.innerHTML = clean(c.html); d.append(b); s.append(d); }
+			for (const c of it.comments) { const d = el('div', 'cx-comment'); d.append(el('div', 'cx-meta', [c.author, when(c.created)].filter(Boolean).join(' · '))); d.append(rich(el('div', 'cx-body'), c.html, it.url || '')); s.append(d); }
 			gh.append(s);
 		}
 	}
@@ -369,7 +373,7 @@ export function init(app) {
 
 	return {
 		onDoc(d) {
-			Object.assign(C, { id: d.id, conn: d.connections || null, st: null, clone: null, gh: null, ghKey: '', item: null, asked: null });
+			Object.assign(C, { id: d.id, conn: d.connections || null, st: null, clone: null, gh: null, ghKey: '', item: null, asked: null, wantConn: false });
 			hidePop(); drawChip(); hookDoc(); status(); watchStatus();
 			if (app.sideOpen && app.pane === 'github') loadGh(false);
 			drawConnections();
