@@ -14,11 +14,11 @@
 //!   ~/.claude.json    cachedUsageUtilization: the last meter reading Claude Code cached
 //!                     (percent per window, resets_at). Used only while its window has not reset.
 //!
-//! Ceilings (agent settings, README 9.6): usage.ceilingPercent of a plan window (default 70)
+//! Ceilings (agent settings, README 7.6.6): usage.ceilingPercent of a plan window (default 70)
 //! and usage.dailyUsd of estimated cost today (default none). At a ceiling, or while a limit
 //! refuses requests, paused() names the reason and background work does not start: coach turns
-//! nobody asked for, automatic code maps, connector look-ups. A question the reader asks is
-//! never held back by Margin.
+//! nobody asked for and automatic code maps. A question the reader asks, with its connector
+//! look-up, is never held back by Margin.
 //!
 //! Stored in <state>/usage.json: {days: {"YYYY-MM-DD": {usd, turns, kinds: {kind: {usd,
 //! turns}}}}, windows: {name: {percent, resetsAt, status, t}}, limit: {status, why,
@@ -141,24 +141,28 @@ fn iso_secs(s: &str) -> Option<i64> {
 }
 
 /// meter() - the plan windows from Claude Code's cached meter reading, those not yet reset.
-/// Return: {name: {percent, resetsAt (s), read (ms)}}; {} when there is none.
+/// Return: {name: {percent, resetsAt (s), read (ms)}}; {} when there is none, and always in
+/// unit tests, which must not depend on the account of the machine they run on.
 fn meter() -> Value {
+    if cfg!(test) { return json!({}); }
     static CACHE: OnceLock<Mutex<(u64, Value)>> = OnceLock::new();
     let c = CACHE.get_or_init(|| Mutex::new((0, json!({}))));
     if let Ok(g) = c.lock() { if now_ms().saturating_sub(g.0) < 60_000 { return g.1.clone(); } }
-    let mut out = json!({});
     let path = std::env::var_os("MARGIN_CLAUDE_JSON").map(std::path::PathBuf::from).unwrap_or_else(|| home().join(".claude.json"));
-    if crate::util::config()["usage"]["readClaudeMeter"] != false {
-        if let Some(j) = read_json(&path) {
-            let u = &j["cachedUsageUtilization"];
-            let now = (now_ms() / 1000) as i64;
-            for (name, w) in u["utilization"].as_object().into_iter().flatten() {
-                let (Some(p), Some(r)) = (w["utilization"].as_f64(), w["resets_at"].as_str().and_then(iso_secs)) else { continue };
-                if r > now { out[name] = json!({ "percent": p, "resetsAt": r, "read": u["fetchedAtMs"] }); }
-            }
-        }
-    }
+    let out = if crate::util::config()["usage"]["readClaudeMeter"] != false { read_json(&path).map(|j| meter_in(&j, (now_ms() / 1000) as i64)).unwrap_or_else(|| json!({})) } else { json!({}) };
     if let Ok(mut g) = c.lock() { *g = (now_ms(), out.clone()); }
+    out
+}
+
+/// meter_in() - the windows of @j (the contents of ~/.claude.json) that reset after @now (s).
+/// Only cachedUsageUtilization is read.
+fn meter_in(j: &Value, now: i64) -> Value {
+    let mut out = json!({});
+    let u = &j["cachedUsageUtilization"];
+    for (name, w) in u["utilization"].as_object().into_iter().flatten() {
+        let (Some(p), Some(r)) = (w["utilization"].as_f64(), w["resets_at"].as_str().and_then(iso_secs)) else { continue };
+        if r > now { out[name] = json!({ "percent": p, "resetsAt": r, "read": u["fetchedAtMs"] }); }
+    }
     out
 }
 
@@ -233,6 +237,18 @@ mod tests {
         assert!(limit_message("Claude AI usage limit reached|1798621200").starts_with("Claude usage limit reached; resets at 2026-12-"));
         assert_eq!(limit_message("API Error: 429 rate_limit_error"), "Claude API Error: 429 rate_limit_error");
         assert_eq!(day(0).len(), 10);
+    }
+
+    #[test]
+    fn the_cached_meter() {
+        let j = json!({ "cachedUsageUtilization": { "fetchedAtMs": 5, "utilization": {
+            "seven_day": { "utilization": 73.0, "resets_at": "2026-12-23T09:00:00Z" },
+            "five_hour": { "utilization": 12.5, "resets_at": "2026-12-23T12:00:00+00:00" } } }, "oauthAccount": { "x": 1 } });
+        let before = 1798016400 - 1;                                         // a second before the seven-day window resets
+        assert_eq!(meter_in(&j, before), json!({ "seven_day": { "percent": 73.0, "resetsAt": 1798016400, "read": 5 }, "five_hour": { "percent": 12.5, "resetsAt": 1798027200, "read": 5 } }));
+        assert_eq!(meter_in(&j, 1798016400 + 60), json!({ "five_hour": { "percent": 12.5, "resetsAt": 1798027200, "read": 5 } }), "a window that has reset counts no more");
+        assert_eq!(meter_in(&json!({}), 0), json!({}));
+        assert_eq!(meter(), json!({}), "unit tests never read the real file");
     }
 
     #[test]

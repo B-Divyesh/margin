@@ -263,7 +263,7 @@ async function ask(question, o = {}) {
 	const ctx = view.context(f.block.id);
 	const sel = view.win.getSelection();
 	const turn = rid('t');
-	const running = [...app.turns.values()].some(t => !t.result && !t.origin);
+	const running = [...app.turns.values()].some(t => !t.result && !t.origin && !t.stopping);          // a stopped turn takes no more questions: this one starts its own
 	app.turns.set(turn, { question, focusId: f.block.id, ops: new Map(), made: [], t0: performance.now(), spoken: !!o.spoken, origin: o.origin || '' });
 	if (!running) { pointer.stop(); voice.stopSpeaking(); }
 	status(o.spoken ? `“${question.slice(0, 80)}”` : running ? 'adding to the answer …' : 'asking …');
@@ -358,8 +358,11 @@ function endTurn(id, r) {
 		const edit = { id: rid('e'), t: Date.now(), turn: id, tag: 'note', attrs: {}, anchor: view.anchorFor(turn.focusId), question: turn.question, content: r.stray };
 		if (view.apply(edit)) { turn.made.push(edit.id); postJson(`/api/doc/${app.doc.id}/edits`, edit).catch(() => {}); voice.speak({ html: r.stray }); }
 	}
-	$('ask-stop').hidden = true; $('ask-send').disabled = false;
 	turn.result = r; turn.ms = performance.now() - turn.t0;
+	// Another answer may still be written (a question asked right after Stop): its Stop button stays.
+	const busy = [...app.turns.values()].some(t => !t.result && !t.origin);
+	$('ask-stop').hidden = !busy; $('ask-send').disabled = busy;
+	if (!busy && confirms.length) { confirms.length = 0; drawConfirm(); }          // no turn is left to wait for an answer (the server withdraws them too)
 	if (r.usage) { app.usage = r.usage; drawUsage(); }
 	app.turnsDone = (app.turnsDone || 0) + 1;
 	if (!r.ok) status(r.error === 'stopped' ? 'stopped' : /^Claude /.test(r.error || '') ? r.error : `Claude: ${r.error || 'no answer'}`, 'bad');
@@ -859,7 +862,10 @@ document.addEventListener('click', e => {
 	if (b && document.activeElement === b) focusDoc();
 });
 
-async function stop() { try { await postJson(`/api/doc/${app.doc.id}/stop`, {}); } catch { /* nothing to stop */ } }
+async function stop() {
+	for (const t of app.turns.values()) if (!t.result && !t.origin) t.stopping = true;
+	try { await postJson(`/api/doc/${app.doc.id}/stop`, {}); } catch { /* nothing to stop */ }
+}
 $('ask-stop').addEventListener('click', stop);
 
 /** The ask line. Enter asks and gives the keys back to the document; Up brings earlier questions back. */
@@ -1115,7 +1121,7 @@ function openSettings() {
 	$('set-coach').value = ['eager', 'off'].includes(app.settings.coach) ? app.settings.coach : 'calm';
 	const a = app.server?.agent || {};
 	$('set-confirm').checked = a.confirm !== false; $('set-connectors').checked = !!a.connectors;
-	$('set-ceiling').value = a.ceilingPercent ?? 70; $('set-daily').value = a.dailyUsd ?? '';
+	$('set-ceiling').value = a.ceilingPercent ?? ''; $('set-daily').value = a.dailyUsd ?? '';          // empty: no ceiling
 	$('set-reader').textContent = '';
 	getJson('/api/reader' + (app.doc ? '?doc=' + app.doc.id : '')).then(p => {
 		$('set-know').value = p.stated || '';
@@ -1133,8 +1139,8 @@ function closeSettings(save) {
 		Object.assign(app.settings, { model: $('set-model').value, effort: $('set-effort').value, eyeScroll: $('set-scroll').value, gazeDot: $('set-gazedot').checked, coach: $('set-coach').value });
 		store.set('settings', app.settings);
 		// Kept by the server: they hold for every page and for work nobody asked for.
-		const daily = $('set-daily').value.trim();
-		postJson('/api/agent/settings', { confirm: $('set-confirm').checked, connectors: $('set-connectors').checked, ceilingPercent: Math.min(100, Math.max(1, +$('set-ceiling').value || 70)), dailyUsd: daily === '' ? null : Math.max(0, +daily) })
+		const daily = $('set-daily').value.trim(), ceiling = $('set-ceiling').value.trim();
+		postJson('/api/agent/settings', { confirm: $('set-confirm').checked, connectors: $('set-connectors').checked, ceilingPercent: ceiling === '' ? null : Math.min(100, Math.max(1, +ceiling || 70)), dailyUsd: daily === '' ? null : Math.max(0, +daily) })
 			.then(r => { if (app.server) app.server.agent = r.settings; app.usage = r.usage; drawUsage(); askExtras(false); }).catch(err => toast('Settings not saved: ' + err.message));
 		postJson('/api/reader', { stated: $('set-know').value.trim() }).catch(() => {});
 		for (const x of app.extensions) x.onSettings?.(app.settings);
@@ -1197,7 +1203,8 @@ function drawUsage() {
 		u.limit ? `Usage limit reached${u.limit.resetsAt ? ', resets ' + new Date(u.limit.resetsAt * 1000).toLocaleString() : ''}.` : '',
 		u.paused ? `Background work (coach, project map) is paused: ${u.paused}. Your own questions still run.` : '',
 		`Today: about $${usd.toFixed(3)} in ${u.today?.turns || 0} turns (Claude Code's estimate).`,
-		`Plan: ${plan}. Background work pauses at ${u.ceilingPercent ?? 70} %${u.dailyUsd != null ? ` or at $${u.dailyUsd} a day` : ''} (Settings).`,
+		u.ceilingPercent == null && u.dailyUsd == null ? `Plan: ${plan}. No ceiling is set: background work never pauses for usage (Settings).`
+			: `Plan: ${plan}. Background work pauses at ${[u.ceilingPercent != null ? `${u.ceilingPercent} %` : '', u.dailyUsd != null ? `$${u.dailyUsd} a day` : ''].filter(Boolean).join(' or at ')} (Settings).`,
 		app.context ? `This conversation: ${app.context.percent ?? '?'} % of the context.` : '',
 	].filter(Boolean).join('\n');
 }

@@ -123,6 +123,9 @@ pub struct DocState {
     pub blocks_file: Option<String>,
     /// The turn being written now; a question asked meanwhile is written into it (steering).
     pub turn: Option<String>,
+    /// Set by POST /stop: stops that turn wherever it is (the connectors look-up, waiting for an
+    /// earlier turn, or the answer).
+    pub turn_stop: Option<Arc<AtomicBool>>,
     /// The sentence in which the document names its reader (reader::audience()), once read.
     pub audience: Option<Option<String>>,
 }
@@ -162,14 +165,14 @@ impl Ctx {
         let mut sessions = self.sessions.lock().unwrap();
         let old = sessions.get(&doc.id).cloned();
         let add_dirs = { let mut v = vec![doc.dir.clone(), store::doc_dir(&doc.id)]; let w = crate::work::scratch_dir(&doc.id); if w.is_dir() { v.push(w); } v.retain(|d| *d != cwd); v.dedup(); v };
-        let model = model.map(String::from).or_else(|| old.as_ref().map(|s| s.cfg.model.clone())).unwrap_or_default();
+        // No model given: the one the session runs at now, which a switch_model() may have changed since its start.
+        let model = model.map(String::from).or_else(|| old.as_ref().map(|s| s.current_model())).unwrap_or_default();
         let effort = effort.map(String::from).or_else(|| old.as_ref().map(|s| s.cfg.effort.clone())).unwrap_or_default();
         let cfg = crate::agent::session_cfg(cwd, add_dirs, model.clone(), effort);
         if let Some(s) = &old {
-            if s.cfg == cfg { return s.clone(); }
             let mut same = cfg.clone();
             same.model = s.cfg.model.clone();
-            if s.cfg == same { s.switch_model(&model); return s.clone(); }          // only the model changed: same process, set_model
+            if s.cfg == same { s.switch_model(&model); return s.clone(); }          // the model alone may differ: same process, set_model when it does
         }
         let resume = old.as_ref().filter(|s| s.cfg.cwd == cfg.cwd).and_then(|s| s.session_id());     // a conversation belongs to its directory
         if let Some(s) = old { s.close(); }
@@ -388,7 +391,9 @@ fn ask(ctx: &Arc<Ctx>, doc: store::Doc, q: Value) -> Response {
     let session = ctx.session_for(&doc, model, effort);
     let timeout = Duration::from_secs(if deep || effort.is_some_and(|e| e != "low" && !e.is_empty()) { 420 } else { 180 });
     let (ctx2, id, turn2, doc2) = (ctx.clone(), doc.id.clone(), turn.clone(), doc.clone());
-    ctx.state.lock().unwrap().entry(doc.id.clone()).or_default().turn = Some(turn.clone());
+    let cancel = Arc::new(AtomicBool::new(false));
+    opts.cancel = Some(cancel.clone());
+    { let mut st = ctx.state.lock().unwrap(); let d = st.entry(doc.id.clone()).or_default(); d.turn = Some(turn.clone()); d.turn_stop = Some(cancel.clone()); }
     ctx.hub.push(&doc.id, &json!({ "kind": "claude", "turn": turn, "type": "turn_start", "question": q["question"], "deeper": opts.model }));
     let mut guard = crate::coach::Guard::new(&ctx.work, &doc);                // drops an <open> or <propose> whose path leaves the workspace
     let connectors = q["connectors"] == true;
@@ -398,15 +403,17 @@ fn ask(ctx: &Arc<Ctx>, doc: store::Doc, q: Value) -> Response {
         let push = |e: Value| { let mut e = e; e["kind"] = json!("claude"); e["turn"] = json!(turn2); ctx2.hub.push(&id, &e); };
         let mut text = text;
         if connectors {
-            match crate::connect::fetch(&ctx2, &doc2, &question, &passage, &mut |e| push(e)) {
+            match crate::connect::fetch(&ctx2, &doc2, &question, &passage, Some(cancel.clone()), &mut |e| push(e)) {
                 Ok(Some(found)) => { push(json!({ "type": "connectors", "found": true, "chars": found.chars().count() })); text = crate::connect::with_results(text, &found); }
                 Ok(None) => push(json!({ "type": "connectors", "found": false })),
                 Err(e) => push(json!({ "type": "connectors", "found": false, "error": e })),
             }
         }
+        // Stopped during the look-up: no answer is written (session.ask() returns at once too).
         let mut emit = |e: Value| { let Some(e) = guard.check(e) else { return }; let Some(mut e) = shape.check(e) else { return }; e["kind"] = json!("claude"); e["turn"] = json!(turn2); ctx2.hub.push(&id, &e); };
         let mut done = session.ask(&text, &images, &opts, timeout, &mut emit);
-        { let mut st = ctx2.state.lock().unwrap(); if let Some(d) = st.get_mut(&id) { if d.turn.as_deref() == Some(turn2.as_str()) { d.turn = None; } } }
+        { let mut st = ctx2.state.lock().unwrap(); if let Some(d) = st.get_mut(&id) { if d.turn.as_deref() == Some(turn2.as_str()) { d.turn = None; d.turn_stop = None; } } }
+        crate::agent::withdraw(&id);                                         // a confirm line of this turn does not outlive it
         done["kind"] = json!("claude");
         done["turn"] = json!(turn2);
         done["words"] = shape.sizes_json();
@@ -524,10 +531,13 @@ fn route(ctx: &Arc<Ctx>, req: Request) -> Result<Response, Response> {
         }
         ("POST", ["api", "doc", id, "ask"]) => { let doc = doc_or_404(id)?; ask(ctx, doc, req.json()?) }
         ("POST", ["api", "doc", id, "stop"]) => {
+            // The latest turn's flag first: it holds while that turn still looks up connectors or waits for an earlier one.
+            let flag = ctx.state.lock().unwrap().get(*id).and_then(|d| d.turn_stop.clone());
+            let flagged = flag.map(|f| !f.swap(true, Ordering::SeqCst)).unwrap_or(false);
             let s = ctx.sessions.lock().unwrap().get(*id).cloned();                  // interrupt() writes to the process: not under the map's lock
             let stopped = s.map(|s| s.interrupt()).unwrap_or(false);
             let c = ctx.connectors.lock().unwrap().get(*id).cloned();
-            let stopped = c.map(|c| c.interrupt()).unwrap_or(false) || stopped;
+            let stopped = c.map(|c| c.interrupt()).unwrap_or(false) || stopped || flagged;
             Response::json(200, &json!({ "stopped": stopped }))
         }
         // The reader's answer to a confirm line: {id, allow}.

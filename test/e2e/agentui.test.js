@@ -50,13 +50,25 @@ test('an action on credentials stops at a one-key question: Esc refuses, Enter a
 	await r.page.waitForFunction(() => !document.getElementById('confirm-row').hidden, { timeout: 8000 });
 	const row = await r.ev(() => ({ text: document.getElementById('confirm-text').textContent, what: document.getElementById('confirm-what').textContent, focus: document.activeElement.id }));
 	assert.match(row.text, /^Allow this\? Claude reads .*id_ed25519, which holds credentials\.$/);
-	assert.match(row.what, /\.ssh\/id_ed25519$/);
+	assert.equal(row.what, 'Read', 'the path is said once, in the question; the tool stands beside it');
 	assert.equal(row.focus, 'confirm-allow', 'the keys go to the question at once');
 	const before = await r.turnsDone();
 	await r.page.keyboard.press('Escape');
 	await r.page.waitForFunction(n => (window.__margin.turnsDone || 0) > n, { timeout: 8000 }, before);
 	assert.equal(await r.ev(() => document.getElementById('confirm-row').hidden), true);
 	assert.match((await r.edits()).at(-1).text, /The reader refused/);
+	// Stop while the question stands: the answer ends, and the question goes with it
+	await r.click(P, 5);
+	await r.ask('show me my key again', { wait: false });
+	await r.page.waitForFunction(() => !document.getElementById('confirm-row').hidden, { timeout: 8000 });
+	const b1 = await r.turnsDone();
+	const t0 = performance.now();
+	await r.page.click('#ask-stop');
+	await r.page.waitForFunction(n => (window.__margin.turnsDone || 0) > n, { timeout: 8000 }, b1);
+	await r.page.waitForFunction(() => document.getElementById('confirm-row').hidden, { timeout: 2000 });
+	assert.ok(performance.now() - t0 < 2000, 'gone with the turn');
+	assert.equal(await r.ev(() => document.getElementById('ask-stop').hidden), true);
+	assert.equal((await r.ev(() => document.getElementById('ask-status').textContent)).trim(), 'stopped');
 	await r.click(P, 5);
 	await r.ask('my key once more', { wait: false });
 	await r.page.waitForFunction(() => !document.getElementById('confirm-row').hidden, { timeout: 8000 });
@@ -92,6 +104,24 @@ test('a question typed while an answer is written goes into that answer', async 
 	assert.equal(edits.length, n0 + 2);
 	assert.match(edits.at(-1).text, /Mock answer to and also the keys/);
 	assert.ok(server.mockLog().some(l => l.steer?.includes('<question>and also the keys</question>')));
+});
+
+test('Stop, then a question typed at once: it is answered in a turn of its own, under its own question', async () => {
+	await r.click(P, 8);
+	const before = await r.turnsDone();
+	const n0 = (await r.edits()).length;
+	await r.ask('a slow answer', { wait: false });
+	await r.frame().waitForFunction(() => document.querySelector('.mg-live')?.textContent.length > 40, { timeout: 8000 });
+	await r.page.click('#ask-stop');
+	await r.ask('what is a key', { wait: false });
+	await r.page.waitForFunction(n => (window.__margin.turnsDone || 0) >= n + 2, { timeout: 15e3 }, before);
+	const turns = await r.ev(() => [...window.__margin.turns.values()].slice(-2).map(t => ({ q: t.question, ok: t.result.ok, error: t.result.error })));
+	assert.deepEqual(turns, [{ q: 'a slow answer', ok: false, error: 'stopped' }, { q: 'what is a key', ok: true, error: null }]);
+	const edits = (await r.edits()).slice(n0);
+	assert.match(edits.at(-1).text, /Mock answer to what is a key/);
+	assert.ok(!edits.some(e => /Mock answer to a slow/.test(e.text)));
+	assert.equal(await r.ev(() => document.getElementById('ask-stop').hidden), true, 'nothing runs: no Stop button');
+	assert.deepEqual(r.errors, []);
 });
 
 test('the usage chip shows today\'s cost; Settings keep the reader\'s level and the agent switches', async () => {

@@ -86,7 +86,7 @@ pub fn clear() {
 /// audience() - the sentence in which the document names its reader, from its first 6000 characters.
 pub fn audience(text: &str) -> Option<String> {
     let head: String = text.chars().take(6000).collect();
-    let low = head.to_lowercase();
+    let low = head.to_ascii_lowercase();                                  // every cue is ASCII; this keeps byte offsets (to_lowercase() does not: K, İ)
     const CUES: &[&str] = &["this document assumes", "this course assumes", "this guide assumes", "this tutorial assumes", "assumes you know", "assumes the reader", "assumes familiarity", "you should know", "you should be familiar", "you need to know", "prerequisites:", "prerequisite:", "audience:", "is written for", "is for readers who", "intended for", "aimed at", "who this is for", "you will need"];
     let at = CUES.iter().filter_map(|c| low.find(c)).min()?;
     // the sentence around the cue, on character boundaries
@@ -147,6 +147,11 @@ mod tests {
         assert_eq!(audience("# Attention\n\nThis course assumes school maths and some Python. It builds a transformer.").as_deref(), Some("This course assumes school maths and some Python"));
         assert_eq!(audience("Intro\nPrerequisites: linear algebra, NumPy\nMore").as_deref(), Some("Prerequisites: linear algebra, NumPy"));
         assert_eq!(audience("A text that says nothing about who reads it."), None);
+        // characters whose lowercase has another length in UTF-8 (Kelvin sign, dotted capital I, ẞ) before the cue
+        let odd = format!("{}{} this document assumes basic physics. Then more.", "\u{212A}".repeat(10), "é".repeat(10));
+        assert_eq!(audience(&odd).as_deref(), Some(format!("{}{} this document assumes basic physics", "\u{212A}".repeat(10), "é".repeat(10)).as_str()));
+        assert_eq!(audience("İİİİ Ångström ẞ. Prerequisites: optics.").as_deref(), Some("Prerequisites: optics"));
+        assert_eq!(audience("İİİİ THIS COURSE ASSUMES calculus").as_deref(), Some("İİİİ THIS COURSE ASSUMES calculus"));
     }
 
     #[test]

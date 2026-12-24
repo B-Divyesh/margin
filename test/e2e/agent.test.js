@@ -130,8 +130,8 @@ test('an action on credentials asks the reader; Esc refuses it, the setting turn
 	await post(server, `/api/doc/${doc.id}/ask`, { turn, question: 'show me my key', focus: FOCUS });
 	const ask1 = await stream.wait(e => e.kind === 'agent' && e.type === 'confirm' && stream.all.indexOf(e) >= n0);
 	assert.equal(ask1.tool, 'Read');
-	assert.match(ask1.what, /\.ssh\/id_ed25519$/);
-	assert.match(ask1.why, /holds credentials/);
+	assert.match(ask1.why, /^reads .*\.ssh\/id_ed25519, which holds credentials$/);
+	assert.equal(ask1.what, '', 'the path is in why already: not said twice');
 	assert.deepEqual((await post(server, `/api/doc/${doc.id}/confirm`, { id: ask1.id, allow: false })).json, { ok: true });
 	const end = await stream.wait(e => e.turn === turn && e.type === 'turn_end');
 	assert.equal(end.ok, true);
@@ -276,6 +276,47 @@ test('connectors: off by default; on, a separate session with the user settings 
 	await stream.wait(e => e.turn === turn && e.type === 'turn_end');
 	assert.equal(stream.all.find(e => e.turn === turn && e.type === 'connectors').found, false, 'refused: nothing found, nothing sent');
 	await post(server, '/api/agent/settings', { connectors: false });
+});
+
+test('Stop during the connectors look-up: no answer is written, and the turn ends stopped', async () => {
+	await post(server, '/api/agent/settings', { connectors: true });
+	const turn = 'tconnstop', n = log().length;
+	await post(server, `/api/doc/${doc.id}/ask`, { turn, question: 'a slow look-up of the review date', focus: FOCUS, connectors: true });
+	await stream.wait(e => e.turn === turn && e.type === 'status' && e.text === 'connectors');
+	await sleep(150);
+	assert.equal((await post(server, `/api/doc/${doc.id}/stop`, {})).json.stopped, true);
+	const end = await stream.wait(e => e.turn === turn && e.type === 'turn_end', 5000);
+	assert.deepEqual([end.ok, end.error], [false, 'stopped']);
+	assert.equal(stream.all.find(e => e.turn === turn && e.type === 'connectors').error, 'stopped');
+	assert.ok(!stream.all.some(e => e.turn === turn && e.type === 'start'), 'no note was begun');
+	assert.ok(log().slice(n).some(l => l.turn?.startsWith('<document') && !l.turn.includes('<focus')), 'the connectors session got it');
+	assert.ok(!log().slice(n).some(l => l.turn?.includes('<focus') && l.turn.includes('<question>a slow look-up')), 'the note-writing session never got the question');
+	await post(server, '/api/agent/settings', { connectors: false });
+	assert.equal((await q('after the stopped look-up')).end.ok, true);
+});
+
+test('a model chosen in Settings and then the default again: set_model each time, back to the default too', async () => {
+	const before = starts().length;
+	const n = log().length;
+	const models = [];
+	for (const m of ['sonnet', '', 'haiku', '', '']) models.push((await q('which model answers', { model: m })).end.model);
+	assert.deepEqual(log().slice(n).filter(l => l.control === 'set_model').map(l => l.model ?? null), ['sonnet', null, 'haiku', null], 'one request per change, none when nothing changes');
+	assert.deepEqual(models, ['sonnet', 'mock-default', 'haiku', 'mock-default', 'mock-default']);
+	assert.equal(starts().length, before);
+});
+
+test('a confirm line does not outlive its turn: Stop withdraws it', async () => {
+	const turn = 'tkeystop', n0 = stream.all.length;
+	await post(server, `/api/doc/${doc.id}/ask`, { turn, question: 'show me my key once more', focus: FOCUS });
+	const k = await stream.wait(e => e.kind === 'agent' && e.type === 'confirm' && stream.all.indexOf(e) >= n0);
+	const t0 = performance.now();
+	await post(server, `/api/doc/${doc.id}/stop`, {});
+	const end = await stream.wait(e => e.turn === turn && e.type === 'turn_end', 5000);
+	assert.equal(end.error, 'stopped');
+	const gone = await stream.wait(e => e.type === 'confirm_end' && e.id === k.id, 2000);
+	assert.deepEqual([gone.allowed, gone.how], [false, 'withdrawn']);
+	assert.ok(performance.now() - t0 < 1500, 'withdrawn when the turn ends, not after agent.confirmSeconds');
+	assert.equal((await post(server, `/api/doc/${doc.id}/confirm`, { id: k.id, allow: true })).status, 404);
 });
 
 const examples = {};

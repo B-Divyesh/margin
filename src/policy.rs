@@ -54,14 +54,22 @@ fn words(name: &str) -> Vec<String> {
     out
 }
 
-/// secret_path() - true if @p names a file that holds credentials.
+/// Folders that hold credentials: a path that is one of them, or lies inside one, is secret.
+const SECRET_DIRS: &[&str] = &[".ssh", ".gnupg", ".aws", ".password-store", "keyrings", ".kube", ".azure", ".docker"];
+
+/// secret_path() - true if @p names a file that holds credentials, or a folder of them.
+///
+/// The path is read by its parts, so "~/.ssh", "/home/r/.ssh", "$HOME/.ssh/" and "**/.ssh/*"
+/// all count; ".sshrc" or ".aws-notes" do not.
 pub fn secret_path(p: &str) -> bool {
-    let l = p.to_lowercase();
-    let base = l.rsplit('/').next().unwrap_or(&l);
-    base == ".env" || base.starts_with(".env.") || base == ".netrc" || base == ".pgpass" || base == "credentials" || base == "credentials.json" || base.ends_with(".pem") || base.ends_with(".key") || base.ends_with(".p12")
+    let l = p.trim().to_lowercase();
+    let parts: Vec<&str> = l.split('/').filter(|c| !c.is_empty() && *c != ".").collect();
+    let Some(base) = parts.last().copied() else { return false };
+    let has = |a: &str, b: &str| parts.windows(2).any(|w| w[0] == a && w[1] == b);
+    parts.iter().any(|c| SECRET_DIRS.contains(c)) || has("gh", "hosts.yml")
+        || base == ".env" || base.starts_with(".env.") || base == ".netrc" || base == ".pgpass" || base == "credentials" || base == "credentials.json" || base.ends_with(".pem") || base.ends_with(".key") || base.ends_with(".p12")
         || base.starts_with("id_rsa") || base.starts_with("id_ed25519") || base.starts_with("id_ecdsa") || base == "secrets.json" || base.ends_with(".kdbx")
-        || l.contains("/.ssh/") || l.contains("/.gnupg/") || l.contains("/.aws/") || l.contains("/.password-store/") || l.contains("/keyrings/") || l.contains("/.docker/config.json") || l.contains("/gh/hosts.yml")
-        || (l.contains("/.config/") && (base.ends_with(".env") || base.contains("token") || base.contains("secret")))
+        || (parts.contains(&".config") && (base.ends_with(".env") || base.contains("token") || base.contains("secret")))
 }
 
 /// inside_any() - true if @p (made absolute against @cwd) lies in one of @dirs.
@@ -141,8 +149,9 @@ pub fn decide(tool: &str, input: &Value, scope: &Scope) -> Decision {
     let path_of = || input["file_path"].as_str().or(input["path"].as_str()).or(input["notebook_path"].as_str()).unwrap_or("");
     match tool {
         "Read" | "Grep" | "Glob" | "LS" | "NotebookRead" => {
-            let p = path_of();
-            if secret_path(p) { return Decision::Confirm(format!("reads {p}, which holds credentials")); }
+            // the folder searched, and the file pattern of Grep (glob) and Glob (pattern): any of them may name the secret
+            let named = [path_of(), input["glob"].as_str().unwrap_or(""), if tool == "Glob" { input["pattern"].as_str().unwrap_or("") } else { "" }];
+            if let Some(p) = named.iter().find(|p| secret_path(p)) { return Decision::Confirm(format!("reads {p}, which holds credentials")); }
             Decision::Allow
         }
         "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => {
@@ -221,6 +230,22 @@ mod tests {
         assert_eq!(decide("Write", &json!({ "file_path": "/tmp/x.txt" }), &s), Decision::Allow, "a write is not irreversible enough to ask");
         assert_eq!(decide("mcp__margin__reader_profile", &json!({}), &s), Decision::Allow);
         assert_eq!(decide("WebFetch", &json!({ "url": "https://example.org" }), &s), Decision::Allow);
+    }
+
+    #[test]
+    fn credential_folders_named_without_a_slash() {
+        let s = scope();
+        for p in ["/home/r/.ssh", "~/.ssh", "/home/r/.ssh/", "$HOME/.ssh", "/home/r/.gnupg", "/home/r/.aws", "/home/r/.password-store", "/home/r/.local/share/keyrings", "~/.config/gh/hosts.yml", "/home/r/.docker/config.json", ".ssh"] {
+            assert!(secret_path(p), "{p}");
+        }
+        for p in ["/home/r/.sshrc", "/home/r/notes/aws.md", "/home/r/.aws-notes/x", "", "/", "/home/r/src/keyring.rs"] { assert!(!secret_path(p), "{p}"); }
+        assert!(confirm(&decide("Grep", &json!({ "path": "~/.ssh", "pattern": ".", "output_mode": "content" }), &s)), "a search of the folder asks");
+        assert!(confirm(&decide("Grep", &json!({ "path": "/home/r", "glob": "**/.ssh/*", "pattern": "PRIVATE" }), &s)), "so does a file pattern into it");
+        assert!(confirm(&decide("Glob", &json!({ "pattern": "/home/r/.aws/*" }), &s)));
+        assert_eq!(decide("Glob", &json!({ "pattern": "**/*.py" }), &s), Decision::Allow);
+        assert_eq!(decide("Grep", &json!({ "pattern": "\\.ssh" }), &s), Decision::Allow, "a regex that mentions .ssh searches the workspace, not the folder");
+        assert!(confirm(&sh("ls ~/.ssh")));
+        assert!(confirm(&decide("LS", &json!({ "path": "/home/r/.gnupg" }), &s)));
     }
 
     #[test]

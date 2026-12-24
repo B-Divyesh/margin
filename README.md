@@ -2004,7 +2004,7 @@ before it runs, pre-allowed ones included. Both go through one policy (`src/poli
 | a connector tool that deletes or removes; a shell command that deletes outside the document's folder and the workspace (`rm`, `find -delete`), `git clean`, `git reset --hard` | asks the reader |
 | a shell command that sends: `git push`, `gh pr create` and other changes on GitHub, mail, `curl` or `wget` with a body or a method, `ssh` to a host | asks the reader |
 | paying, buying, ordering | asks the reader |
-| credentials: reading or writing `~/.ssh`, `.env`, key files; `printenv`, `pass`, `gpg` | asks the reader |
+| credentials: reading, searching or writing a credential folder (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.password-store`, `keyrings`, `~/.kube`, `~/.docker`) or anything in it, named with or without a trailing `/`, also as the `glob` of `Grep` or the pattern of `Glob`; `.env`, key files; `printenv`, `pass`, `gpg` | asks the reader |
 
 The note-writing session has no shell and no file-writing tool by default, so of the shell rules
 only those for a tool added with `claude.tools` ever apply.
@@ -2016,9 +2016,12 @@ above the ask row:
     Allow this? Claude reads ~/.ssh/id_ed25519, which holds credentials.  [Allow] [Refuse]
 
 `Enter` allows, `Esc` refuses; no answer within `agent.confirmSeconds` refuses. A refusal goes
-back to Claude as the reason, and Claude says in the note what it could not do. **Settings, Ask
-before Claude sends, deletes ...** turns the question off: everything is then allowed, and the
-log still names what would have been asked (`"how":"off"`).
+back to Claude as the reason, and Claude says in the note what it could not do. A line does not
+outlive its turn: when the turn ends, or is stopped, every line still waiting is taken back
+(refused, `"how":"withdrawn"`). An action the reader allowed is not asked about again in that
+session; one allowed only because the question was off is. **Settings, Ask before Claude
+sends, deletes ...** turns the question off: everything is then allowed, and the log still
+names what would have been asked (`"how":"off"`).
 
 #### 7.6.5 Stop, a question during an answer, Deeper
 
@@ -2026,22 +2029,38 @@ Margin speaks the control protocol of Claude Code's stream-json mode itself, wit
 `serde_json` and no SDK:
 
     margin ──▶ claude   control_request initialize {hooks}         once, at start
-                        user message                               a question; also while a turn runs
-                        control_request interrupt                  Stop
+                        user message {uuid}                        a question; also while a turn runs
+                        control_request interrupt {cancel_queued}  Stop
                         control_request set_model {model}          Deeper; a model chosen in Settings
                         control_request get_context_usage          after each answer
     claude ──▶ margin   control_request can_use_tool               7.6.4
                         control_request hook_callback (PreToolUse) 7.6.4
                         control_request mcp_message                7.6.3
+                        command_lifecycle {command_uuid, state}    a question queued, started,
+                                                                   completed or cancelled
+                        result {user_message_uuids}                the questions it answers
                         control_response                           to each of Margin's requests
 
-- **Stop** interrupts the turn. The process and its conversation stay; the next question runs
-  in it at once. The turn ends `error: "stopped"`, the op cut off is kept and marked. Only when
-  no result comes within 3 s is the process ended.
-- **A question during an answer** is written into the running turn at once
-  (`--replay-user-messages` confirms it was taken up). The reply to `POST /ask` names the
-  running turn: `{turn, steered: true}`. Claude answers both in one turn; its edits arrive with
-  that turn.
+Every question carries a uuid of its own. A session reads only what belongs to the questions of
+its own turn: text that follows a `command_lifecycle` "started" for another question is not
+shown, and a result that names only other questions is not taken for this turn's.
+
+- **Stop** interrupts the turn with `cancel_queued`: a question written into the turn and not
+  yet taken up is cancelled with it. The process and its conversation stay; the next question
+  runs in it at once. The turn ends `error: "stopped"`, the op cut off is kept and marked.
+  Stop also holds for a turn that has not reached Claude yet: one that still looks up
+  connectors, or waits for the turn before it, ends `stopped` without an answer.
+- **A question during an answer** is written into the running turn at once. The reply to
+  `POST /ask` names the running turn: `{turn, steered: true}`. Claude takes it into the turn at
+  its next step, or answers it in a turn of its own right after; Margin reads on until both
+  are answered, and the edits of both arrive with that turn. Once a turn was stopped it takes
+  no more questions: a question asked after Stop starts a turn of its own, which waits for the
+  stopped one to end.
+- **A question left over.** A CLI that does not honour `cancel_queued`, or one that names no
+  questions in its results, would answer a cancelled question later, into the next turn. A
+  stopped turn therefore waits 300 ms for each of its questions to be answered or cancelled;
+  if one is still open, the process is ended and the next question resumes the conversation
+  in a new one.
 - **Deeper** sends the question `Go deeper: start at the step the earlier note skipped, then a
   worked example with small numbers.` (or the reader's own words) with `deep: true`. The server
   switches the session to `claude.deeperModel` with `set_model` for that turn and back after
@@ -2058,12 +2077,13 @@ Margin keeps the difference), the rate-limit events and any usage-limit error, i
 
 (The form, with the numbers of the run of 9.6.)
 
-`plan` comes from the last `rate_limit_event` of a turn, or before the first one from the meter
-Claude Code caches in `~/.claude.json`, while the window it describes has not reset. When the
-plan's use reaches `usage.ceilingPercent`, the estimated cost of today reaches
-`usage.dailyUsd`, or Claude reports a usage limit, work nobody asked for pauses: coach turns
-are refused with `429 {"reason":"usage"}` and the project map does not start. A question the
-reader asks always runs. A usage limit is said in the status line in Claude Code's words, with
+`plan` is the highest use of a plan window that has not reset: of the windows the
+`rate_limit_event`s of the last six hours reported, and of the meter Claude Code caches in
+`~/.claude.json` (only its `cachedUsageUtilization` is read). When the plan's use reaches
+`usage.ceilingPercent`, the estimated cost of today reaches `usage.dailyUsd`, or Claude
+reports a usage limit, work nobody asked for pauses: coach turns are refused with
+`429 {"reason":"usage"}` and the project map does not start. A question the reader asks always
+runs, with its connector look-up (7.6.7). In Settings an empty field is no ceiling. A usage limit is said in the status line in Claude Code's words, with
 the reset time: `Claude usage limit reached; resets at 14:05`.
 
 #### 7.6.7 Connectors
@@ -2903,14 +2923,41 @@ the question in `reader.json`.
 subscription, 2026-12-24:
 
     model haiku; one Claude process for all four turns
-    note         ok=true  first text 2754 ms  turn 3375 ms  cost $0.00285  ops note  words {"expand":[],"note":[62]}
-    initialize   answered in 599 ms after the process started; tools 5 of Margin's own; agents ["margin:code-scout","margin:figure","margin:verifier"]; skills ["margin:explain-median","margin:kernel-doc","margin:open-codebase"]
-    tool call    ok=true  first text 2718 ms  turn 2889 ms  cost $0.00056  ops point  words {"expand":[],"note":[]}
-                 tools used ["mcp__margin__search_doc"]; in Margin: search_doc 0.081 ms
-    interrupt    turn_end 42 ms after Stop; error="stopped"; partial op kept: true
-    after stop   ok=true  first text 1921 ms  turn 2047 ms  cost $0.00036  ops note  words {"expand":[],"note":[11]}
-    process      still the first: true; context {"max":400000,"percent":4,"tokens":15517}
-    usage        today $0.00419 in 4 turns; plan {"percent":12,"window":"seven_day"}; paused null
+    note         ok=true  first text 1891 ms  turn 2597 ms  cost $0.00121  ops note  words {"expand":[],"note":[75]}
+    initialize   answered in 194 ms after the process started; tools 5 of Margin's own; agents ["margin:code-scout","margin:figure","margin:verifier"]; skills ["margin:explain-median","margin:kernel-doc","margin:open-codebase"]
+    tool call    ok=true  first text 1178 ms  turn 1338 ms  cost $0.00049  ops note  words {"expand":[],"note":[15]}
+                 tools used ["mcp__margin__search_doc"]; in Margin: search_doc 0.06 ms
+    interrupt    turn_end 20 ms after Stop; error="stopped"; partial op kept: true
+    after stop   ok=true  first text 524 ms  turn 722 ms  cost $0.00029  ops note  words {"expand":[],"note":[16]}
+    process      still the first: true; context {"max":400000,"percent":4,"tokens":15278}
+    usage        today $0.00237 in 4 turns; plan {"percent":17,"window":"seven_day"}; paused null
+
+`node scripts/steerlive.mjs haiku`: the cases of 7.6.5 that once put answers under the wrong
+question (a: a question steered into a turn, then Stop; b: Stop, then a question at once), and
+Stop while a confirm line waits (c), same day. Each short question asks for a word that names
+its subject, so a misplaced answer shows:
+
+    model haiku
+    warm-up (matrix)       OWN ANSWER  ok=true first 2611 ms, turn 2712 ms, $0.00120  text: "MATRIX: a rectangular grid of numbers."
+    a: steered            {"steered":true,"turn":"ta1"}
+    a: stopped            turn_end 18 ms after Stop; error="stopped"; steered 1
+    a: next (vector)       OWN ANSWER  ok=true first 623 ms, turn 644 ms, $0.00029  text: "VECTOR: a list of numbers."
+    a: then (tensor)       OWN ANSWER  ok=true first 590 ms, turn 594 ms, $0.00023  text: "TENSOR: a multi-dimensional array."
+    a: the steered answer reached the page: false
+    b: asked after Stop   {"turn":"tb2"} (a turn of its own: true)
+    b: stopped            turn_end 17 ms after Stop; error="stopped"
+    b: at once (key)       OWN ANSWER  ok=true first 566 ms, turn 653 ms, $0.00032  text: "KEY: vector matched against queries."
+    b: then (value)        OWN ANSWER  ok=true first 532 ms, turn 605 ms, $0.00025  text: "VALUE: vector mixed by weights."
+    c: confirm            tool Read; why "reads <tmp>/.env, which holds credentials"
+    c: stopped            turn_end 33 ms after Stop; error="stopped"; confirm withdrawn 33 ms after Stop
+    c: next (scalar)       OWN ANSWER  ok=true first 598 ms, turn 619 ms, $0.00032  text: "SCALAR: a single plain number."
+    process              the same one throughout: true
+    usage                $0.00386 in 9 turns (Claude Code's estimate)
+    every answer under its own question
+
+Before `cancel_queued` (and the per-question uuids) the same probe on the bare CLI left the
+steered question queued after the interrupt: it was answered after the stopped turn ended, in
+a result of its own, which the next turn read as its answer.
 
 Costs are Claude Code's estimates. A probe of the protocol on the same day, before Margin used
 it, gave 856 ms for `initialize`, 14 ms from the interrupt's answer to the turn's result, and
@@ -2918,31 +2965,36 @@ about 1 s for a round of `tools/call` through the pipe as Claude Code times it.
 
 ## 10. Tests
 
-    cargo test                            # 92 tests: HTTP parser, reply parser, store, speech text, terminal,
+    cargo test                            # 96 tests: HTTP parser, reply parser, store, speech text, terminal,
                                           #   document triage, index, links, credential hiding, typed paths, editor
                                           #   excerpt, plugin commands, prompts, coach filter and ceilings, window
                                           #   class, browser arguments, profile, recording storage, control protocol,
-                                          #   permission policy, reader line, usage, Expand limits, connectors
+                                          #   message ids, model switches, permission policy and credential
+                                          #   folders, reader line (odd lowercase lengths), usage and the cached
+                                          #   meter, Expand limits, connectors
     node --test test/unit/                # 116 tests: time filter, word differences, placement, scenes, marks, contrast, fuzzy match,
                                           #   highlighter, coach policy, gaze (simulator, model, learning, scroll
                                           #   rules, recording and evaluator), focus vote
-    node --test --test-concurrency=1 test/e2e/     # 211 browser, launcher and protocol tests
+    node --test --test-concurrency=1 test/e2e/     # 223 browser, launcher and protocol tests
     MARGIN_E2E_LIVE=1 node --test test/e2e/live.test.js    # 4 tests against the real services
+                                          #   (MARGIN_LIVE_MODEL=haiku picks the model; the speech
+                                          #   test needs MARGIN_LIVE_VOICE_ENV)
 
 | File | Tests | Subject |
 |------|-------|---------|
 | `test/e2e/core.test.js` | 13 | open, ask, the six kinds of edit, hiding by time, security headers |
-| `test/e2e/agent.test.js` | 10 | no browser: the control protocol (flags, `initialize`, hooks, the in-process tools), the policy and its question, Stop without a new process, a question during an answer, Deeper with `set_model`, the Expand limits, the reader line, usage and its ceiling, a usage limit, the connectors session |
-| `test/e2e/agentui.test.js` | 5 | the same in the page: an Expand block opened and remembered, the confirm line with `Esc` and `Enter`, **Deeper**, a question typed during an answer, the usage chip and the new settings |
+| `test/e2e/agent.test.js` | 13 | no browser: the control protocol (flags, `initialize`, hooks, the in-process tools), the policy and its question, Stop without a new process, a question during an answer, Deeper with `set_model`, the Expand limits, the reader line, usage and its ceiling, a usage limit, the connectors session, Stop during the connectors look-up, a model chosen and then the default again, a confirm line withdrawn by Stop |
+| `test/e2e/agentui.test.js` | 6 | the same in the page: an Expand block opened and remembered, the confirm line with `Esc`, `Enter` and Stop, **Deeper**, a question typed during an answer, a question typed right after Stop, the usage chip and the new settings |
+| `test/e2e/stopsteer.test.js` | 8 | no browser: a question steered into a turn and then Stop, and a question right after Stop, each against three stand-ins (one that cancels queued questions, one that names them but does not cancel, one that names nothing); every later answer must stay under its own question; the process is kept, or ended when a question is left over |
 | `test/e2e/edits.test.js` | 21 | marks and labels, gloss as a button, original of a rewrite, notes on a rewritten list item, remove and undo, an edit still being written, ticks, next edit, a folded part of the page, palette and contrast on three pages, pages with a gradient or colours in oklch, reduced motion |
 | `test/e2e/versions.test.js` | 6 | the menu of a passage by mouse and key, every version listed and shown, before and after with the changed words, a table, a narrow window, versions that come and go |
 | `test/e2e/voice.test.js` | 8 | audio on and off, hold Space to talk |
 | `test/e2e/draw.test.js` | 5 | pointer, caption placement, animated scenes |
 | `test/e2e/work.test.js` | 30 | triage, code links, moved code, drafts, undo, files changed on disk, what Claude is told, pane widths 409 and 280 px, keys, terminal, failed command, ask-line chips, machine, plugins and their commands, flow card, correcting kind and project, pane memory, lesson |
 | `test/e2e/gaze.test.js` | 20 | three-step calibration, gaze focus, tile change, clicks, unsure state and top-up, scrolling, leaning while reading, typing and the question line, looking up with a compressed estimate, window resize, triple blink, the test recording and its evaluator, old stored calibration, camera path, the face model's smoothing |
-| `test/e2e/coach.test.js` | 20 | the page side of 7.10 with real clicks and keys: a lesson opens with its code; `open`, `propose` with Keep and Discard byte for byte, a proposal cut by Stop, a new file; Hint and its three buttons; `goto` while typing; walk keys; no request while typing, one after a pause, a reply after renewed typing dropped; budgets, back-off and away on the coach's clock; a failed command; Quiet, off, off in config.json; `<none/>`; the document follows the code; a coach note; the log in the Machine tab; the strip at 944 x 504. One more test calls the real service and is skipped unless `MARGIN_E2E_LIVE=1`; it has not been run. |
+| `test/e2e/coach.test.js` | 20 | the page side of 7.10 with real clicks and keys: a lesson opens with its code; `open`, `propose` with Keep and Discard byte for byte, a proposal cut by Stop, a new file; Hint and its three buttons; `goto` while typing; walk keys; no request while typing, one after a pause, a reply after renewed typing dropped; budgets, back-off and away on the coach's clock; a failed command; Quiet, off, off in config.json; `<none/>`; the document follows the code; a coach note; the log in the Machine tab; the strip at 944 x 504. One more test calls the real service and is skipped unless `MARGIN_E2E_LIVE=1`; it passed on 2026-12-24 (haiku). |
 | `test/unit/coach.test.js` | 20 | the policy against a scripted clock (the 34 checks of the design research and a count of them), attention, places, line difference, proposals |
-| `test/e2e/coachapi.test.js` | 21 | no browser: workspace tags, the path check, coach turns, ceilings, stopping, settings files, the log, the passage lookup, `--setting-sources`. Two more tests in the file call the real service and are skipped unless `MARGIN_E2E_LIVE=1`; they have not been run. |
+| `test/e2e/coachapi.test.js` | 21 | no browser: workspace tags, the path check, coach turns, ceilings, stopping, settings files, the log, the passage lookup, `--setting-sources`. Two more tests in the file call the real service and are skipped unless `MARGIN_E2E_LIVE=1`; they passed on 2026-12-24 (haiku). |
 | `test/e2e/ux.test.js` | 30 | the bar at tile sizes, ask line, keys and the `?` sheet, line editing, palettes, start screen, typed paths and refusals, Workspace placement, reading position, colour scheme |
 | `test/e2e/launch.test.js` | 15 | the `margin` command: own profile and arguments, already open, several files, the page limit, shared profile, a server of an earlier version, an update under a running server, status, stop; the install script in a home of its own |
 | `test/e2e/shell.test.js` | 7 | camera and microphone allowed in advance for one address, lifetime of the server, web links, one window of another program |
@@ -2953,9 +3005,14 @@ camera by a video of a still face or by a simulated reader (`test/lib/simreader.
 physical simulator `test/lib/sim3d.js`), the browser of the launcher test
 by a script that records its arguments, Hyprland by a socket that replays a recorded reply
 (`test/lib/hypr.js`), `xdg-open` and `grim` by scripts that record theirs. Unit tests never write to the reader's own
-directories. The stand-in speaks the control protocol: it answers `initialize`, `interrupt`,
-`set_model` and `get_context_usage`, and itself sends `mcp_message`, `can_use_tool` and
-`hook_callback` requests, so that every path of 7.6.3 to 7.6.5 runs without the network.
+directories. The stand-in speaks the control protocol as Claude Code 2.1.358 does (checked
+against it): it answers `initialize`, `interrupt` (with `cancel_queued`), `set_model` and
+`get_context_usage`, keeps the uuid of every question, sends `command_lifecycle` frames and
+results that name their questions, takes a question written during a turn at the turn's next
+step, ends a turn at once on an interrupt even while a hook waits, and itself sends
+`mcp_message`, `can_use_tool` and `hook_callback` requests, so that every path of 7.6.3 to
+7.6.5 runs without the network. `MOCK_CLAUDE_NO_CANCEL=1` plays a CLI that ignores
+`cancel_queued`, `MOCK_CLAUDE_LEGACY=1` one without uuids, frames or `cancel_queued`.
 `coachapi.test.js` speaks the wire format itself (`test/e2e/api.js`) and reads what
 the stand-in was started with and was sent; the examples of 7.8 and 7.9 are its output
 (`MARGIN_COACH_EXAMPLES=<file>` writes them).
@@ -2966,6 +3023,8 @@ the stand-in was started with and was sent; the examples of 7.8 and 7.9 are its 
 | `node scripts/contrast.mjs` | The contrast ratio of every pair of colours the shell uses, in both schemes. |
 | `node scripts/keys.mjs` | The key table of section 2.3. |
 | `node scripts/coach.mjs` | The coach's numbers and places: the two program-output tables of section 7.10. |
+| `node scripts/agentlive.mjs [model]` | Four questions against the real Claude Code in one process: a note, a tool call, Stop, a question after it (9.6). |
+| `node scripts/steerlive.mjs [model]` | Stop and steering against the real Claude Code: whether each answer lands under its own question, and Stop on a waiting confirm line (9.6). Exit 1 when one does not. |
 
 Note: every page of the test browser reports no preference for reduced motion, set per page
 in `test/e2e/harness.js`: the page glides and the pointer flies as on a reader's desktop. Two
@@ -3048,6 +3107,11 @@ is not used: in this browser it makes every page report `reduce`.
   turn reports it, or from Claude Code's cached meter, which can be hours old.
 - An Expand is cut after its 150th word, not at the end of a sentence.
 - A question sent in the moment a turn ends starts a turn of its own instead of joining it.
+- A question steered into a turn that is then stopped is cancelled only by a Claude Code that
+  honours `cancel_queued` (2.1.358 does). With one that does not, or one that names no
+  questions in its results, Margin ends the process after 300 ms instead (7.6.5); the next
+  question then waits for a new process (about 0.5 s, 9.6). The older behaviours were tested
+  with the stand-in only.
 - Deeper switches the model of the conversation for one turn; the prompt cache of the other
   model is not reused, so that turn reads the whole conversation again.
 - The audience of a document is found by phrases ("assumes", "intended for", "prerequisites")

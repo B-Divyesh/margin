@@ -53,16 +53,27 @@
  *                       hint on the line the terminal names
  *
  * A connectors session (system prompt "You look up facts") answers with one fact and a source;
- * with "send" in the question it first asks can_use_tool for mcp__claude_ai_Gmail__send_message.
+ * with "send" in the question it first asks can_use_tool for mcp__claude_ai_Gmail__send_message;
+ * with "slow" it streams 20 facts over about 4 s (tests Stop during the look-up).
  *
- * The control protocol, as Claude Code speaks it in stream-json mode:
- *   in   control_request initialize (hooks), interrupt, set_model, get_context_usage
+ * The control protocol, as Claude Code 2.1.358 speaks it in stream-json mode (checked live):
+ *   in   control_request initialize (hooks), interrupt (cancel_queued), set_model, get_context_usage
  *   out  control_request mcp_message (initialize, tools/list at start; tools/call), can_use_tool,
  *        hook_callback (PreToolUse, when registered); control_response to each request
- *   A user message written while a turn runs is folded into it: it is echoed (isReplay) when taken
- *   up, answered with a note of its own, and the turn ends with one result.
+ *   Every user message keeps the uuid it was sent with. command_lifecycle frames report it
+ *   queued (on arrival), started (taken up), completed or cancelled; a result names the messages
+ *   it answers (user_message_uuid, user_message_uuids). The echo (isReplay) comes with the first
+ *   text, as the real CLI's does.
+ *   A user message written while a turn runs waits in the queue; at the turn's next step it is
+ *   taken into the turn (started), answered with a note of its own, and the turn ends with one
+ *   result that names both.
  *   An interrupt ends the turn with the result subtype error_during_execution; the process stays.
+ *   With cancel_queued the messages still queued are cancelled; without it each one runs later in
+ *   a turn of its own, as the real CLI does (still_queued in the interrupt's answer).
  *   total_cost_usd is a running total for the process, 0.0012 a turn, as the real CLI reports it.
+ *   MOCK_CLAUDE_LEGACY=1 plays an older CLI: no lifecycle frames, results name nothing, echoes
+ *   carry uuids of their own, and an interrupt never cancels a queued message.
+ *   MOCK_CLAUDE_NO_CANCEL=1: frames and names as above, but cancel_queued is not honoured.
  *
  * Every start records {argv, cwd, env} in MOCK_CLAUDE_LOG, and so does every control message in
  * either direction ({control}, {asked}, {answer}). With MOCK_CLAUDE_NEEDS_SETTINGS=1 a start with
@@ -175,17 +186,22 @@ if (argv.includes('json') && !argv.includes('stream-json')) {       // one-shot:
 // ---------------------------------------------------------------------------------- stream-json session
 let buf = '', chain = Promise.resolve(), live = true, seq = 0, cost = 0, running = null;
 let model = flag('--model') || 'mock-model';
-const hooks = {}, pending = new Map(), steers = [];
+const hooks = {}, pending = new Map(), steers = [], queued = [];
 const replay = argv.includes('--replay-user-messages');
+const legacy = !!process.env.MOCK_CLAUDE_LEGACY;
+const noCancel = !!process.env.MOCK_CLAUDE_NO_CANCEL;          // names its messages, but an interrupt leaves queued ones queued
 const sdk = (() => { try { return Object.entries(JSON.parse(flag('--mcp-config') || '{}').mcpServers || {}).filter(([, v]) => v.type === 'sdk').map(([k]) => k); } catch { return []; } })();
 const allowed = (flag('--allowedTools') || '').split(/[ ,]+/).filter(Boolean);
 const promptTool = flag('--permission-prompt-tool');
 const connectors = (flag('--system-prompt') || '').startsWith('You look up facts');
 let mcpTools = [];
 process.on('SIGINT', () => { live = false; log({ killed: 'SIGINT' }); process.exit(130); });
+const uuid = () => 'xxxxxxxx-xxxx-4xxx-8xxx-xxxxxxxxxxxx'.replace(/x/g, () => (Math.random() * 16 | 0).toString(16));
+/** lifecycle() - a command_lifecycle frame for user message @m (none from a legacy CLI). */
+const lifecycle = (m, state) => { if (!legacy && m.uuid) out({ type: 'command_lifecycle', command_uuid: m.uuid, state, uuid: uuid(), session_id: sid }); };
 
-/** request() - send a control_request to the host and wait for its control_response. */
-function request(body) {
+/** ask() - send a control_request to the host and wait for its control_response. */
+function ask(body) {
 	const request_id = `mock-${++seq}`;
 	log({ asked: body.subtype, body: body.subtype === 'mcp_message' ? body.message.method : body.tool_name || body.callback_id || '' });
 	out({ type: 'control_request', request_id, request: body });
@@ -195,27 +211,31 @@ const respond = (request_id, response) => out({ type: 'control_response', respon
 
 async function startMcp() {
 	for (const name of sdk) {
-		await request({ subtype: 'mcp_message', server_name: name, message: { jsonrpc: '2.0', id: 0, method: 'initialize', params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'mock-claude', version: '0' } } } });
-		await request({ subtype: 'mcp_message', server_name: name, message: { jsonrpc: '2.0', method: 'notifications/initialized' } });
-		const r = await request({ subtype: 'mcp_message', server_name: name, message: { jsonrpc: '2.0', id: 1, method: 'tools/list' } });
+		await ask({ subtype: 'mcp_message', server_name: name, message: { jsonrpc: '2.0', id: 0, method: 'initialize', params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'mock-claude', version: '0' } } } });
+		await ask({ subtype: 'mcp_message', server_name: name, message: { jsonrpc: '2.0', method: 'notifications/initialized' } });
+		const r = await ask({ subtype: 'mcp_message', server_name: name, message: { jsonrpc: '2.0', id: 1, method: 'tools/list' } });
 		mcpTools = mcpTools.concat((r.mcp_response?.result?.tools || []).map(t => ({ ...t, full: `mcp__${name}__${t.name}` })));
 	}
 	log({ mcpTools: mcpTools.map(t => t.full) });
 }
 
-/** useTool() - one tool call as Claude Code makes it: the PreToolUse hook, a permission when the tool is not allowed, then the call. */
+/** useTool() - one tool call as Claude Code makes it: the PreToolUse hook, a permission when the tool is not allowed, then the call.
+ *  An interrupt ends the wait for any of them at once, as it does in Claude Code (no control_cancel_request is sent). */
 async function useTool(name, input) {
 	const tool_use_id = `toolu_mock${++seq}`;
+	const me = running, stopped = { stopped: true };
+	const request = body => me ? Promise.race([ask(body), me.stopped.then(() => stopped)]) : ask(body);
 	out({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', id: tool_use_id, name, input }] }, session_id: sid });
 	let decided = null;
 	for (const id of (hooks.PreToolUse || []).filter(h => new RegExp(h.matcher || '.*').test(name)).flatMap(h => h.hookCallbackIds)) {
 		const r = await request({ subtype: 'hook_callback', callback_id: id, input: { hook_event_name: 'PreToolUse', tool_name: name, tool_input: input, tool_use_id }, tool_use_id });
+		if (r === stopped) return { text: 'interrupted', err: true };
 		const d = r.hookSpecificOutput?.permissionDecision;
 		if (d) decided = { allow: d === 'allow', why: r.hookSpecificOutput.permissionDecisionReason || '' };
 	}
 	if (!decided && !allowed.includes(name) && !/^(Read|Grep|Glob)$/.test(name)) {
 		if (promptTool !== 'stdio') decided = { allow: false, why: 'no permission prompt tool' };
-		else { const r = await request({ subtype: 'can_use_tool', tool_name: name, input, tool_use_id, permission_suggestions: [] }); decided = { allow: r.behavior === 'allow', why: r.message || '' }; }
+		else { const r = await request({ subtype: 'can_use_tool', tool_name: name, input, tool_use_id, permission_suggestions: [] }); if (r === stopped) return { text: 'interrupted', err: true }; decided = { allow: r.behavior === 'allow', why: r.message || '' }; }
 	}
 	log({ tool: name, decided });
 	let result = { text: 'ok', err: false };
@@ -263,64 +283,87 @@ async function connectorsReply(text) {
 		return { text: r.err ? 'NONE' : 'Sent a message [Gmail, mock, today]' };
 	}
 	if (question.includes('nothing')) return { text: 'NONE' };
+	if (question.includes('slow')) return { text: 'Design review on 2027-01-05 [Calendar, Design review, 2026-12-20]\n'.repeat(20), delay: 40 };
 	return { text: 'Design review on 2027-01-05 [Calendar, Design review, 2026-12-20]' };
 }
 
-const echo = m => { if (replay) out({ type: 'user', message: m.message, parent_tool_use_id: null, isReplay: true, session_id: sid, uuid: `u${++seq}` }); };
+const echo = m => { if (replay) out({ type: 'user', message: m.message, parent_tool_use_id: null, isReplay: true, session_id: sid, uuid: legacy || !m.uuid ? uuid() : m.uuid }); };
 const textOf = m => (m.message?.content || []).filter(c => c.type === 'text').map(c => c.text).join('\n');
+/** named() - what a result says about the messages it answers. */
+const named = ms => legacy ? {} : { user_message_uuid: ms[0].uuid, user_message_uuids: ms.map(x => x.uuid).filter(Boolean) };
 
 async function turn(m) {
+	if (m.cancelled) return;                                             // withdrawn by an interrupt with cancel_queued
+	if (queued.includes(m)) queued.splice(queued.indexOf(m), 1);
 	const text = textOf(m);
 	const images = (m.message?.content || []).filter(c => c.type === 'image').length;
 	log({ turn: text, images });
-	if (signedOut) { out({ type: 'result', subtype: 'success', is_error: true, result: 'Not logged in · Please run /login', session_id: sid }); return; }
+	lifecycle(m, 'started');
+	if (signedOut) { out({ type: 'result', subtype: 'success', is_error: true, result: 'Not logged in · Please run /login', session_id: sid, ...named([m]) }); return; }
 	running = { interrupted: false };
-	const me = running;
-	echo(m);
-	out({ type: 'system', subtype: 'init', session_id: sid, model, tools: [...(flag('--tools') || '').split(',').filter(Boolean), ...mcpTools.map(t => t.full)], mcp_servers: sdk.map(name => ({ name, status: 'connected' })), permissionMode: flag('--permission-mode'), agents: argv.includes('--plugin-dir') ? ['margin:code-scout', 'margin:figure', 'margin:verifier'] : [], skills: argv.includes('--plugin-dir') ? ['margin:explain-median', 'margin:kernel-doc', 'margin:open-codebase'] : [], plugins: argv.includes('--plugin-dir') ? [{ name: 'margin', path: flag('--plugin-dir') }] : [] });
+	running.stopped = new Promise(r => { running.stop = r; });
+	const me = running, taken = [m];
+	let echoed = false;
+	out({ type: 'system', subtype: 'init', session_id: sid, model, tools: [...(flag('--tools') || '').split(',').filter(Boolean), ...mcpTools.map(t => t.full)], mcp_servers: sdk.map(name => ({ name, status: 'connected' })), permissionMode: flag('--permission-mode'), agents: argv.includes('--plugin-dir') ? ['margin:code-scout', 'margin:figure', 'margin:verifier'] : [], skills: argv.includes('--plugin-dir') ? ['margin:explain-median', 'margin:kernel-doc', 'margin:open-codebase'] : [], plugins: argv.includes('--plugin-dir') ? [{ name: 'margin', path: flag('--plugin-dir') }] : [], capabilities: legacy ? [] : ['interrupt_receipt_v1', 'interrupt_cancel_queued_v1', 'msg_lifecycle_v1'] });
+	const finish = (o, state) => { out({ ...o, session_id: sid, ...named(taken) }); for (const x of taken) lifecycle(x, state); running = null; };
 	const question = (/<question[^>]*>([\s\S]*?)<\/question>/.exec(text)?.[1] || text).toLowerCase();
 	if (/usage limit/.test(question)) {
 		out({ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', resetsAt: Math.floor(Date.now() / 1000) + 3600, rateLimitType: 'five_hour', unifiedWindows: { five_hour: { utilization: 1, resetsAt: Math.floor(Date.now() / 1000) + 3600, status: 'rejected' } } }, session_id: sid });
-		out({ type: 'result', subtype: 'success', is_error: true, result: `Claude AI usage limit reached|${Math.floor(Date.now() / 1000) + 3600}`, session_id: sid, total_cost_usd: cost });
-		running = null; return;
+		echo(m);
+		return finish({ type: 'result', subtype: 'success', is_error: true, result: `Claude AI usage limit reached|${Math.floor(Date.now() / 1000) + 3600}`, total_cost_usd: cost }, 'completed');
 	}
 	const r = connectors ? await connectorsReply(text) : (await toolReply(text)) || reply(text);
-	if (r.error) { out({ type: 'result', subtype: 'error_during_execution', is_error: true, result: r.error, session_id: sid, total_cost_usd: cost }); running = null; return; }
+	if (r.error) { echo(m); return finish({ type: 'result', subtype: 'error_during_execution', is_error: true, result: r.error, total_cost_usd: cost }, 'completed'); }
 	const step = Number(process.env.MOCK_CLAUDE_CHUNK ?? 9);
-	const stream = async t => {
+	const stream = async (t, who) => {
 		for (let i = 0; i < t.length && live && !me.interrupted; i += step) {
 			out({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: t.slice(i, i + step) } }, session_id: sid });
+			if (!echoed && who === m) { echoed = true; echo(m); }                // the echo comes with the first text
 			const d = r.delay ?? delay; if (d) await sleep(d);
 		}
 	};
-	await stream(r.text);
-	// questions written meanwhile are folded into this turn, each answered by a note of its own
+	await stream(r.text, m);
+	// questions written meanwhile are taken into this turn at its next step, each answered by a note of its own
 	let all = r.text, turns = 1;
 	while (steers.length && !me.interrupted) {
-		const s = steers.shift(); turns++;
+		const s = steers.shift(); turns++; taken.push(s);
+		if (queued.includes(s)) queued.splice(queued.indexOf(s), 1);
+		lifecycle(s, 'started'); echo(s);
 		const t = reply(textOf(s)).text || '';
-		await stream('\n' + t); all += '\n' + t;
+		await stream('\n' + t, s); all += '\n' + t;
 	}
 	if (me.interrupted) {
+		if (!echoed) echo(m);
 		out({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: '[Request interrupted by user]' }] }, parent_tool_use_id: null, session_id: sid });
-		out({ type: 'result', subtype: 'error_during_execution', is_error: true, result: '', session_id: sid, total_cost_usd: cost, num_turns: turns });
-		running = null; return;
+		return finish({ type: 'result', subtype: 'error_during_execution', is_error: true, result: '', total_cost_usd: cost, num_turns: turns }, 'cancelled');
 	}
 	cost += 0.0012;
 	out({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: all }] }, session_id: sid });
 	out({ type: 'rate_limit_event', rate_limit_info: { status: 'allowed', resetsAt: Math.floor(Date.now() / 1000) + 3600 * 24, rateLimitType: 'seven_day', unifiedWindows: { seven_day: { utilization: Number(process.env.MOCK_CLAUDE_UTIL ?? 0.1), resetsAt: Math.floor(Date.now() / 1000) + 3600 * 24, status: 'allowed' } } }, session_id: sid });
-	out({ type: 'result', subtype: 'success', is_error: false, result: all, session_id: sid, total_cost_usd: cost, num_turns: turns });
-	running = null;
+	finish({ type: 'result', subtype: 'success', is_error: false, result: all, total_cost_usd: cost, num_turns: turns }, 'completed');
+}
+
+/** interrupt() - stop the turn in flight. Queued messages are cancelled with cancel_queued, else they wait for turns of their own. */
+function interrupt(q) {
+	if (running) { running.interrupted = true; running.stop(); }
+	const waiting = [...queued];
+	if (q.cancel_queued === true && !legacy && !noCancel) {
+		for (const m of waiting) { m.cancelled = true; lifecycle(m, 'cancelled'); }
+		queued.length = 0; steers.length = 0;
+		return { still_queued: [], cancelled: waiting.map(m => m.uuid).filter(Boolean) };
+	}
+	for (const s of steers.splice(0)) chain = chain.then(() => turn(s));          // not taken into the stopped turn: each runs later
+	return legacy ? {} : { still_queued: waiting.map(m => m.uuid).filter(Boolean) };
 }
 
 function control(m) {
 	const q = m.request || {};
-	log({ control: q.subtype, hooks: q.hooks ? Object.keys(q.hooks) : undefined, model: q.model });
+	log({ control: q.subtype, hooks: q.hooks ? Object.keys(q.hooks) : undefined, model: q.model, cancel_queued: q.cancel_queued });
 	if (q.subtype === 'initialize') {
 		for (const [event, list] of Object.entries(q.hooks || {})) hooks[event] = list;
 		respond(m.request_id, { commands: [{ name: 'compact' }], models: ['default', 'opus', 'sonnet', 'haiku'].map(value => ({ value })), agents: argv.includes('--plugin-dir') ? [{ name: 'margin:code-scout' }] : [], output_style: 'default' });
 		chain = chain.then(startMcp);
-	} else if (q.subtype === 'interrupt') { if (running) running.interrupted = true; steers.length = 0; respond(m.request_id, { still_queued: [] }); }
+	} else if (q.subtype === 'interrupt') respond(m.request_id, interrupt(q));
 	else if (q.subtype === 'set_model') {
 		model = q.model || 'mock-default';
 		out({ type: 'user', message: { role: 'user', content: `<local-command-stdout>Set model to ${model}</local-command-stdout>` }, isReplay: true, local_command_run: true, session_id: sid });
@@ -338,7 +381,8 @@ process.stdin.on('data', d => {
 		if (m.type === 'control_request') control(m);
 		else if (m.type === 'control_response') { const r = m.response || {}; log({ answer: r.request_id, ok: r.subtype === 'success' }); const f = pending.get(r.request_id); pending.delete(r.request_id); f?.(r.response || {}); }
 		else if (m.type === 'user') {
-			if (running && !running.interrupted) { log({ steer: textOf(m) }); steers.push(m); echo(m); }          // folded into the turn in flight
+			queued.push(m); lifecycle(m, 'queued');
+			if (running && !running.interrupted) { log({ steer: textOf(m) }); steers.push(m); }          // taken into the turn in flight at its next step
 			else chain = chain.then(() => turn(m));
 		}
 	}

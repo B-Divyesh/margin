@@ -125,9 +125,11 @@ pub fn session_cfg(cwd: PathBuf, add_dirs: Vec<PathBuf>, model: String, effort: 
 
 // ------------------------------------------------------------------------------------ confirm
 
-/// The confirm lines waiting for the reader: id -> where the answer goes.
-fn waiting() -> &'static Mutex<HashMap<String, (String, Sender<bool>)>> {
-    static W: OnceLock<Mutex<HashMap<String, (String, Sender<bool>)>>> = OnceLock::new();
+/// The confirm lines waiting for the reader: id -> (document, where the answer goes). The
+/// answer is Some(allow) from the reader, None when the turn that asked has ended.
+type Waiting = HashMap<String, (String, Sender<Option<bool>>)>;
+fn waiting() -> &'static Mutex<Waiting> {
+    static W: OnceLock<Mutex<Waiting>> = OnceLock::new();
     W.get_or_init(Default::default)
 }
 
@@ -135,7 +137,17 @@ fn waiting() -> &'static Mutex<HashMap<String, (String, Sender<bool>)>> {
 /// Return: false if no such line waits.
 pub fn answer_confirm(doc: &str, id: &str, allow: bool) -> bool {
     let w = waiting().lock().unwrap().remove(id);
-    match w { Some((d, tx)) if d == doc => tx.send(allow).is_ok(), Some(x) => { waiting().lock().unwrap().insert(id.to_string(), x); false } None => false }
+    match w { Some((d, tx)) if d == doc => tx.send(Some(allow)).is_ok(), Some(x) => { waiting().lock().unwrap().insert(id.to_string(), x); false } None => false }
+}
+
+/// withdraw() - take back every confirm line of @doc: the turn that asked has ended (or was
+/// stopped), so nobody waits for the answer. Each ends refused, with how "withdrawn".
+/// Return: how many were taken back.
+pub fn withdraw(doc: &str) -> usize {
+    let mut w = waiting().lock().unwrap();
+    let ids: Vec<String> = w.iter().filter(|(_, (d, _))| d == doc).map(|(id, _)| id.clone()).collect();
+    for id in &ids { if let Some((_, tx)) = w.remove(id) { let _ = tx.send(None); } }
+    ids.len()
 }
 
 /// confirm() - ask the reader on the page of @doc whether @tool may run.
@@ -150,12 +162,13 @@ pub fn confirm(ctx: &Ctx, doc: &str, tool: &str, what: &str, why: &str, cancel: 
     let id = format!("k{}", crate::util::random_hex(5));
     let (tx, rx) = mpsc::channel();
     waiting().lock().unwrap().insert(id.clone(), (doc.to_string(), tx));
+    let what = if !what.is_empty() && why.contains(what) { "" } else { what };          // "reads X, which holds credentials" names X already
     ctx.hub.push(doc, &json!({ "kind": "agent", "type": "confirm", "id": id, "tool": policy::short(tool), "what": what, "why": why }));
     let until = Instant::now() + Duration::from_secs_f64(s["confirmSeconds"].as_f64().unwrap_or(120.0).clamp(5.0, 3600.0));
     let out = loop {
         if cancel.cancelled() { break (false, "withdrawn"); }
         if Instant::now() > until { break (false, "timeout"); }
-        match rx.recv_timeout(Duration::from_millis(100)) { Ok(a) => break (a, "reader"), Err(mpsc::RecvTimeoutError::Timeout) => {}, Err(_) => break (false, "withdrawn") }
+        match rx.recv_timeout(Duration::from_millis(100)) { Ok(Some(a)) => break (a, "reader"), Ok(None) => break (false, "withdrawn"), Err(mpsc::RecvTimeoutError::Timeout) => {}, Err(_) => break (false, "withdrawn") }
     };
     waiting().lock().unwrap().remove(&id);
     ctx.hub.push(doc, &json!({ "kind": "agent", "type": "confirm_end", "id": id, "allowed": out.0, "how": out.1 }));
@@ -200,7 +213,7 @@ impl DocHost {
                 let Some(ctx) = self.ctx.upgrade() else { return (false, "Margin is stopping".into()) };
                 let (ok, how) = confirm(&ctx, &self.doc.id, tool, &policy::summary(tool, input), &why, cancel);
                 self.log(json!({ "t": now_ms(), "tool": tool, "confirm": why, "allowed": ok, "how": how }));
-                if ok { let mut a = self.allowed.lock().unwrap(); a.push(key); if a.len() > 20 { a.remove(0); } }
+                if ok && how == "reader" { let mut a = self.allowed.lock().unwrap(); a.push(key); if a.len() > 20 { a.remove(0); } }      // only the reader's own yes is remembered: not one given while the question was off
                 (ok, if ok { format!("allowed ({how})") } else { format!("The reader did not allow this ({why}; {how}).") })
             }
         }

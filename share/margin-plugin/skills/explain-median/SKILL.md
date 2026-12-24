@@ -22,4 +22,4 @@ question asks for exactly that. What the document itself teaches is not assumed.
 6. "What is X" when the document defines X: a one-line `<gloss>` or a `<point>` to the
    definition, never a note.
 
-`<reader>` outranks rule 1 of this list: pitch by what it says the reader knows.
+`<reader>` outranks the median default above: pitch by what it says the reader knows.
