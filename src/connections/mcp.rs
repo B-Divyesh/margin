@@ -53,21 +53,24 @@ pub fn parse_list(out: &str) -> Vec<Value> {
 }
 
 /// command() - what lists the servers: MARGIN_MCP_LIST_CMD (tests), else claude.command + `mcp list`.
-fn command() -> Vec<String> {
-    if let Ok(c) = std::env::var("MARGIN_MCP_LIST_CMD") { if !c.trim().is_empty() { return c.split_whitespace().map(String::from).collect(); } }
+/// With the claude command replaced (MARGIN_CLAUDE_CMD, a mock) and no listing command named,
+/// nothing is run: the real `claude mcp list` starts every server the reader configured.
+fn command() -> Result<Vec<String>, String> {
+    if let Ok(c) = std::env::var("MARGIN_MCP_LIST_CMD") { if !c.trim().is_empty() { return Ok(c.split_whitespace().map(String::from).collect()); } }
+    if std::env::var("MARGIN_CLAUDE_CMD").is_ok_and(|c| !c.trim().is_empty()) { return Err("the claude command is replaced (MARGIN_CLAUDE_CMD) and MARGIN_MCP_LIST_CMD is not set".into()); }
     let mut v: Vec<String> = cfg_str("claude", "command").split_whitespace().map(String::from).collect();
     if v.is_empty() { v.push("claude".into()); }
     v.extend(["mcp".to_string(), "list".to_string()]);
-    v
+    Ok(v)
 }
 
 /// refresh() - run the listing (at most 40 s) and cache what it says.
 fn refresh() {
-    let argv = command();
     let cwd = dirs().cache.join("mcp-cwd");
     mkdirs(&cwd);
     let t0 = Instant::now();
     let res = (|| -> Result<Vec<Value>, String> {
+        let argv = command()?;
         let mut child = Command::new(&argv[0]).args(&argv[1..]).current_dir(&cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| format!("{}: {e}", argv[0]))?;
         let mut out = child.stdout.take().ok_or("no output")?;
         let reader = std::thread::spawn(move || { let mut s = String::new(); use std::io::Read; let _ = out.read_to_string(&mut s); s });

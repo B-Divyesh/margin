@@ -798,6 +798,8 @@ pub fn publish(doc: &Doc, root: Option<&Path>, by: &str) {
     let Some(res) = latest(&doc.id) else { return };
     let conn = stored(&doc.id);
     let extra: Vec<Value> = extra_of(&res, root, &conn).iter().map(|c| json!({ "root": c.root, "key": c.key.as_ref().map(RemoteKey::id) })).collect();
+    // A root the reader chose (or a clone made) stays theirs when the next look finds the same root.
+    let by = if by == "guess" && conn["codebase"]["primary"]["root"].as_str().map(Path::new) == root { conn["codebase"]["primary"]["by"].as_str().unwrap_or(by).to_string() } else { by.to_string() };
     let primary = root.map(|r| { let (branch, _) = head(r); json!({ "root": r, "key": res.local(r).and_then(|c| c.key.as_ref().map(RemoteKey::id)).or_else(|| git_dirs(r).and_then(|(_, c)| forge_remotes(&c).first().map(|(_, k)| k.id()))), "branch": branch, "by": by }) });
     let eff = mcp::effective(Some(&res), &conn);
     let same = conn["codebase"]["primary"] == primary.clone().unwrap_or(Value::Null) && conn["codebase"]["extra"] == json!(extra) && conn["connectors"]["effective"] == eff["on"];

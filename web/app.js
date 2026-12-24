@@ -1135,7 +1135,7 @@ async function boot() {
 	const ready = checkStatus();
 	app.statusReady = ready;
 	const plugins = await getJson('/api/plugins').then(r => r.plugins.map(n => '/plugins/' + n)).catch(() => []);          // the reader's own, from <config>/plugins/
-	for (const mod of ['/gaze/index.js', '/workspace.js', ...plugins]) {
+	for (const mod of ['/gaze/index.js', '/workspace.js', '/connections.js', ...plugins]) {
 		try { await loadExt(mod); }
 		catch (err) {
 			// A plugin of the reader's own that fails is reported and skipped; the reader goes on working.

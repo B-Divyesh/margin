@@ -1,0 +1,296 @@
+/**
+ * connections.test.js - opening a document opens its codebase (README 7.11): the repository it is
+ * in, a repository it links whose checkout is under projectRoots, and one it links that is not on
+ * this machine, cloned on demand. Then the GitHub tab (a stand-in for the API, a stand-in for gh)
+ * and the connectors of a document.
+ *
+ * Nothing leaves the machine: MARGIN_GITHUB_API points at a server in this process, `gh` is a
+ * script on PATH, and `claude mcp list` is replaced by MARGIN_MCP_LIST_CMD.
+ */
+import test, { before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import http from 'node:http';
+import { execFileSync } from 'node:child_process';
+import { startServer, startBrowser, Reader, sleep } from './harness.js';
+
+let server, browser, api, r, dir, roots, clones, shop, widget, logDir;
+const calls = [];
+const git = (cwd, ...a) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'init.defaultBranch=main', '-c', 'commit.gpgsign=false', ...a], { cwd, stdio: 'pipe' }).toString();
+function repo(at, files, origin) {
+	fs.mkdirSync(at, { recursive: true });
+	git(at, 'init', '-q');
+	for (const [f, t] of Object.entries(files)) { fs.mkdirSync(path.dirname(path.join(at, f)), { recursive: true }); fs.writeFileSync(path.join(at, f), t); }
+	git(at, 'add', '-A'); git(at, 'commit', '-q', '-m', 'first');
+	git(at, 'remote', 'add', 'origin', origin);
+}
+const W = (...a) => r.ev(...a);
+const chip = () => W(() => { const c = document.getElementById('cx-chip'); return c && { text: c.textContent, title: c.title, hidden: c.hidden, shown: c.getClientRects().length > 0 }; });
+const work = () => W(() => window.__margin.doc.work);
+const conn = () => W(() => window.__margin.doc.connections);
+const editor = () => W(() => { const x = window.__margin.extensions.find(e => e.workspace).workspace; return { file: x.file, mark: x.mark && { start: x.mark.start, end: x.mark.end }, why: document.querySelector('.ed-why')?.textContent }; });
+const open = async (file, srv = server) => { if (r) await r.page.close(); r = await Reader.open(browser, srv, file); await W(() => window.__margin.statusReady); await r.page.waitForFunction(() => window.__margin.doc?.connections, { timeout: 8000 }); };
+/** clickLink() - a person's click on the link whose text is @text, in the document. */
+const clickLink = async text => {
+	const b = await r.doc(t => { const a = [...document.querySelectorAll('a')].find(a => a.textContent.includes(t)); a.scrollIntoView({ block: 'center' }); const q = a.getBoundingClientRect(); return { x: q.left + 4, y: q.top + q.height / 2 }; }, text);
+	await sleep(150);
+	const f = await W(() => { const q = document.getElementById('doc').getBoundingClientRect(); return { x: q.left, y: q.top }; });
+	await r.page.mouse.click(f.x + b.x, f.y + b.y);
+};
+const clickTab = async name => { if (!(await W(() => window.__margin.sideOpen))) { await r.page.click('#side-toggle'); await sleep(150); } return clickTab1(name); };
+const clickTab1 = name => W(n => [...document.querySelectorAll('#side-tabs button')].find(b => !b.hidden && b.querySelector('.tab-title').textContent === n)?.getBoundingClientRect().toJSON(), name).then(q => { assert.ok(q, `a tab ${name}`); return r.page.mouse.click(q.x + q.width / 2, q.y + q.height / 2); });
+const tabs = () => W(() => [...document.querySelectorAll('#side-tabs button')].filter(b => !b.hidden).map(b => b.querySelector('.tab-title').textContent));
+
+/** The stand-in for api.github.com: one repository, two issues, a pull request, a failing check. */
+function fakeGithub() {
+	const node = (n, title, extra = {}) => ({ __typename: 'Issue', number: n, title, state: 'OPEN', updatedAt: '2026-12-20T10:00:00Z', url: `https://github.com/acme/widget-lib/issues/${n}`, author: { login: 'ann' }, comments: { totalCount: 1 }, labels: { nodes: [{ name: 'bug' }] }, ...extra });
+	const srv = http.createServer((req, res) => {
+		let body = '';
+		req.on('data', d => { body += d; });
+		req.on('end', () => {
+			calls.push({ method: req.method, url: req.url, auth: req.headers.authorization || '', etag: req.headers['if-none-match'] || '', body });
+			const send = (code, v, h = {}) => { res.writeHead(code, { 'Content-Type': 'application/json', ...h }); res.end(v == null ? '' : JSON.stringify(v)); };
+			if (req.method === 'POST' && req.url === '/graphql') {
+				const q = JSON.parse(body);
+				if (/issueOrPullRequest\(number: \$number\)/.test(q.query)) {
+					if (q.variables.number !== 7) return send(200, { data: { repository: { issueOrPullRequest: null } } });
+					return send(200, { data: { repository: { issueOrPullRequest: { ...node(7, 'Widgets overflow on narrow screens'), createdAt: '2026-12-01T09:00:00Z', body: 'The widget **overflows** at 320 px.\n\n<script>alert(1)</script>\n\nSee `src/widget.rs`.', comments: { totalCount: 1, nodes: [{ author: { login: 'bob' }, body: 'Seen on a phone too.', createdAt: '2026-12-02T09:00:00Z' }] } } } } });
+				}
+				const repo = {
+					nameWithOwner: 'acme/widget-lib', url: 'https://github.com/acme/widget-lib', description: 'Widgets for the shop', isPrivate: false,
+					defaultBranchRef: { name: 'main', target: { oid: 'f'.repeat(40), statusCheckRollup: { state: 'SUCCESS' } } },
+					branch: { name: 'main', target: { oid: 'f'.repeat(40), committedDate: '2026-12-20T10:00:00Z', statusCheckRollup: { state: 'FAILURE', contexts: { nodes: [{ __typename: 'CheckRun', name: 'test', status: 'COMPLETED', conclusion: 'FAILURE', detailsUrl: 'https://github.com/acme/widget-lib/actions/runs/1' }] } } } },
+					openIssues: { totalCount: 2 }, openPRs: { totalCount: 1 },
+					issues: { nodes: [node(9, 'Document the widget API'), node(7, 'Widgets overflow on narrow screens')] },
+					pullRequests: { nodes: [{ number: 8, title: 'Faster widgets', state: 'OPEN', isDraft: false, updatedAt: '2026-12-21T10:00:00Z', url: 'https://github.com/acme/widget-lib/pull/8', headRefName: 'fast', author: { login: 'cy' }, reviewDecision: 'REVIEW_REQUIRED', commits: { nodes: [{ commit: { statusCheckRollup: { state: 'SUCCESS' } } }] } }] },
+				};
+				if (/linked7:/.test(q.query)) repo.linked7 = node(7, 'Widgets overflow on narrow screens');
+				return send(200, { data: { rateLimit: { cost: 1, remaining: 4999 }, repository: repo } });
+			}
+			if (req.method === 'GET' && req.url === '/repos/acme/widget-lib') return send(200, { full_name: 'acme/widget-lib', html_url: 'https://github.com/acme/widget-lib', description: 'Widgets for the shop', private: false, default_branch: 'main', open_issues_count: 3 });
+			if (req.method === 'GET' && req.url.startsWith('/repos/acme/widget-lib/issues?')) {
+				const it = (n, title, pr) => ({ number: n, title, state: 'open', user: { login: 'ann' }, updated_at: '2026-12-20T10:00:00Z', html_url: `https://github.com/acme/widget-lib/${pr ? 'pull' : 'issues'}/${n}`, comments: 0, labels: [], ...(pr ? { pull_request: {}, draft: false } : {}) });
+				return send(200, [it(9, 'Document the widget API'), it(8, 'Faster widgets', true), it(7, 'Widgets overflow on narrow screens')], { ETag: '"issues-1"' });
+			}
+			if (req.method === 'GET' && req.url.startsWith('/repos/acme/widget-lib/actions/runs')) {
+				if (req.headers['if-none-match'] === '"runs-1"') return send(304, null, { ETag: '"runs-1"' });
+				return send(200, { workflow_runs: [{ name: 'CI', status: 'completed', conclusion: 'failure', html_url: 'https://github.com/acme/widget-lib/actions/runs/1', head_branch: 'main', event: 'push', updated_at: '2026-12-20T10:00:00Z', head_sha: 'f'.repeat(40) }] }, { ETag: '"runs-1"' });
+			}
+			send(404, { message: 'Not Found' });
+		});
+	});
+	return new Promise(f => srv.listen(0, '127.0.0.1', () => f(srv)));
+}
+
+before(async () => {
+	dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'margin-conn-')));
+	roots = path.join(dir, 'code'); clones = path.join(dir, 'clones'); logDir = path.join(dir, 'log');
+	fs.mkdirSync(clones); fs.mkdirSync(logDir);
+	shop = path.join(roots, 'shop');
+	repo(shop, { 'shop/cart.py': 'def cart_total(items):\n    return sum(items)\n', 'docs/prd.md': '# Checkout\n\nThe total is `cart_total()` in shop/cart.py.\n' }, 'https://github.com/acme/shop.git');
+	widget = path.join(roots, 'libs', 'widget-lib');
+	repo(widget, { 'src/widget.rs': 'pub struct Widget;\n\nimpl Widget {\n    pub fn draw(&self) {}\n}\n', 'README.md': '# widget-lib\n\nWidgets, drawn.\n' }, 'git@github.com:acme/widget-lib.git');
+	fs.mkdirSync(path.join(dir, 'notes'));
+	fs.writeFileSync(path.join(dir, 'notes/plan.md'), '# Widget plan\n\nThe widget is drawn in [widget.rs](https://github.com/acme/widget-lib/blob/main/src/widget.rs#L3-L5).\n\nIt overflows on phones: [issue 7](https://github.com/acme/widget-lib/issues/7).\n\nSee also [the repository](https://github.com/acme/widget-lib).\n');
+	fs.writeFileSync(path.join(dir, 'notes/tool.md'), '# The tool\n\nWe build on [acme/tool](https://github.com/acme/tool).\n\n```sh\ngh repo clone acme/tool\n```\n');
+	// gh: a token, and a clone that reports progress and makes a repository
+	fs.mkdirSync(path.join(dir, 'bin'));
+	fs.writeFileSync(path.join(dir, 'bin/gh'), `#!/bin/sh
+echo "$@" >> "${logDir}/gh.log"
+if [ "$1" = auth ] && [ "$2" = token ]; then echo gho_e2eFakeToken0123456789abcdef; exit 0; fi
+if [ "$1" = repo ] && [ "$2" = clone ]; then
+  echo "Cloning into '$4'..." >&2
+  for p in 10 45 80 100; do printf 'Receiving objects: %3d%% (%d/20)\\r' $p $((p / 5)) >&2; sleep 0.4; done
+  echo ', done.' >&2
+  git init -q "$4" && cd "$4" && printf 'fn main() {}\\n' > main.rs && git add -A && git -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -qm first && git branch -M main && git remote add origin "https://github.com/$3.git"
+  exit $?
+fi
+exit 1
+`, { mode: 0o755 });
+	fs.writeFileSync(path.join(dir, 'bin/mcp-list'), `#!/bin/sh
+echo 'Checking MCP server health…'
+echo
+echo 'claude.ai Linear: https://mcp.linear.example/x - ✔ Connected'
+echo 'plugin:finance:snowflake:  (HTTP) - - Not configured'
+echo 'posthog: https://posthog.example/mcp (HTTP) - ✔ Connected'
+`, { mode: 0o755 });
+	api = await fakeGithub();
+	fs.mkdirSync(path.join(dir, 'srv/config'), { recursive: true });
+	fs.writeFileSync(path.join(dir, 'srv/config/config.json'), JSON.stringify({ projectRoots: [roots], connections: { cloneDir: clones } }));
+	server = await startServer({ dir: path.join(dir, 'srv'), env: { PATH: `${path.join(dir, 'bin')}:${process.env.PATH}`, GH_TOKEN: '', GITHUB_TOKEN: '', MARGIN_GITHUB_API: `http://127.0.0.1:${api.address().port}`, MARGIN_MCP_LIST_CMD: path.join(dir, 'bin/mcp-list'), SHELL: '/bin/sh', PS1: '$ ', ENV: '' } });
+	browser = await startBrowser({ width: 1500, height: 900 });
+});
+after(async () => { await browser?.close(); await server?.stop(); api?.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+
+test('a document inside a repository roots the workspace there; the chip names the branch and sees changes', async () => {
+	await open(path.join(shop, 'docs/prd.md'));
+	const w = await work();
+	assert.equal(w.mode, 'project'); assert.equal(w.project.root, shop);
+	const c = await chip();
+	assert.deepEqual([c.text, c.hidden, c.shown], ['shop ⎇ main', false, true]);
+	assert.match(c.title, /the document is inside this repository/);
+	assert.equal((await conn()).primary.root, shop);
+	// a file changed on disk: the chip says so when the window has focus again
+	fs.appendFileSync(path.join(shop, 'shop/cart.py'), '# changed\n');
+	await sleep(3100);          // the server keeps a status for 3 s
+	await W(() => window.dispatchEvent(new Event('focus')));
+	await r.page.waitForFunction(() => document.getElementById('cx-chip').textContent === 'shop ⎇ main ●', { timeout: 5000 });
+	assert.match((await chip()).title, /1 changed, 0 untracked/);
+	// the terminal starts in the codebase
+	await clickTab('Terminal');
+	await r.page.waitForFunction(() => window.__margin.extensions.find(e => e.workspace).workspace.term, { timeout: 5000 });
+	await r.page.click('.term-host'); await r.page.keyboard.type('pwd\n');
+	await r.page.waitForFunction(root => window.__margin.extensions.find(e => e.workspace).workspace.term.text().includes(root), { timeout: 5000 }, shop);
+	// at a narrow width the chip gives way, as the workspace chip does
+	await r.page.setViewport({ width: 700, height: 900 }); await sleep(250);
+	assert.equal((await chip()).shown, false, 'under 760 px the chip is not shown');
+	await r.page.setViewport({ width: 1500, height: 900 }); await sleep(250);
+	assert.deepEqual(r.errors, []);
+});
+
+test('a document that links a GitHub repository is rooted at its checkout under projectRoots; a deep link opens the file at its lines', async t => {
+	await open(path.join(dir, 'notes/plan.md'));
+	const w = await work();
+	assert.equal(w.project?.root, widget, 'found by its remote, not by its name');
+	const c = await conn();
+	t.diagnostic(`resolved in ${c.ms} ms; ${c.reposSeen} checkouts seen`);
+	assert.equal(c.primary.root, widget); assert.equal(c.primary.key, 'github.com/acme/widget-lib'); assert.equal(c.github, 'github.com/acme/widget-lib');
+	assert.ok(c.primary.why.some(x => /the text links to github\.com\/acme\/widget-lib 3 times/.test(x)), c.primary.why.join('; '));
+	assert.ok(c.primary.why.some(x => /linked file exists here|file.* linked/.test(x)) || c.primary.found > 0, 'the linked file is found in the checkout');
+	assert.ok(c.ms < 250, `resolved in ${c.ms} ms`);          // the budget is 10 ms (README 7.11.1); a loaded test machine gets room
+	assert.equal((await chip()).text, 'widget-lib ⎇ main');
+	// the popover explains, and offers the other candidates
+	await r.page.click('#cx-chip');
+	await r.page.waitForSelector('.cx-pop:not([hidden]) .cx-cand[data-role="primary"]');
+	const pop = await W(() => [...document.querySelectorAll('.cx-pop .cx-cand')].map(li => ({ role: li.dataset.role, name: li.querySelector('.cx-name').textContent, why: [...li.querySelectorAll('.cx-why li')].map(x => x.textContent) })));
+	assert.equal(pop[0].name, 'widget-lib'); assert.equal(pop[0].role, 'primary');
+	await r.page.keyboard.press('Escape');
+	// a click on the link to a file opens it in the editor, at the linked lines
+	await clickLink('widget.rs');
+	await r.page.waitForFunction(() => window.__margin.extensions.find(e => e.workspace).workspace.file === 'src/widget.rs', { timeout: 5000 });
+	const e = await editor();
+	assert.deepEqual(e.mark, { start: 3, end: 5 }); assert.match(e.why, /the document links this file at main/);
+	assert.equal(server.log().includes('external'), false);
+	// GitHub tab: the issue the document links opens in the tab
+	assert.ok((await tabs()).includes('GitHub'));
+	await clickLink('issue 7');
+	await r.page.waitForSelector('.cx-gh .cx-item-title', { timeout: 8000 });
+	const item = await W(() => ({ title: document.querySelector('.cx-item-title').textContent, body: document.querySelector('.cx-gh .cx-body').innerHTML, comments: document.querySelectorAll('.cx-comment').length }));
+	assert.equal(item.title, '#7 Widgets overflow on narrow screens');
+	assert.match(item.body, /<strong>overflows<\/strong>/); assert.doesNotMatch(item.body, /<script/i, 'the text of an issue is cleaned');
+	assert.equal(item.comments, 1);
+	const gql = calls.filter(c => c.url === '/graphql');
+	assert.ok(gql.length >= 1 && gql.every(c => c.auth === 'bearer gho_e2eFakeToken0123456789abcdef'), 'the token from gh goes to the API, and only there');
+	assert.equal(fs.readFileSync(path.join(logDir, 'gh.log'), 'utf8').split('\n').filter(l => l.startsWith('auth token')).length, 1, 'gh is asked once; the token is kept in memory');
+	// Ask about this: the issue goes to Claude with the next question
+	await r.page.click('.cx-ask');
+	await r.page.waitForFunction(() => [...document.querySelectorAll('#ask-extras .ask-x .lab')].some(l => l.textContent.includes('acme/widget-lib#7')), { timeout: 3000 });
+	assert.match(await W(() => document.getElementById('ask-input').value), /issue #7/);
+	const n = await r.turnsDone();
+	await r.page.keyboard.press('Enter');
+	await r.page.waitForFunction(n => (window.__margin.turnsDone || 0) > n, { timeout: 30e3 }, n);
+	const turn = server.mockLog().filter(l => l.turn).at(-1).turn;
+	assert.match(turn, /acme\/widget-lib#7 \(from a plugin\):\nacme\/widget-lib#7 \(issue, open\): Widgets overflow on narrow screens/);
+	assert.match(turn, /— bob: Seen on a phone too\./);
+	assert.doesNotMatch(turn, /gho_e2eFakeToken/, 'the token never goes to Claude');
+	const start = server.mockLog().filter(l => l.argv).at(-1);
+	assert.equal(start.cwd, widget, 'Claude starts in the codebase');
+	await sleep(200);
+	assert.equal(await W(() => [...document.querySelectorAll('#ask-extras .ask-x .lab')].some(l => l.textContent.includes('#7'))), false, 'the issue went with one question');
+	// back to the list: pull requests, issues, the failing check, the README of the checkout
+	await r.page.click('.cx-back');
+	await r.page.waitForSelector('.cx-gh .cx-sec', { timeout: 5000 });
+	const list = await W(() => ({ ci: document.querySelector('.cx-gh .cx-ci').textContent, linked: [...document.querySelectorAll('.cx-sec')].map(s => [s.querySelector('h3').textContent, [...s.querySelectorAll('.cx-item .cx-num')].map(x => x.textContent)]), readme: document.querySelector('.cx-readme summary')?.textContent, note: document.querySelector('.cx-gh .cx-note')?.textContent || '' }));
+	assert.equal(list.ci, '⎇ main: failing');
+	assert.deepEqual(list.linked.slice(0, 3), [['Linked from this document', ['#7']], ['Pull requests', ['#8']], ['Issues', ['#9', '#7']]]);
+	assert.match(list.readme, /README\.md \(from the checkout\)/);
+	assert.equal(list.note, '', 'signed in: no note about gh auth login');
+	// the cached answer serves the next minute; Refresh asks again with the ETag of the runs
+	const before = calls.length;
+	await r.page.click('.cx-refresh');
+	await r.page.waitForFunction(b => document.querySelector('.cx-gh .cx-age'), { timeout: 5000 }, before);
+	await sleep(300);
+	assert.ok(calls.slice(before).some(c => c.url.startsWith('/repos/acme/widget-lib/actions/runs') && c.etag === '"runs-1"'), 'the second request for the runs carries the ETag');
+	// offline: the API is gone, the cached answer is shown with its age
+	api.closeAllConnections?.(); await new Promise(f => api.close(f));
+	await r.page.click('.cx-refresh');
+	await r.page.waitForSelector('.cx-gh .cx-warn', { timeout: 20e3 });
+	assert.match(await W(() => document.querySelector('.cx-gh .cx-warn').textContent), /^Offline: the answer of \d+ s ago/);
+	assert.ok(await W(() => document.querySelectorAll('.cx-gh .cx-item').length >= 3), 'the cached list is still there');
+	api = null;
+	assert.deepEqual(r.errors, []);
+});
+
+test('a linked repository that is not on this machine is offered for cloning; the clone roots the workspace', async () => {
+	await open(path.join(dir, 'notes/tool.md'));
+	const c = await conn();
+	assert.equal(c.primary, null);
+	assert.equal(c.offer.key, 'github.com/acme/tool');
+	assert.equal((await chip()).text, 'clone acme/tool?');
+	await r.page.click('#cx-chip');
+	await r.page.waitForSelector('.cx-pop .cx-clone');
+	assert.match(await W(() => document.querySelector('.cx-pop .cx-clone').textContent), /^Clone into .*clones\/tool$/);
+	await r.page.click('.cx-pop .cx-clone');
+	await r.page.waitForFunction(() => /^cloning acme\/tool( \d+%)?$/.test(document.getElementById('cx-chip').textContent), { timeout: 5000 });
+	const seen = new Set();
+	for (let i = 0; i < 60 && !(await W(() => /tool ⎇ main/.test(document.getElementById('cx-chip').textContent))); i++) { seen.add(await W(() => document.getElementById('cx-chip').textContent)); await sleep(100); }
+	assert.ok([...seen].some(t => /cloning acme\/tool \d+%/.test(t)), `progress was shown: ${[...seen].join(' | ')}`);
+	assert.equal((await chip()).text, 'tool ⎇ main');
+	const w = await work();
+	assert.equal(w.project.root, path.join(clones, 'tool'), 'the workspace is rooted at the clone');
+	const ghLog = fs.readFileSync(path.join(logDir, 'gh.log'), 'utf8');
+	assert.match(ghLog, new RegExp(`repo clone acme/tool ${clones}/tool -- --filter=blob:none --progress`), 'a partial clone with gh, signed in');
+	const stored = JSON.parse(fs.readFileSync(path.join(server.dir, 'data/docs', await W(() => window.__margin.doc.id), 'connections.json'), 'utf8'));
+	assert.equal(stored.codebase.primary.root, path.join(clones, 'tool'));
+	assert.equal(stored.codebase.primary.by, 'clone', 'the root came from the clone, and stays so when the document is looked at again');
+	// opened again: the clone is found at once, and nothing is offered
+	await open(path.join(dir, 'notes/tool.md'));
+	assert.equal((await chip()).text, 'tool ⎇ main');
+	assert.equal((await conn()).offer, null);
+	assert.deepEqual(r.errors, []);
+});
+
+test('connectors: listed by name and state, switched per document, written to connections.json', async () => {
+	await open(path.join(dir, 'notes/plan.md'));
+	await r.page.click('#cx-chip');
+	await r.page.waitForSelector('.cx-pop:not([hidden])');
+	await W(() => [...document.querySelectorAll('.cx-pop button')].find(b => b.textContent === 'Connections tab').click());
+	await r.page.waitForSelector('.cx-server', { timeout: 10e3 });
+	const list = await W(() => [...document.querySelectorAll('.cx-server')].map(li => [li.dataset.name, li.querySelector('.cx-status').textContent, li.querySelector('input').checked]));
+	assert.deepEqual(list, [['claude.ai Linear', 'Connected', false], ['plugin:finance:snowflake', 'Not configured', false], ['posthog', 'Connected', false]]);
+	const cache = fs.readFileSync(path.join(server.dir, 'cache/connectors.json'), 'utf8');
+	assert.doesNotMatch(cache, /linear\.example|posthog\.example/, 'no address is kept');
+	await W(() => document.querySelector('.cx-server[data-name="posthog"] input').click());
+	await r.page.waitForFunction(() => document.querySelector('.cx-server[data-name="posthog"] input').checked, { timeout: 3000 });
+	await sleep(200);
+	const id = await W(() => window.__margin.doc.id);
+	const stored = JSON.parse(fs.readFileSync(path.join(server.dir, 'data/docs', id, 'connections.json'), 'utf8'));
+	assert.deepEqual([stored.version, stored.connectors.on, stored.connectors.effective], [1, ['posthog'], ['posthog']]);
+	assert.equal(stored.codebase.primary.root, widget);
+	assert.deepEqual(r.errors, []);
+});
+
+test('without a GitHub sign-in the tab shows public data, and says how to sign in', async () => {
+	// another server, whose gh is not signed in, and a GitHub stand-in of its own
+	fs.writeFileSync(path.join(dir, 'bin2-gh'), '#!/bin/sh\necho "$@" >> "' + logDir + '/gh2.log"\necho "You are not logged into any GitHub hosts. To log in, run: gh auth login" >&2\nexit 1\n', { mode: 0o755 });
+	fs.mkdirSync(path.join(dir, 'bin2')); fs.renameSync(path.join(dir, 'bin2-gh'), path.join(dir, 'bin2/gh'));
+	const api2 = await fakeGithub(), n0 = calls.length;
+	fs.mkdirSync(path.join(dir, 'srv2/config'), { recursive: true });
+	fs.writeFileSync(path.join(dir, 'srv2/config/config.json'), JSON.stringify({ projectRoots: [roots], connections: { cloneDir: clones } }));
+	const s2 = await startServer({ dir: path.join(dir, 'srv2'), env: { PATH: `${path.join(dir, 'bin2')}:${process.env.PATH}`, GH_TOKEN: '', GITHUB_TOKEN: '', MARGIN_GITHUB_API: `http://127.0.0.1:${api2.address().port}`, MARGIN_MCP_LIST_CMD: path.join(dir, 'bin/mcp-list') } });
+	try {
+		await open(path.join(dir, 'notes/plan.md'), s2);
+		await clickTab('GitHub');
+		try { await r.page.waitForFunction(() => /gh auth login/.test(document.querySelector('.cx-gh .cx-note')?.textContent || ''), { timeout: 10e3 }); }
+		catch (e) { throw new Error(e.message + '\n' + await W(() => document.querySelector('.cx-gh')?.innerText) + '\n' + JSON.stringify(calls.slice(n0).map(c => c.url)) + '\n' + s2.log().slice(-2000)); }
+		const p = await W(() => ({ note: document.querySelector('.cx-gh .cx-note').textContent, secs: [...document.querySelectorAll('.cx-sec')].map(s => [s.querySelector('h3').textContent, [...s.querySelectorAll('.cx-item .cx-num')].map(x => x.textContent)]), counts: document.querySelector('.cx-gh-line .cx-mute')?.textContent }));
+		assert.match(p.note, /^Not signed in to GitHub: public data only, 60 requests an hour\. To see private repositories and CI, run gh auth login in a terminal, then Refresh\.$/);
+		assert.deepEqual(p.secs.slice(0, 2), [['Pull requests', ['#8']], ['Issues', ['#9', '#7']]]);
+		assert.equal(p.counts, '3 open issues and pull requests');
+		const mine = calls.slice(n0);
+		assert.ok(mine.length >= 2 && mine.every(c => c.method === 'GET' && c.auth === ''), 'REST without a token: ' + mine.map(c => c.method + ' ' + c.url).join(', '));
+		assert.deepEqual(r.errors, []);
+	} finally { await r.page.close(); r = null; await s2.stop(); api2.closeAllConnections?.(); api2.close(); }
+});

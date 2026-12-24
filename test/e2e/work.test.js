@@ -679,13 +679,13 @@ test('at the pane sizes the three dock layouts give, and in the narrowest pane b
 		assert.deepEqual([f.dock, f.pane], [dock, pane], `${at}: the Workspace is ${dock === 'right' ? 'beside the document' : dock === 'bottom' ? 'under the document' : 'in the place of the document'}, ${pane} px wide`);
 		if (dock === 'one') assert.equal(f.front, 'side');
 		assert.equal(await W(() => { const t = document.querySelector('#side-tabs [aria-selected="true"]').getBoundingClientRect(), s = document.getElementById('side').getBoundingClientRect(); return t.left >= s.left && t.right <= s.right; }), true, `${at}: the tab that is shown is in view`);
-		// the row of tabs (the reader's plugins add two: five in all): the last one keeps clear of the pane's edge and the row does not
-		// scroll. Where five do not fit, in the narrowest pane, the tabs not shown are shortened; the one shown is whole.
+		// the row of tabs (GitHub for the repository, and the reader's plugins add two: six in all): the last one keeps clear of the pane's edge and the row does not
+		// scroll. Where six do not fit, in the narrowest pane, the tabs not shown are shortened; the one shown is whole.
 		const tabs = await W(() => { const s = document.getElementById('side-tabs'), sr = s.getBoundingClientRect(), bs = [...s.querySelectorAll('button')].filter(b => b.getBoundingClientRect().width > 0);
 			return { names: bs.map(b => b.textContent), free: Math.round(sr.right - bs[bs.length - 1].getBoundingClientRect().right), short: bs.filter(b => b.scrollWidth > b.clientWidth).map(b => b.textContent), scrolls: s.scrollWidth > s.clientWidth,
 				shown: s.querySelector('[aria-selected="true"]').textContent, least: Math.round(Math.min(...bs.map(b => b.getBoundingClientRect().width))) }; });
 		t.diagnostic(`${at}: tabs ${tabs.names.join(', ')}; ${tabs.free} px free after the last; shortened: ${tabs.short.join(', ') || 'none'}; narrowest ${tabs.least} px`);
-		assert.deepEqual([tabs.names, tabs.shown], [['Code', 'Terminal', 'Machine', 'Blender', 'Notes'], 'Code']);
+		assert.deepEqual([tabs.names, tabs.shown], [['Code', 'Terminal', 'Machine', 'GitHub', 'Blender', 'Notes'], 'Code']);
 		assert.deepEqual([tabs.scrolls, tabs.free >= 4], [false, true], `${at}: ${tabs.free} px between the last tab and the edge of the pane`);
 		if (narrow) assert.ok(!tabs.short.includes('Code') && tabs.least >= 30, `${at}: shortened ${tabs.short}, narrowest ${tabs.least} px`);
 		else assert.deepEqual(tabs.short, [], `${at}: every tab is whole`);
@@ -926,7 +926,7 @@ test('plugins: a tab with a handle, offered only for the documents it is for; a 
 	const tabs = () => W(() => [...document.querySelectorAll('#side-tabs button')].filter(b => !b.hidden).map(b => b.querySelector('.tab-title').textContent));
 	const after = id => W(id => { const p = document.getElementById('pane-' + id); return getComputedStyle(p, '::after').content; }, id);
 	const clickTab = name => W(name => [...document.querySelectorAll('#side-tabs button')].find(b => b.querySelector('.tab-title').textContent === name).getBoundingClientRect().toJSON(), name).then(q => r.page.mouse.click(q.x + q.width / 2, q.y + q.height / 2));
-	assert.deepEqual(await tabs(), ['Code', 'Terminal', 'Machine', 'Blender', 'Notes'], 'Runbook is offered beside runbooks only (when)');
+	assert.deepEqual(await tabs(), ['Code', 'Terminal', 'Machine', 'GitHub', 'Blender', 'Notes'], 'Runbook is offered beside runbooks only (when); GitHub beside a document whose repository is on GitHub');
 	assert.equal(await W(() => document.documentElement.dataset.plugin), 'Checkout redesign: product requirements', 'the hook ran as far as the line that threw');
 	assert.ok(r.console.some(t => /plugin flaky\.js: onDoc failed: onDoc blew up/.test(t)), 'the console names the plugin and the hook');
 	const loads = r.console.filter(t => /plugin flaky\.js: onDoc failed/.test(t)).length, said = r.console.filter(t => /plugin flaky\.js: onFocus failed/.test(t)).length;
