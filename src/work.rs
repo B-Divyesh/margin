@@ -85,39 +85,13 @@ pub fn path_refs(text: &str) -> Vec<(String, u32)> {
     out
 }
 
-fn git_root(start: &Path) -> Option<PathBuf> {
-    let mut d = Some(start);
-    for _ in 0..10 { let p = d?; if p.join(".git").exists() { return Some(p.to_path_buf()); } d = p.parent(); }
-    None
-}
-/// repos_under() - @dir if it is a repository, else the repositories directly inside it.
-fn repos_under(dir: &Path) -> Vec<PathBuf> {
-    if dir.join(".git").exists() { return vec![dir.to_path_buf()]; }
-    let Ok(rd) = fs::read_dir(dir) else { return vec![] };
-    rd.flatten().take(300).map(|e| e.path()).filter(|p| p.join(".git").exists()).collect()
-}
-/// remote_of() - "owner/name" of the origin remote, read from .git/config.
+/// remote_of() - "owner/name" of the repository's forge remote: origin, else the first that names a
+/// forge. Read from the config of the common git directory, so a linked worktree has its main's.
 fn remote_of(root: &Path) -> String {
-    let cfg = fs::read_to_string(root.join(".git/config")).unwrap_or_default();
-    let mut in_origin = false;
-    for l in cfg.lines() {
-        let l = l.trim();
-        if l.starts_with('[') { in_origin = l.starts_with("[remote \"origin\""); continue; }
-        if in_origin { if let Some(url) = l.strip_prefix("url").map(|r| r.trim_start_matches([' ', '='])) {
-            let tail = url.rsplit_once("github.com").map(|(_, t)| t).unwrap_or(url).trim_start_matches([':', '/']).trim_end_matches('/').trim_end_matches(".git");
-            let mut parts = tail.rsplit('/');
-            let (name, owner) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
-            return if owner.is_empty() { name.to_string() } else { format!("{owner}/{name}") };
-        } }
-    }
-    String::new()
+    crate::connections::git_dirs(root).and_then(|(_, c)| crate::connections::forge_remotes(&c).into_iter().next()).map(|(_, k)| k.slug()).unwrap_or_default()
 }
-fn head_of(root: &Path) -> (String, String) {
-    let head = fs::read_to_string(root.join(".git/HEAD")).unwrap_or_default();
-    let Some(r) = head.trim().strip_prefix("ref: ") else { return (String::new(), head.trim().chars().take(12).collect()) };
-    let commit = fs::read_to_string(root.join(".git").join(r)).unwrap_or_default();
-    (r.rsplit('/').next().unwrap_or("").to_string(), commit.trim().chars().take(12).collect())
-}
+/// head_of() - branch and commit of the checkout: loose ref, packed-refs, or reftable (connections::head()).
+fn head_of(root: &Path) -> (String, String) { crate::connections::head(root) }
 
 const KINDS: &[(&str, &[(&str, f64)])] = &[
     ("spec", &[("requirements", 3.0), ("acceptance criteria", 4.0), ("user story", 3.0), ("user stories", 3.0), ("non-goals", 4.0), ("out of scope", 3.0), ("milestone", 2.0), ("stakeholder", 2.0), ("prd", 3.0), ("success metric", 3.0), ("deliverable", 2.0), ("design doc", 3.0), ("proposal", 1.5), ("open questions", 2.5), (" must ", 0.4), (" shall ", 1.0), ("implementation notes", 2.5), ("owner:", 2.0), ("status: draft", 3.0)]),
@@ -132,11 +106,10 @@ const KINDS: &[(&str, &[(&str, f64)])] = &[
 /// file name. A kind is stated only with a score of 6 or more that is at least 1.5 times the
 /// runner-up; otherwise the kind is "other" and nothing is assumed. A later reading by Claude
 /// (see map()) replaces this guess.
-/// Project: every candidate repository gets points; the best with 3 or more wins.
-///   +5  the document lies inside the repository
-///   +2  per file path named in the text that exists there (at most 10 files)
-///   +6  the text holds a github.com URL of its origin remote
-///   +2  the text names the repository directory
+/// Project: every candidate repository gets points; the best with 3 or more wins. The candidates
+/// and their points come from connections::resolve() (README 7.11.1): the document lies inside
+/// the repository (+5), a file path the text names exists there (+2 each, at most 10), the text
+/// links to it (+6), names its directory (+2), its header names it (+20), and more.
 /// A folder that is no repository is a candidate too when it is the document's directory or one
 /// of the two above it (never the home directory): the lesson files beside a course document.
 /// It scores by the files named and needs two code files, or one named three times; see
@@ -162,12 +135,9 @@ pub fn analyse_with(doc: &Doc, fix: &Value) -> Space {
     let kind = kind_fix.unwrap_or(kind);
 
     let refs = path_refs(&text);
-    let mut cands: Vec<PathBuf> = Vec::new();
-    let inside_repo = git_root(&doc.dir);
-    if let Some(r) = &inside_repo { cands.push(r.clone()); }
-    if let Some(roots) = config()["projectRoots"].as_array() { for r in roots.iter().filter_map(Value::as_str) { cands.extend(repos_under(&expand(r))); } }
-    if let Some(parent) = doc.dir.parent() { cands.extend(repos_under(&doc.dir)); cands.extend(repos_under(parent)); }
-    cands.sort(); cands.dedup();
+    // Repositories (and a directory the document's header names): found and scored by the resolver.
+    let res = crate::connections::resolve(doc, &refs, &low, kind);
+    let mut cands: Vec<PathBuf> = res.cands.iter().filter_map(|c| c.root.clone()).collect();
     let repos = cands.len();
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let mut up = Some(doc.dir.as_path());
@@ -181,15 +151,15 @@ pub fn analyse_with(doc: &Doc, fix: &Value) -> Space {
     let mut seen: Vec<Value> = Vec::new();          // every candidate that scored: the reader may pick another one
     for (i, root) in cands.into_iter().enumerate() {
         let folder = i >= repos;
-        let (mut pts, mut why, mut found) = (0.0, Vec::new(), Vec::new());
-        if inside_repo.as_deref() == Some(&root) { pts += 5.0; why.push("the document is inside this repository".to_string()); }
-        for (p, line) in &refs { if found.len() < 10 && root.join(p).is_file() { found.push(json!({ "path": p, "line": line })); } }
-        if folder { match crate::coach::folder_points(&root, &doc.dir, &refs, &text, &mut found) { Some((extra, reasons)) => { pts += extra; why.extend(reasons); } None => continue } }
-        if !found.is_empty() { pts += 2.0 * found.len() as f64; why.push(format!("{} file path{} named in the text exist{} {}", found.len(), if found.len() == 1 { "" } else { "s" }, if found.len() == 1 { "s" } else { "" }, if folder { "in this folder" } else { "here" })); }
-        let remote = remote_of(&root);
-        if remote.contains('/') && low.contains(&format!("github.com/{}", remote.to_lowercase())) { pts += 6.0; why.push(format!("the text links to github.com/{remote}")); }
-        let dir_name = root.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-        if dir_name.len() >= 4 && low.split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_').any(|w| w == dir_name) { pts += 2.0; why.push(format!("the text names \"{dir_name}\"")); }
+        let (mut pts, mut why, mut found): (f64, Vec<String>, Vec<Value>) = (0.0, Vec::new(), Vec::new());
+        if let Some(c) = res.local(&root).filter(|_| !folder) { pts = c.score; why = c.why.clone(); found = c.found.clone(); }
+        else {
+            for (p, line) in &refs { if found.len() < 10 && root.join(p).is_file() { found.push(json!({ "path": p, "line": line })); } }
+            match crate::coach::folder_points(&root, &doc.dir, &refs, &text, &mut found) { Some((extra, reasons)) => { pts += extra; why.extend(reasons); } None => continue }
+            if !found.is_empty() { pts += 2.0 * found.len() as f64; why.push(format!("{} file path{} named in the text exist{} in this folder", found.len(), if found.len() == 1 { "" } else { "s" }, if found.len() == 1 { "s" } else { "" })); }
+            let dir_name = root.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+            if dir_name.len() >= 4 && low.split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_').any(|w| w == dir_name) { pts += 2.0; why.push(format!("the text names \"{dir_name}\"")); }
+        }
         if pts > 0.0 && seen.len() < 8 { seen.push(json!({ "root": root, "name": root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), "score": pts })); }
         if (pts >= 3.0 || folder) && best.as_ref().is_none_or(|b| pts > b.0) { best = Some((pts, root, why, found)); }
     }
@@ -229,7 +199,8 @@ pub fn analyse_with(doc: &Doc, fix: &Value) -> Space {
             let show = if lang == "rust" { format!("rustc {SCRATCH}{file} && run") } else { format!("{run} {SCRATCH}{file}") };
             let analysis = json!({ "kind": kind, "kindBy": kind_by, "confidence": confidence, "scores": score_list, "mode": "project", "reasons": reasons, "score": pts, "refs": found, "candidates": seen,
                 "lang": lang, "scratch": format!("{SCRATCH}{file}"), "commands": [{ "label": "run the scratch file", "cmd": cmd, "show": show, "scratch": true }],
-                "project": { "name": root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), "root": root, "remote": remote_of(&root), "branch": branch, "head": head, "git": root.join(".git").exists() } });
+                "project": { "name": root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), "root": root, "remote": remote_of(&root), "branch": branch, "head": head, "git": root.join(".git").exists(),
+                    "keys": crate::connections::git_dirs(&root).map(|(_, c)| crate::connections::forge_remotes(&c).into_iter().map(|(n, k)| json!({ "remote": n, "key": k.id() })).collect::<Vec<_>>()).unwrap_or_default() } });
             Space { kind: Mutex::new(kind.into()), mode: "project".into(), root, analysis, term: Mutex::new(None), mapping: AtomicBool::new(false) }
         }
         None => {
@@ -656,6 +627,8 @@ impl Work {
         self.spaces.lock().unwrap().entry(doc.id.clone()).or_insert(s).clone()
     }
     fn known(&self, id: &str) -> Option<Arc<Space>> { self.spaces.lock().unwrap().get(id).cloned() }
+    /// forget() - drop a document's workspace, closing its terminal: the next use analyses it again.
+    pub fn forget(&self, id: &str) { if let Some(old) = self.spaces.lock().unwrap().remove(id) { if let Some(t) = old.term.lock().unwrap().take() { t.close(); } } }
     /// index() - the project's index, brought up to date when it is more than 3 seconds old.
     fn index(&self, root: &Path) -> Arc<Index> {
         let old = self.indexes.lock().unwrap().get(root).cloned();
@@ -818,14 +791,17 @@ pub fn route(ctx: &Arc<Ctx>, req: &Request, segs: &[&str]) -> Option<Result<Resp
                 if let Some(p) = q.get("project") { match p.as_str() {
                     Some("none") => fix["project"] = json!("none"),
                     // only a project Margin itself found for this document, or a directory under a configured root
-                    Some(p) if s.analysis["candidates"].as_array().is_some_and(|c| c.iter().any(|c| c["root"] == p)) || config()["projectRoots"].as_array().is_some_and(|r| r.iter().filter_map(Value::as_str).any(|r| inside(&expand(r), Path::new(p)))) => fix["project"] = json!(p),
+                    Some(p) if s.analysis["candidates"].as_array().is_some_and(|c| c.iter().any(|c| c["root"] == p)) || config()["projectRoots"].as_array().is_some_and(|r| r.iter().filter_map(Value::as_str).any(|r| inside(&expand(r), Path::new(p))))
+                        || crate::connections::latest(&doc.id).is_some_and(|res| res.local(Path::new(p)).is_some()) || crate::connections::may_root(Path::new(p)) => { fix["project"] = json!(p); crate::connections::remember(&doc.dir, Path::new(p), "reader"); }
                     None if p.is_null() => { fix.as_object_mut().unwrap().remove("project"); }
                     _ => return fail(400, "project must be one of the candidates, a directory under projectRoots, or \"none\""),
                 } }
                 write_atomic(&file, fix.to_string().as_bytes()).map_err(|e| Response::error(500, &e.to_string()))?;
                 // The workspace is analysed again; its shell belonged to the old directory.
-                if let Some(old) = ctx.work.spaces.lock().unwrap().remove(&doc.id) { if let Some(t) = old.term.lock().unwrap().take() { t.close(); } }
-                ok(ctx.work.summary(ctx, &doc))
+                ctx.work.forget(&doc.id);
+                let w = ctx.work.summary(ctx, &doc);
+                crate::connections::publish(&doc, (w["mode"] == "project").then(|| Path::new(w["project"]["root"].as_str().unwrap_or(""))), if fix.get("project").is_some() { "reader" } else { "guess" });
+                ok(w)
             }
             ("GET", ["work", "tree"]) => {
                 let name = scratch();

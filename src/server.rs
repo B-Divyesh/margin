@@ -149,7 +149,7 @@ impl Ctx {
         let mut sessions = self.sessions.lock().unwrap();
         let old = sessions.get(&doc.id).cloned();
         let cfg = SessionCfg {
-            add_dirs: { let mut v = vec![doc.dir.clone(), store::doc_dir(&doc.id)]; let w = crate::work::scratch_dir(&doc.id); if w.is_dir() { v.push(w); } v.retain(|d| *d != cwd); v.dedup(); v },
+            add_dirs: { let mut v = vec![doc.dir.clone(), store::doc_dir(&doc.id)]; let w = crate::work::scratch_dir(&doc.id); if w.is_dir() { v.push(w); } v.extend(crate::connections::extra_dirs(&doc.id, &cwd)); v.retain(|d| *d != cwd); v.dedup(); v },
             system_prompt: prompt::SYSTEM_PROMPT.to_string(),
             model: model.map(String::from).or_else(|| old.as_ref().map(|s| s.cfg.model.clone())).unwrap_or_default(),
             effort: effort.map(String::from).or_else(|| old.as_ref().map(|s| s.cfg.effort.clone())).unwrap_or_default(),
@@ -387,6 +387,10 @@ fn route(ctx: &Arc<Ctx>, req: Request) -> Result<Response, Response> {
             }
             let mut d = doc.to_json();
             d["work"] = ctx.work.summary(ctx, &doc);
+            // the codebases of the document (connections.rs): the chip in the bar, the GitHub tab, the clone offer
+            let root = (d["work"]["mode"] == "project").then(|| PathBuf::from(d["work"]["project"]["root"].as_str().unwrap_or("")));
+            crate::connections::publish(&doc, root.as_deref(), "guess");
+            d["connections"] = crate::connections::summary(&doc, root.as_deref());
             Response::json(200, &json!({ "doc": d, "edits": edits }))
         }
         // The document page and its own assets (images, stylesheets beside it).
@@ -453,7 +457,7 @@ fn route(ctx: &Arc<Ctx>, req: Request) -> Result<Response, Response> {
         (_, ["api", "gaze", "rec", rest @ ..]) => crate::gazerec::handle(&req, rest),
         ("GET", ["plugins", ..]) => match work::route(ctx, &req, &segs) { Some(r) => r?, None => fail(404, "no such route") },
         ("GET", _) if !req.path.starts_with("/api/") => static_file(ctx, &req),
-        _ => match work::route(ctx, &req, &segs) { Some(r) => r?, None => fail(404, "no such route") },
+        _ => match crate::connections::route(ctx, &req, &segs).or_else(|| work::route(ctx, &req, &segs)) { Some(r) => r?, None => fail(404, "no such route") },
     })
 }
 

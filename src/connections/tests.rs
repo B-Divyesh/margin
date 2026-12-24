@@ -1,0 +1,254 @@
+//! Tests of the resolver: remote forms, links in text, git read from its files (worktrees,
+//! packed refs, reftable), and whole documents against temporary repositories.
+use super::*;
+use std::process::Command;
+
+/// git() - run git in @dir; the test fails if it does.
+fn git(dir: &Path, args: &[&str]) {
+    let o = Command::new("git").arg("-C").arg(dir).args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "init.defaultBranch=main", "-c", "commit.gpgsign=false"]).args(args).output().unwrap();
+    assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+}
+/// repo() - a repository at @dir with @files (path, text), one commit, and @remotes (name, url).
+fn repo(dir: &Path, files: &[(&str, &str)], remotes: &[(&str, &str)]) {
+    mkdirs(dir);
+    git(dir, &["init", "-q"]);
+    for (f, t) in files { let p = dir.join(f); mkdirs(p.parent().unwrap()); fs::write(p, t).unwrap(); }
+    git(dir, &["add", "-A"]); git(dir, &["commit", "-q", "-m", "first", "--allow-empty"]);
+    for (n, u) in remotes { git(dir, &["remote", "add", n, u]); }
+}
+fn tmp(name: &str) -> PathBuf { let d = std::env::temp_dir().join(format!("margin-conn-{name}-{}", random_hex(5))); mkdirs(&d); fs::canonicalize(&d).unwrap() }
+fn doc_at(path: &Path, text: &str) -> Doc {
+    mkdirs(path.parent().unwrap()); fs::write(path, text).unwrap();
+    let name = path.file_name().unwrap().to_string_lossy().into_owned();
+    Doc { id: short_id(&path.to_string_lossy()), path: path.to_path_buf(), dir: path.parent().unwrap().to_path_buf(), kind: if name.ends_with(".html") { "html" } else { "md" }, title: name.clone(), name }
+}
+fn run(doc: &Doc, roots: &[(PathBuf, u32)]) -> Arc<Resolution> {
+    let text = store::doc_text(doc, 300_000);
+    resolve_in(doc, &crate::work::path_refs(&text), &text.to_lowercase(), "spec", roots)
+}
+fn names(r: &Resolution) -> Vec<String> { r.cands.iter().map(|c| format!("{} {}", c.root.as_ref().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).unwrap_or_else(|| format!("remote:{}", c.key.as_ref().unwrap().slug())), c.score)).collect() }
+
+#[test]
+fn remote_forms() {
+    let k = |u| parse_remote(u).map(|k| k.id());
+    assert_eq!(k("https://github.com/Acme/Shop.git"), Some("github.com/acme/shop".into()));
+    assert_eq!(k("git@github.com:acme/shop.git"), Some("github.com/acme/shop".into()));
+    assert_eq!(k("ssh://git@github.com:22/acme/shop"), Some("github.com/acme/shop".into()));
+    assert_eq!(k("https://www.github.com/acme/shop/"), Some("github.com/acme/shop".into()));
+    assert_eq!(k("https://git.sr.ht/~sir/repo"), Some("git.sr.ht/sir/repo".into()));
+    assert_eq!(k("https://gitlab.com/group/proj.git"), Some("gitlab.com/group/proj".into()));
+    assert_eq!(k("https://gist.github.com/someone/0123abcd"), Some("gist.github.com/gist/0123abcd".into()));
+    assert_eq!(k("https://gist.github.com/0123abcd.git"), Some("gist.github.com/gist/0123abcd".into()));
+    assert_eq!(k("/var/cache/repo"), None, "a local path is no forge");
+    assert_eq!(k("../other"), None);
+    assert_eq!(k("https://github.com/acme"), None, "an owner is not a repository");
+}
+
+#[test]
+fn links_in_text() {
+    let s = signals("See https://github.com/acme/shop/blob/main/shop/cart.py#L3-L9 and github.com/acme/shop/issues/12, \
+                     https://github.com/acme/shop/pull/7, not https://github.com/orgs/acme, not api.github.com/repos/x/y, \
+                     raw: https://raw.githubusercontent.com/acme/lib/v2/src/a.rs, gist https://gist.github.com/someone/abc123.\n\
+                     ```sh\ngit clone https://codeberg.org/x/y\ngh repo clone acme/tool\n```\n<a href=\"https://gitlab.com/g/p/-/blob/dev/a/b.go#L4\">x</a>\n");
+    let repos: Vec<String> = s.repos.iter().map(|(k, n)| format!("{} {n}", k.id())).collect();
+    assert!(repos.contains(&"github.com/acme/shop 3".to_string()), "{repos:?}");
+    for want in ["github.com/acme/lib 1", "gist.github.com/gist/abc123 1", "gitlab.com/g/p 1", "codeberg.org/x/y 1"] { assert!(repos.contains(&want.to_string()), "{want} in {repos:?}"); }
+    assert!(!repos.iter().any(|r| r.contains("orgs") || r.contains("repos/x")), "{repos:?}");
+    assert_eq!(s.deep[0]["path"], "shop/cart.py"); assert_eq!(s.deep[0]["ref"], "main"); assert_eq!(s.deep[0]["start"], 3); assert_eq!(s.deep[0]["end"], 9);
+    assert!(s.deep.iter().any(|d| d["path"] == "src/a.rs" && d["key"] == "github.com/acme/lib" && d["ref"] == "v2"), "raw address: {:?}", s.deep);
+    assert!(s.deep.iter().any(|d| d["path"] == "a/b.go" && d["key"] == "gitlab.com/g/p" && d["start"] == 4), "GitLab /-/blob/: {:?}", s.deep);
+    let items: Vec<String> = s.items.iter().map(|i| format!("{} {}", i["kind"].as_str().unwrap(), i["number"])).collect();
+    assert_eq!(items, vec!["issue 12", "pr 7"]);
+    let clones: Vec<String> = s.clones.iter().map(RemoteKey::id).collect();
+    assert_eq!(clones, vec!["codeberg.org/x/y", "github.com/acme/tool"]);
+    assert!(s.hosts.contains(&"github.com".to_string()) && s.hosts.contains(&"gist.github.com".to_string()));
+}
+
+#[test]
+fn front_matter_meta_and_titles() {
+    let s = signals("---\ntitle: T\nrepo: acme/shop\ncodebase: ../code\n---\n```python title=\"shop/cart.py\"\nx\n```\n```rust\n// src/main.rs\nfn main(){}\n```\n");
+    assert_eq!(s.front, vec![("repo".to_string(), "acme/shop".to_string()), ("codebase".to_string(), "../code".to_string())]);
+    assert_eq!(s.titled, vec!["shop/cart.py".to_string(), "src/main.rs".to_string()]);
+    let h = signals("<html><head><meta name=\"codebase\" content=\"https://github.com/Acme/Web\"><link rel=\"vcs-git\" href=\"https://codeberg.org/a/b.git\" title=\"x\"></head></html>");
+    assert_eq!(h.front, vec![("codebase".to_string(), "https://github.com/Acme/Web".to_string()), ("repository".to_string(), "https://codeberg.org/a/b.git".to_string())]);
+}
+
+#[test]
+fn git_is_read_from_its_files() {
+    let d = tmp("git");
+    let main = d.join("shop");
+    repo(&main, &[("a.py", "x = 1\n")], &[("origin", "git@github.com:acme/shop.git"), ("upstream", "https://github.com/upstream-org/shop")]);
+    let (branch, sha) = head(&main);
+    assert_eq!(branch, "main"); assert_eq!(sha.len(), 12);
+    // every remote, origin first
+    let (_, common) = git_dirs(&main).unwrap();
+    let r: Vec<String> = forge_remotes(&common).iter().map(|(n, k)| format!("{n}={}", k.id())).collect();
+    assert_eq!(r, vec!["origin=github.com/acme/shop", "upstream=github.com/upstream-org/shop"]);
+    // a linked worktree: .git is a file; config and refs are its main's
+    let wt = d.join("shop-feature");
+    git(&main, &["worktree", "add", "-q", "-b", "feature", wt.to_str().unwrap()]);
+    assert!(wt.join(".git").is_file());
+    let (gd, c2) = git_dirs(&wt).unwrap();
+    assert_ne!(gd, c2); assert_eq!(fs::canonicalize(&c2).unwrap(), fs::canonicalize(&common).unwrap());
+    assert_eq!(head(&wt), ("feature".to_string(), sha.clone()), "the worktree's own HEAD, its branch's commit");
+    assert_eq!(worktrees(&common).iter().map(|p| fs::canonicalize(p).unwrap()).collect::<Vec<_>>(), vec![fs::canonicalize(&wt).unwrap()]);
+    // packed refs only: the loose file is gone
+    git(&main, &["pack-refs", "--all"]);
+    assert!(!common.join("refs/heads/main").exists());
+    assert_eq!(head(&main), ("main".to_string(), sha.clone()), "read from packed-refs");
+    assert_eq!(head(&wt).1, sha, "a worktree's branch from packed-refs");
+    // detached
+    git(&main, &["checkout", "-q", "--detach"]);
+    assert_eq!(head(&main), (String::new(), sha.clone()));
+    // reftable: neither loose refs nor packed-refs; asked through git rev-parse
+    let rt = d.join("rt");
+    mkdirs(&rt);
+    let o = Command::new("git").arg("-C").arg(&rt).args(["init", "-q", "--ref-format=reftable", "-b", "trunk"]).output().unwrap();
+    if o.status.success() {
+        assert_eq!(head(&rt), ("trunk".to_string(), String::new()), "unborn branch in a reftable repository");
+        fs::write(rt.join("f"), "x").unwrap(); git(&rt, &["add", "f"]); git(&rt, &["commit", "-q", "-m", "x"]);
+        let (b, s) = head(&rt);
+        assert_eq!((b.as_str(), s.len()), ("trunk", 12));
+    } else { eprintln!("this git cannot make a reftable repository; skipped"); }
+    fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn a_document_inside_a_repository() {
+    let d = tmp("inside");
+    repo(&d.join("shop"), &[("shop/cart.py", "def cart_total(): pass\n"), ("shop/address.py", "x")], &[("origin", "https://github.com/acme/shop.git")]);
+    let doc = doc_at(&d.join("shop/docs/prd.md"), "# Checkout\n\nThe total is cart_total() in shop/cart.py; validation in shop/address.py.\n");
+    let r = run(&doc, &[]);
+    assert_eq!(names(&r), vec!["shop 11"], "inside 5 + two named files 4 + the directory named 2");
+    assert_eq!(r.cands[0].why, vec!["the document is inside this repository", "2 file paths named in the text exist here", "the text names \"shop\""]);
+    fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn a_linked_repository_with_a_local_checkout_is_found_by_its_remote() {
+    let d = tmp("linked");
+    let roots = d.join("code");
+    repo(&roots.join("acme-shop"), &[("shop/cart.py", "def cart_total():\n    return 1\n\n\n")], &[("origin", "git@github.com:Acme/Shop.git")]);
+    repo(&roots.join("forks/shop-fork"), &[("x.py", "")], &[("origin", "https://github.com/me/shop"), ("upstream", "https://github.com/acme/shop")]);
+    repo(&roots.join("other"), &[("y.py", "")], &[("origin", "https://github.com/acme/other")]);
+    let doc = doc_at(&d.join("notes/spec.md"), "# Plan\n\nThe cart lives in https://github.com/acme/shop/blob/main/shop/cart.py#L1-L2 and see github.com/acme/shop/issues/4.\n\nAlso https://github.com/BurntSushi/ripgrep is used.\n");
+    let r = run(&doc, &[(roots.clone(), 3)]);
+    let n = names(&r);
+    assert_eq!(n[0], "acme-shop 10", "linked 6 (two links), deep link file exists 3, branch main checked out 1: {n:?}");
+    assert!(n.contains(&"remote:burntsushi/ripgrep 6".to_string()), "a linked repository that is not here is a remote candidate: {n:?}");
+    assert!(n.contains(&"shop-fork 3".to_string()), "a fork whose upstream is linked: half the points: {n:?}");
+    assert!(!n.iter().any(|x| x.starts_with("other")), "a repository the text does not name is no candidate");
+    assert_eq!(r.cands[0].found[0], json!({ "path": "shop/cart.py", "line": 1, "end": 2, "linked": true }), "the linked lines open first");
+    assert_eq!(r.items.len(), 1);
+    // the clone offer: destination and command
+    let k = r.cands.iter().find(|c| c.root.is_none()).unwrap().key.clone().unwrap();
+    assert_eq!(clone_dest(&k), clone_dir().join("ripgrep"));
+    let cmd = clone_command(&k, Path::new("/x/ripgrep"), false);
+    assert_eq!(cmd, vec!["git", "clone", "--filter=blob:none", "--progress", "https://github.com/burntsushi/ripgrep.git", "/x/ripgrep"]);
+    fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn worktrees_front_matter_and_history() {
+    let d = tmp("wt");
+    let roots = d.join("src");
+    let main = roots.join("shop");
+    repo(&main, &[("a.py", "")], &[("origin", "https://github.com/acme/shop")]);
+    let wt = d.join("elsewhere/shop-feature");
+    mkdirs(wt.parent().unwrap());
+    git(&main, &["worktree", "add", "-q", "-b", "feature", wt.to_str().unwrap()]);
+    // the worktree lies outside every root: found through its main repository
+    let doc = doc_at(&d.join("notes/f.md"), "# Feature\n\nhttps://github.com/acme/shop/blob/feature/a.py#L1\n");
+    let r = run(&doc, &[(roots.clone(), 3)]);
+    let n = names(&r);
+    assert!(n[0].starts_with("shop-feature "), "the checkout whose branch the link points at comes first: {n:?}");
+    assert!(n.iter().any(|x| x.starts_with("shop ")), "{n:?}");
+    // front matter names a directory: the author said so
+    let doc = doc_at(&d.join("notes/g.md"), &format!("---\ncodebase: {}\n---\n# G\n", main.display()));
+    let r = run(&doc, &[(roots.clone(), 3)]);
+    assert_eq!(names(&r)[0], "shop 22", "header 20, and the path in it names the directory 2");
+    // front matter names a repository by owner/name
+    let doc = doc_at(&d.join("notes/h.md"), "---\nrepo: acme/shop\n---\n# H\n");
+    let r = run(&doc, &[(roots.clone(), 3)]);
+    assert_eq!(names(&r)[..2], ["shop 22".to_string(), "shop-feature 20".to_string()], "header 20 for both checkouts; the directory named: the main one");
+    // history: chosen before for this directory
+    let doc = doc_at(&d.join("notes/i.md"), "# I\n\nMentions shop once.\n");
+    let before = run(&doc, &[(roots.clone(), 3)]);
+    assert_eq!(names(&before), vec!["shop 2"], "the directory named once: under the threshold of 3");
+    remember(&doc.dir, &main, "reader");
+    let doc2 = doc_at(&d.join("notes/j.md"), "# J\n\nThe shop module again; a.py.\n");
+    let after = run(&doc2, &[(roots.clone(), 3)]);
+    assert!(names(&after).iter().any(|x| x.starts_with("shop ") && x.ends_with(" 8")), "named file 2 + name 2 + history 4: {:?}", names(&after));
+    fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn a_meta_tag_names_the_codebase_of_an_html_document() {
+    let d = tmp("meta");
+    repo(&d.join("roots/web"), &[("index.js", "")], &[("origin", "https://github.com/acme/web")]);
+    let doc = doc_at(&d.join("docs/page.html"), "<html><head><meta name=\"codebase\" content=\"https://github.com/acme/web\"><title>x</title></head><body><p>Hello</p></body></html>");
+    let r = run(&doc, &[(d.join("roots"), 2)]);
+    assert_eq!(names(&r), vec!["web 20"]);
+    let doc = doc_at(&d.join("docs/page2.html"), "<html><head><link rel=\"vcs-git\" href=\"https://codeberg.org/a/b.git\"></head><body><p>x</p></body></html>");
+    let r = run(&doc, &[(d.join("roots"), 2)]);
+    assert_eq!(names(&r), vec!["remote:a/b 20"], "not here: offered for cloning");
+    fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn clone_destination_avoids_another_repository() {
+    let base = clone_dir();
+    let k = parse_remote("https://github.com/acme/widget").unwrap();
+    assert_eq!(clone_dest(&k), base.join("widget"));
+    repo(&base.join("widget"), &[], &[("origin", "https://github.com/someone-else/widget")]);
+    assert_eq!(clone_dest(&k), base.join("acme/widget"), "the name is taken by another repository");
+    let _ = fs::remove_dir_all(base.join("widget"));
+}
+
+#[test]
+fn the_index_follows_the_disk() {
+    let d = tmp("index");
+    let roots = vec![(d.clone(), 2u32)];
+    for i in 0..30 { repo(&d.join(format!("g{}/r{i}", i % 3)), &[], &[("origin", &format!("https://github.com/o/r{i}"))]); }
+    let a = index(&roots);
+    assert_eq!(a.repos.len(), 30);
+    let b = index(&roots);
+    assert!(Arc::ptr_eq(&a, &b), "nothing changed: the same index");
+    repo(&d.join("g1/new"), &[], &[]);
+    let c = index(&roots);
+    assert_eq!(c.repos.len(), 31, "a repository added under a root is seen at once");
+    git(&d.join("g0/r0"), &["remote", "add", "extra", "https://github.com/o/extra"]);
+    let e = index(&roots);
+    assert!(!Arc::ptr_eq(&c, &e), "a changed config rebuilds the index");
+    // timing: a document that names nothing, 31 repositories under the root
+    let doc = doc_at(&d.join("g2/doc.md"), "# Notes\n\nNothing about code at all.\n");
+    let _ = run(&doc, &roots);
+    let t: Vec<u64> = (0..5).map(|_| run(&doc, &roots).micros).collect();
+    let best = *t.iter().min().unwrap();
+    eprintln!("resolve with 31 repositories under the root: {t:?} us");
+    assert!(best < 10_000, "within the 10 ms budget: {t:?} us");
+    fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn mcp_list_is_parsed_without_addresses() {
+    let out = "Checking MCP server health…\n\nclaude.ai Claude Docs: https://example.invalid/mcp?key=secret - ✔ Connected\nplugin:finance:snowflake:  (HTTP) - - Not configured\nplugin:finance:google calendar:  (HTTP) - - Not configured\nplugin:miro:miro: https://example.invalid/x (HTTP) - ! Needs authentication\nposthog: https://example.invalid/mcp (HTTP) - ✔ Connected\nlocal-tool: npx -y some-server --flag - x - ✗ Failed to connect\n";
+    let v = mcp::parse_list(out);
+    let got: Vec<String> = v.iter().map(|s| format!("{}|{}|{}|{}|{}", s["name"].as_str().unwrap(), s["kind"].as_str().unwrap(), s["transport"].as_str().unwrap(), s["status"].as_str().unwrap(), s["ok"])).collect();
+    assert_eq!(got, vec![
+        "claude.ai Claude Docs|claude.ai|http|Connected|true",
+        "plugin:finance:snowflake|plugin|http|Not configured|false",
+        "plugin:finance:google calendar|plugin|http|Not configured|false",
+        "plugin:miro:miro|plugin|http|Needs authentication|false",
+        "posthog|mcp|http|Connected|true",
+        "local-tool|mcp|stdio|Failed to connect|false",
+    ]);
+    assert!(!serde_json::to_string(&v).unwrap().contains("secret") && !serde_json::to_string(&v).unwrap().contains("example.invalid"), "no address is kept");
+}
+
+#[test]
+fn clone_progress_lines() {
+    assert_eq!(progress_of("Receiving objects:  45% (1076/2391), 1.20 MiB | 2.3 MiB/s"), Some(("Receiving objects".into(), 45)));
+    assert_eq!(progress_of("remote: Counting objects: 100% (12/12), done."), Some(("Counting objects".into(), 100)));
+    assert_eq!(progress_of("Cloning into '/x/y'..."), None);
+}
