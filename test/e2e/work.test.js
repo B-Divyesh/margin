@@ -938,7 +938,7 @@ test('plugins: a tab with a handle, offered only for the documents it is for; a 
 	assert.deepEqual([await W(() => window.__margin.pane), await after('notes')], ['notes', '"No notes yet."']);
 	await shot('plugin-empty-1500');
 	await W(() => { const h = window.__notes; h.el.textContent = 'one note'; h.setTitle('Notes (1)'); });
-	assert.deepEqual([(await tabs())[4], await after('notes')], ['Notes (1)', 'none']);
+	assert.deepEqual([(await tabs())[5], await after('notes')], ['Notes (1)', 'none']);
 	assert.ok(parseFloat(await W(() => getComputedStyle(document.getElementById('pane-notes')).paddingLeft)) >= 8, 'a plugin pane gets padding without asking');
 	await tab(1);
 	await W(() => window.__notes.badge(3));
@@ -997,7 +997,7 @@ test('the chip says what the document was taken for; a click explains it and let
 	assert.deepEqual(JSON.parse(fs.readFileSync(fixFile, 'utf8')), { kind: 'ops' }, 'the correction is stored with the document');
 	assert.match(await W(() => document.getElementById('ws-chip').title), /^Why: you set the kind to ops; /);
 	assert.equal(await W(() => document.querySelector('.ws-pop').hidden), true);
-	assert.deepEqual(await tabs(), ['Code', 'Terminal', 'Machine', 'Runbook', 'Notes (1)'], 'the tab a plugin offers beside runbooks is there now, and the one it does not offer beside them is gone');
+	assert.deepEqual(await tabs(), ['Code', 'Terminal', 'Machine', 'GitHub', 'Runbook', 'Notes (1)'], 'the tab a plugin offers beside runbooks is there now, and the one it does not offer beside them is gone');
 	assert.equal((await (await server.api(`/api/doc/${id}/work`)).json()).kind, 'ops');
 	// the project: none of them
 	await r.page.click('#ws-chip');
@@ -1011,7 +1011,7 @@ test('the chip says what the document was taken for; a click explains it and let
 	await r.page.click('.ws-pop-reset');
 	await r.page.waitForFunction(() => document.getElementById('ws-chip').textContent === 'spec · shop-project', { timeout: 4000 });
 	assert.equal(fs.existsSync(fixFile) ? Object.keys(JSON.parse(fs.readFileSync(fixFile, 'utf8'))).length : 0, 0);
-	assert.deepEqual(await tabs(), ['Code', 'Terminal', 'Machine', 'Blender', 'Notes (1)']);
+	assert.deepEqual(await tabs(), ['Code', 'Terminal', 'Machine', 'GitHub', 'Blender', 'Notes (1)']);
 	// the same popover from the Machine tab; a click elsewhere closes it
 	await tab(3);
 	await r.page.click('.sys-doc button');

@@ -56,6 +56,7 @@ pub fn token() -> Result<(String, &'static str), String> {
         Tok::Missing(why, at) if at.elapsed() < Duration::from_secs(60) => return Err(why.clone()),
         _ => {}
     }
+    if let Some(e) = offline_in_tests() { return Err(e); }
     let got = ["GH_TOKEN", "GITHUB_TOKEN"].iter().find_map(|v| std::env::var(v).ok().filter(|s| s.len() >= 20)).map(|s| (s, "env")).map(Ok).unwrap_or_else(|| gh_token().map(|s| (s, "gh")));
     *t = match &got { Ok((s, from)) => Tok::Have(s.clone(), from), Err(e) => Tok::Missing(e.clone(), Instant::now()) };
     got
@@ -74,6 +75,15 @@ pub fn redact_token(s: &str) -> String {
     let mut out = crate::work::redact(s, false);
     if let Tok::Have(t, _) = &*tok().lock().unwrap() { out = out.replace(t.as_str(), "[hidden]"); }
     out
+}
+
+/// offline_in_tests() - with the claude command replaced (MARGIN_CLAUDE_CMD: the tests' mock) and
+/// no API named (MARGIN_GITHUB_API), GitHub is not asked and no token is looked up: a test never
+/// reaches the network or the reader's own gh sign-in.
+fn offline_in_tests() -> Option<String> {
+    let mock = std::env::var("MARGIN_CLAUDE_CMD").is_ok_and(|c| !c.trim().is_empty());
+    let named = std::env::var("MARGIN_GITHUB_API").is_ok_and(|c| !c.trim().is_empty());
+    (mock && !named).then(|| "GitHub is not asked under the mock claude command unless MARGIN_GITHUB_API names a stand-in".to_string())
 }
 
 fn api_base() -> String {
@@ -95,6 +105,7 @@ struct Reply { status: u16, etag: Option<String>, body: Vec<u8> }
 
 /// call() - one request to the API. @auth: the token, or None for an unauthenticated request.
 fn call(method: &str, path: &str, body: Option<&str>, auth: Option<&str>, etag: Option<&str>, accept: &str) -> Result<Reply, String> {
+    if let Some(e) = offline_in_tests() { return Err(e); }
     let url = format!("{}{path}", api_base());
     let r = if method == "POST" {
         let mut b = agent().post(&url).header("Accept", accept).header("Content-Type", "application/json").header("X-GitHub-Api-Version", "2022-11-28");

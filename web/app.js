@@ -1022,9 +1022,9 @@ function toggleSide() {
 }
 // Before the listener above: the one case in which the button does not open or close.
 $('side-toggle').addEventListener('click', e => { if (stage.dataset.dock === 'one' && app.sideOpen && stage.dataset.front !== 'side') { e.stopImmediatePropagation(); front('side'); } }, true);
-/** stepPane() - [ and ]: the tab before or after the one shown; opens the Workspace if it is closed. */
+/** stepPane() - [ and ]: the tab before or after the one shown, among those offered for this document; opens the Workspace if it is closed. */
 function stepPane(d) {
-	const ids = [...panes.keys()]; if (!ids.length) return;
+	const ids = [...panes.values()].filter(p => !p.tab.hidden).map(p => p.id); if (!ids.length) return;
 	const i = ids.indexOf(app.pane);
 	app.showPane(app.sideOpen && i >= 0 ? ids[(i + d + ids.length) % ids.length] : ids[Math.max(0, i)]);
 	front('side');

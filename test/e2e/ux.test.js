@@ -662,7 +662,7 @@ test('the Workspace by keys: w opens it, [ and ] change its tab, Alt+Right and A
 	assert.equal(s.sideways, 0); assert.equal(s.orient, 'vertical'); assert.equal(s.now, 56);
 	assert.equal(await inDoc(), true, 'opening it by key leaves the keys in the document');
 	const tab = () => r.ev(() => document.querySelector('#side-tabs [aria-selected="true"]').dataset.id);
-	const tabs = await r.ev(() => [...document.querySelectorAll('#side-tabs [role=tab]')].map(t => t.dataset.id));
+	const tabs = await r.ev(() => [...document.querySelectorAll('#side-tabs [role=tab]:not([hidden])')].map(t => t.dataset.id));          // the tabs offered for this document
 	const t0 = await tab();
 	await r.page.keyboard.press('[');
 	assert.equal(await tab(), tabs.at(tabs.indexOf(t0) - 1), '[: the tab before (round the end)');
