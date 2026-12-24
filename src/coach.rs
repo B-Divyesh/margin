@@ -874,7 +874,7 @@ fn run(ctx: Arc<Ctx>, doc: Doc, turn: String, q: Value, kill: Kill, cfg: Cfg, us
     });
     let cwd = store::doc_dir(&doc.id);
     mkdirs(&cwd);
-    let reply = claude::once(&message, &OnceOpts { cwd: Some(cwd), system_prompt: prompt::COACH_PROMPT, model: &cfg.model, effort: "low", tools: "", timeout: cfg.timeout, env: &[("DISABLE_PROMPT_CACHING", "1")], kill: Some(&kill), ..Default::default() });
+    let reply = claude::once(&message, &OnceOpts { cwd: Some(cwd), system_prompt: prompt::COACH_PROMPT, model: &cfg.model, effort: "low", tools: "", timeout: cfg.timeout, env: &[("DISABLE_PROMPT_CACHING", "1")], kill: Some(&kill), kind: "coach", ..Default::default() });
 
     // Take the slot back first: from here on the page may ask for the next turn.
     let stopped = {
@@ -954,6 +954,8 @@ fn start(ctx: &Arc<Ctx>, doc: &Doc, q: Value) -> Response {
     if work::settings_file(file) { return Response::empty(204).header("X-Margin-Reason", "settings file: never sent without being asked").header("Cache-Control", "no-store"); }
     // an answer is being written: the coach does not talk over it
     if !asked && ctx.sessions.lock().unwrap().get(&doc.id).is_some_and(|s| s.busy()) { return refuse(429, "question", "Claude is answering a question.", Some(2)); }
+    // the usage governor: at a ceiling, or while a limit refuses requests, no turn nobody asked for
+    if !asked { if let Some(why) = crate::usage::paused() { return refuse(429, "usage", &format!("Background work is paused: {why}."), Some(600)); } }
     let turn = q["turn"].as_str().filter(|t| !t.is_empty() && t.len() <= 40 && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')).map(String::from).unwrap_or_else(|| format!("c{}", random_hex(5)));
     let kill = Kill::default();
     let (replaced, used) = {

@@ -267,7 +267,16 @@ fn default_config() -> Value {
     json!({
         // Claude Code CLI. model "" means the CLI's own default model.
         // settingSources is passed as --setting-sources: "" loads no settings file, hook or CLAUDE.md; null leaves the flag out.
-        "claude": { "command": "claude", "model": "", "effort": "low", "idleMinutes": 10, "prewarm": false, "settingSources": "" },
+        // tools: built-in tools of the note-writing session (Margin's own tools come with it). deeperModel: the model of a
+        // Deeper turn, switched with set_model in the same process ("" asks for high effort in a new process instead).
+        // maxLive: Claude processes kept at once (each holds about 100 MB). plugin: pass share/margin-plugin with --plugin-dir.
+        "claude": { "command": "claude", "model": "", "effort": "low", "idleMinutes": 10, "prewarm": false, "settingSources": "", "tools": "Read,Grep,Glob,Task,Skill", "deeperModel": "opus", "maxLive": 3, "plugin": true },
+        // Permissions: ask the reader before an action that cannot be undone (send, delete outside the document, pay, credentials).
+        "agent": { "confirm": true, "confirmSeconds": 120 },
+        // Usage governor: background work pauses at this percent of a plan window, or at this estimated cost today (null: none).
+        "usage": { "ceilingPercent": 70, "dailyUsd": null, "readClaudeMeter": true },
+        // claude.ai connectors, in a separate session with the user settings source. Off until switched on.
+        "connectors": { "enabled": false, "model": "haiku", "tools": "ToolSearch", "settingSources": "user", "timeoutSeconds": 90 },
         // Speech. envFiles are searched for MISTRAL_API_KEY when the variable is not in the environment.
         "voice": { "envFiles": ["~/.config/margin/env"], "ttsModel": "voxtral-mini-tts-2603", "sttModel": "voxtral-mini-latest", "voice": "Paul - Neutral", "language": "en" },
         // Directories searched for git repositories when a document is matched to a project.

@@ -664,6 +664,20 @@ impl Work {
         self.indexes.lock().unwrap().insert(root.to_path_buf(), ix.clone());
         ix
     }
+    /// links() - the code a passage refers to: the links of Claude's map that still hold, then
+    /// the files and definitions the passage names (links_for()). Local: no Claude call.
+    pub fn links(&self, doc: &Doc, block: &str) -> Vec<Value> {
+        let s = self.space(doc);
+        let mut links: Vec<Value> = read_json(&store::doc_dir(&doc.id).join("map.json")).and_then(|m| m["links"].as_array().cloned()).unwrap_or_default().into_iter().filter(|l| l["block"] == block).filter_map(|mut l| fresh(&s.root, &mut l).then_some(l)).collect();
+        if s.mode == "project" {
+            let blocks = fs::read_to_string(store::doc_dir(&doc.id).join("blocks.txt")).unwrap_or_default();
+            let prefix = format!("[{block}] ");
+            if let Some(line) = blocks.lines().find(|l| l.starts_with(&prefix)) {
+                for l in links_for(&line[prefix.len()..], &s.root, &self.index(&s.root)) { if !links.iter().any(|k| k["file"] == l["file"] && k["start"] == l["start"]) { links.push(l); } }
+            }
+        }
+        links
+    }
     pub fn root_of(&self, doc: &str) -> Option<PathBuf> { self.known(doc).filter(|s| s.mode == "project").map(|s| s.root.clone()) }
     pub fn kind_of(&self, doc: &str) -> String { self.known(doc).map(|s| s.kind.lock().unwrap().clone()).unwrap_or_default() }
 
@@ -730,7 +744,7 @@ impl Work {
         let files: Vec<&str> = ix.files.iter().take(400).map(String::as_str).collect();
         let prompt = format!("<document title=\"{}\" kind=\"{}\">\n{}\n</document>\n<project root=\"{}\">\n{}\n</project>", html_escape(&doc.title), s.kind.lock().unwrap(), blocks, s.root.display(), files.join("\n"));
         let schema: Value = serde_json::from_str(MAP_SCHEMA).unwrap();
-        let (v, _) = claude::once(&prompt, &OnceOpts { cwd: Some(s.root.clone()), add_dirs: vec![], system_prompt: MAP_PROMPT, schema: Some(&schema), model: "", effort: "low", tools: "Read,Grep,Glob", timeout: Duration::from_secs(240), ..Default::default() })?;
+        let (v, _) = claude::once(&prompt, &OnceOpts { cwd: Some(s.root.clone()), add_dirs: vec![], system_prompt: MAP_PROMPT, schema: Some(&schema), model: "", effort: "low", tools: "Read,Grep,Glob", timeout: Duration::from_secs(240), kind: "map", ..Default::default() })?;
         let check = |l: &Value| -> Option<Value> {
             let file = l["file"].as_str()?.trim_start_matches("./");
             let path = s.root.join(file);
@@ -855,18 +869,7 @@ pub fn route(ctx: &Arc<Ctx>, req: &Request, segs: &[&str]) -> Option<Result<Resp
                 fs::write(&path, text).map_err(|e| Response::error(500, &e.to_string()))?;
                 ok(json!({ "ok": true, "mtime": mtime_ms(&path) }))
             }
-            ("GET", ["work", "links"]) => {
-                let block = req.query("block").unwrap_or("");
-                let mut links: Vec<Value> = read_json(&store::doc_dir(&doc.id).join("map.json")).and_then(|m| m["links"].as_array().cloned()).unwrap_or_default().into_iter().filter(|l| l["block"] == block).filter_map(|mut l| fresh(&s.root, &mut l).then_some(l)).collect();
-                if s.mode == "project" {
-                    let blocks = fs::read_to_string(store::doc_dir(&doc.id).join("blocks.txt")).unwrap_or_default();
-                    let prefix = format!("[{block}] ");
-                    if let Some(line) = blocks.lines().find(|l| l.starts_with(&prefix)) {
-                        for l in links_for(&line[prefix.len()..], &s.root, &ctx.work.index(&s.root)) { if !links.iter().any(|k| k["file"] == l["file"] && k["start"] == l["start"]) { links.push(l); } }
-                    }
-                }
-                ok(json!({ "links": links }))
-            }
+            ("GET", ["work", "links"]) => ok(json!({ "links": ctx.work.links(&doc, req.query("block").unwrap_or("")) })),
             ("POST", ["work", "passage"]) => crate::coach::passage_route(&doc, &s, &req.json()?),
             ("POST", ["work", "map"]) => {
                 if s.mode != "project" { return fail(409, "no project is connected to this document"); }
@@ -876,6 +879,7 @@ pub fn route(ctx: &Arc<Ctx>, req: &Request, segs: &[&str]) -> Option<Result<Resp
                     let mut made = ctx.work.auto_maps.lock().unwrap();
                     made.retain(|t| now_ms() - t < 3_600_000);
                     if !on || made.len() >= max { return ok(json!({ "started": false, "reason": if on { "limit" } else { "off" } })); }
+                    if let Some(why) = crate::usage::paused() { return ok(json!({ "started": false, "reason": "usage", "why": why })); }          // the usage governor holds work nobody asked for
                     made.push(now_ms());
                 }
                 if s.mapping.swap(true, Ordering::SeqCst) { return ok(json!({ "started": false, "running": true })); }

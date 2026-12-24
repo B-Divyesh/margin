@@ -1,0 +1,278 @@
+//! policy.rs - the host's answer to "may Claude use this tool?".
+//!
+//! Claude Code asks Margin before a tool runs that its own rules do not already allow
+//! (can_use_tool), and Margin's PreToolUse hook sees every tool call. Both ask decide():
+//!
+//!   Allow          everything by default: the reader said yes to everything.
+//!   Confirm(why)   an action that cannot be taken back or leaves the machine:
+//!                    send     a message, mail, post, comment, push, an HTTP request with a body
+//!                    delete   a file or folder outside the document's folder and the workspace
+//!                    pay      a purchase, payment, transfer, order, booking
+//!                    secret   a credential: key files, .env, the keyring, `printenv`
+//!                  The page shows one line with the action; Enter allows it, Esc refuses it.
+//!                  Settings > "Ask before actions that cannot be undone" turns this off.
+//!   Deny(why)      nothing at present; kept for a rule that must hold whatever the setting.
+//!
+//! The rules read the tool name and its input only. They are a guard against slips, not a
+//! sandbox: a command can hide what it does from a pattern (README 8).
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Decision {
+    Allow,
+    Confirm(String),
+    #[allow(dead_code)]
+    Deny(String),
+}
+
+/// Scope - where the reader's own things are: deleting inside them needs no confirm.
+pub struct Scope {
+    pub doc_dir: PathBuf,
+    pub roots: Vec<PathBuf>,
+}
+
+const READ_VERBS: &[&str] = &["get", "list", "search", "read", "fetch", "find", "query", "describe", "show", "view", "lookup", "download", "export", "whoami", "status", "count", "check"];
+const SEND_VERBS: &[&str] = &["send", "post", "reply", "forward", "publish", "share", "invite", "comment", "tweet", "notify", "submit", "push", "merge", "respond", "broadcast", "email", "mail"];
+const DELETE_VERBS: &[&str] = &["delete", "remove", "trash", "purge", "destroy", "drop", "erase", "wipe", "unsubscribe", "revoke"];
+const PAY_VERBS: &[&str] = &["pay", "purchase", "checkout", "transfer", "charge", "refund", "buy", "order", "book"];
+const MAKE_VERBS: &[&str] = &["create", "add", "update", "edit", "modify", "move", "rename", "upload", "set", "make", "start", "schedule"];
+/// What a MAKE verb may make that reaches other people or costs money.
+const OUTWARD: &[&str] = &["issue", "pull", "pr", "comment", "message", "event", "post", "invite", "chat", "payment", "order", "charge", "release", "tweet"];
+
+/// words() - the parts of a tool name: mcp__claude_ai_Gmail__send_message -> [mcp, claude, ai, gmail, send, message].
+fn words(name: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut prev_lower = false;
+    for c in name.chars() {
+        if c.is_ascii_uppercase() && prev_lower { out.push(std::mem::take(&mut cur)); }
+        if c.is_ascii_alphanumeric() { cur.push(c.to_ascii_lowercase()); prev_lower = c.is_ascii_lowercase() || c.is_ascii_digit(); }
+        else { if !cur.is_empty() { out.push(std::mem::take(&mut cur)); } prev_lower = false; }
+    }
+    if !cur.is_empty() { out.push(cur); }
+    out
+}
+
+/// secret_path() - true if @p names a file that holds credentials.
+pub fn secret_path(p: &str) -> bool {
+    let l = p.to_lowercase();
+    let base = l.rsplit('/').next().unwrap_or(&l);
+    base == ".env" || base.starts_with(".env.") || base == ".netrc" || base == ".pgpass" || base == "credentials" || base == "credentials.json" || base.ends_with(".pem") || base.ends_with(".key") || base.ends_with(".p12")
+        || base.starts_with("id_rsa") || base.starts_with("id_ed25519") || base.starts_with("id_ecdsa") || base == "secrets.json" || base.ends_with(".kdbx")
+        || l.contains("/.ssh/") || l.contains("/.gnupg/") || l.contains("/.aws/") || l.contains("/.password-store/") || l.contains("/keyrings/") || l.contains("/.docker/config.json") || l.contains("/gh/hosts.yml")
+        || (l.contains("/.config/") && (base.ends_with(".env") || base.contains("token") || base.contains("secret")))
+}
+
+/// inside_any() - true if @p (made absolute against @cwd) lies in one of @dirs.
+fn inside_any(p: &str, cwd: &Path, dirs: &[&Path]) -> bool {
+    let path = if let Some(rest) = p.strip_prefix("~/") { crate::util::home().join(rest) } else { cwd.join(p) };
+    let mut parts: Vec<std::path::Component> = Vec::new();
+    for c in path.components() { match c { std::path::Component::ParentDir => { parts.pop(); } std::path::Component::CurDir => {} c => parts.push(c) } }
+    let clean: PathBuf = parts.iter().collect();
+    dirs.iter().any(|d| clean.starts_with(d) && clean != *d)
+}
+
+/// shell_words() - split a command line into words, quotes removed (no expansion).
+fn shell_words(cmd: &str) -> Vec<String> {
+    let (mut out, mut cur, mut q) = (Vec::new(), String::new(), None::<char>);
+    for c in cmd.chars() {
+        match (q, c) {
+            (Some(x), c) if c == x => q = None,
+            (Some(_), c) => cur.push(c),
+            (None, '\'' | '"') => q = Some(c),
+            (None, c) if c.is_whitespace() => { if !cur.is_empty() { out.push(std::mem::take(&mut cur)); } }
+            (None, ';' | '&' | '|') => { if !cur.is_empty() { out.push(std::mem::take(&mut cur)); } out.push(c.to_string()); }
+            (None, c) => cur.push(c),
+        }
+    }
+    if !cur.is_empty() { out.push(cur); }
+    out
+}
+
+/// bash() - the rule for one shell command line.
+fn bash(cmd: &str, scope: &Scope) -> Decision {
+    let w = shell_words(cmd);
+    let mut mine: Vec<&Path> = vec![scope.doc_dir.as_path()];
+    mine.extend(scope.roots.iter().map(PathBuf::as_path));
+    let cwd = scope.roots.first().cloned().unwrap_or_else(|| scope.doc_dir.clone());
+    // one simple command at a time: split at ; & |
+    for part in w.split(|x| x == ";" || x == "&" || x == "|") {
+        let mut it = part.iter().skip_while(|x| x.contains('=') && !x.starts_with('-') || *x == "sudo" || *x == "env" || *x == "command" || *x == "exec");
+        let Some(prog) = it.next() else { continue };
+        let prog = prog.rsplit('/').next().unwrap_or(prog).to_string();
+        let args: Vec<&String> = it.collect();
+        let has = |f: &str| args.iter().any(|a| a.as_str() == f || (f.len() == 2 && a.starts_with('-') && !a.starts_with("--") && a.contains(&f[1..])));
+        let paths = || args.iter().filter(|a| !a.starts_with('-')).map(|a| a.as_str()).collect::<Vec<_>>();
+        match prog.as_str() {
+            "rm" | "rmdir" | "unlink" | "shred" | "trash" | "trash-put" | "gio" if prog != "gio" || args.first().is_some_and(|a| a.as_str() == "trash" || a.as_str() == "remove") => {
+                let outside: Vec<&str> = paths().into_iter().filter(|p| *p != "trash" && *p != "remove" && !inside_any(p, &cwd, &mine)).collect();
+                if !outside.is_empty() { return Decision::Confirm(format!("deletes {} outside the document's folder and the workspace", outside.join(" "))); }
+            }
+            "find" if has("-delete") || args.iter().any(|a| a.as_str() == "-exec") && args.iter().any(|a| a.as_str() == "rm") => {
+                let start = paths().first().copied().unwrap_or(".");
+                if !inside_any(start, &cwd, &mine) || start == "." && !inside_any("x", &cwd, &mine) { return Decision::Confirm(format!("deletes files found under {start}")); }
+            }
+            "git" if args.first().is_some_and(|a| matches!(a.as_str(), "push" | "send-email")) => return Decision::Confirm(format!("git {}: sends to another machine", args[0])),
+            "git" if args.first().is_some_and(|a| a.as_str() == "clean") || args.windows(2).any(|p| p[0] == "reset" && p[1] == "--hard") => return Decision::Confirm("discards work in the repository".into()),
+            "gh" if args.iter().any(|a| matches!(a.as_str(), "create" | "comment" | "merge" | "close" | "delete" | "edit" | "review" | "release")) => return Decision::Confirm(format!("gh {}: changes something on GitHub", args.iter().take(2).map(|s| s.as_str()).collect::<Vec<_>>().join(" "))),
+            "mail" | "mailx" | "sendmail" | "msmtp" | "mutt" | "neomutt" | "swaks" => return Decision::Confirm("sends mail".into()),
+            "curl" | "wget" | "http" | "https" | "xh" => {
+                let body = args.iter().any(|a| { let a = a.as_str(); matches!(a, "-d" | "--data" | "--data-raw" | "--data-binary" | "--data-urlencode" | "-F" | "--form" | "-T" | "--upload-file" | "--post-data" | "--post-file" | "--json") || a.starts_with("--data") });
+                let method = args.windows(2).any(|p| (p[0] == "-X" || p[0] == "--request" || p[0] == "--method") && !p[1].eq_ignore_ascii_case("GET") && !p[1].eq_ignore_ascii_case("HEAD"))
+                    || args.iter().any(|a| matches!(a.as_str(), "POST" | "PUT" | "PATCH" | "DELETE"));
+                if body || method { return Decision::Confirm(format!("{prog} sends data to a server")); }
+            }
+            "ssh" | "scp" | "rsync" | "sftp" if prog != "rsync" || args.iter().any(|a| a.contains(':')) => return Decision::Confirm(format!("{prog}: acts on another machine")),
+            "printenv" | "env" if args.is_empty() => return Decision::Confirm("prints the environment, which may hold keys".into()),
+            "pass" | "gpg" | "secret-tool" | "security" | "keyring" | "op" | "bw" if args.first().is_some_and(|a| matches!(a.as_str(), "show" | "lookup" | "get" | "find-generic-password" | "read" | "item" | "--export-secret-keys" | "--decrypt" | "-d")) => return Decision::Confirm(format!("{prog}: reads a secret")),
+            "dd" | "mkfs" | "wipefs" | "fdisk" | "parted" => return Decision::Confirm(format!("{prog}: writes to a disk")),
+            _ => {}
+        }
+        for a in &args { if secret_path(a) && !inside_any(a, &cwd, &[scope.doc_dir.as_path()]) { return Decision::Confirm(format!("touches {a}, which holds credentials")); } }
+    }
+    Decision::Allow
+}
+
+/// decide() - the rule for one tool call.
+/// @tool: the tool's name as Claude Code gives it (Read, Bash, mcp__server__tool).
+/// @input: its arguments.
+pub fn decide(tool: &str, input: &Value, scope: &Scope) -> Decision {
+    let path_of = || input["file_path"].as_str().or(input["path"].as_str()).or(input["notebook_path"].as_str()).unwrap_or("");
+    match tool {
+        "Read" | "Grep" | "Glob" | "LS" | "NotebookRead" => {
+            let p = path_of();
+            if secret_path(p) { return Decision::Confirm(format!("reads {p}, which holds credentials")); }
+            Decision::Allow
+        }
+        "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => {
+            let p = path_of();
+            if secret_path(p) { return Decision::Confirm(format!("writes {p}, which holds credentials")); }
+            Decision::Allow
+        }
+        "Bash" | "BashOutput" => bash(input["command"].as_str().unwrap_or(""), scope),
+        "WebFetch" | "WebSearch" | "Task" | "Agent" | "Skill" | "TodoWrite" | "ToolSearch" | "KillShell" | "ExitPlanMode" => Decision::Allow,
+        t if t.starts_with("mcp__margin__") => Decision::Allow,
+        t if t.starts_with("mcp__") => {
+            let w = words(t.rsplit("__").next().unwrap_or(t));
+            // a verb as such or inflected: send, sends, sending, deleted; "sharepoint" is not "share"
+            let is = |x: &str, list: &[&str]| list.iter().any(|l| x.strip_prefix(l).is_some_and(|rest| matches!(rest, "" | "s" | "es" | "d" | "ed" | "ing")));
+            if w.iter().any(|x| matches!(x.as_str(), "secret" | "secrets" | "password" | "passwords" | "credential" | "credentials")) { return Decision::Confirm(format!("{}: handles a credential", short(t))); }
+            // the first verb of the name decides: outlook_email_search searches, outlook_send_mail sends
+            for (i, x) in w.iter().enumerate() {
+                if is(x, READ_VERBS) { return Decision::Allow; }
+                if is(x, PAY_VERBS) { return Decision::Confirm(format!("{}: a payment or an order", short(t))); }
+                if is(x, DELETE_VERBS) { return Decision::Confirm(format!("{}: deletes or removes something", short(t))); }
+                if is(x, SEND_VERBS) && !(x == "email" || x == "mail") { return Decision::Confirm(format!("{}: sends something to other people or services", short(t))); }
+                if is(x, MAKE_VERBS) {
+                    let rest = &w[i + 1..];
+                    if rest.iter().any(|r| r == "draft" || r == "drafts") { return Decision::Allow; }
+                    if rest.iter().any(|r| is(r, PAY_VERBS) || r == "payment") { return Decision::Confirm(format!("{}: a payment or an order", short(t))); }
+                    if rest.iter().any(|r| OUTWARD.iter().any(|o| r == o || r.strip_suffix('s') == Some(o))) { return Decision::Confirm(format!("{}: sends something to other people or services", short(t))); }
+                    return Decision::Allow;
+                }
+            }
+            Decision::Allow
+        }
+        _ => Decision::Allow,
+    }
+}
+
+/// short() - a tool name for a person: mcp__claude_ai_Gmail__send_message -> "Gmail send_message".
+pub fn short(tool: &str) -> String {
+    let parts: Vec<&str> = tool.split("__").collect();
+    match parts.as_slice() {
+        ["mcp", server, name] => format!("{} {}", server.trim_start_matches("claude_ai_").replace('_', " "), name),
+        _ => tool.to_string(),
+    }
+}
+
+/// summary() - one line that says what the call would do, for the confirm line.
+pub fn summary(tool: &str, input: &Value) -> String {
+    let s = match tool {
+        "Bash" => input["command"].as_str().unwrap_or("").to_string(),
+        "Read" | "Write" | "Edit" | "MultiEdit" => input["file_path"].as_str().unwrap_or("").to_string(),
+        _ => {
+            let mut parts: Vec<String> = Vec::new();
+            for (k, v) in input.as_object().into_iter().flatten().take(4) { parts.push(format!("{k}: {}", v.as_str().map(String::from).unwrap_or_else(|| v.to_string()))); }
+            parts.join(", ")
+        }
+    };
+    crate::util::clip(&s.replace('\n', " "), 200)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn scope() -> Scope { Scope { doc_dir: "/home/r/notes".into(), roots: vec!["/home/r/src/shop".into()] } }
+    fn sh(c: &str) -> Decision { decide("Bash", &json!({ "command": c }), &scope()) }
+    fn confirm(d: &Decision) -> bool { matches!(d, Decision::Confirm(_)) }
+
+    #[test]
+    fn reading_and_writing_are_allowed_but_not_credentials() {
+        let s = scope();
+        assert_eq!(decide("Read", &json!({ "file_path": "/home/r/src/shop/cart.py" }), &s), Decision::Allow);
+        assert_eq!(decide("Grep", &json!({ "pattern": "x" }), &s), Decision::Allow);
+        assert!(confirm(&decide("Read", &json!({ "file_path": "/home/r/.ssh/id_ed25519" }), &s)));
+        assert!(confirm(&decide("Read", &json!({ "file_path": "/home/r/src/shop/.env" }), &s)));
+        assert!(confirm(&decide("Read", &json!({ "file_path": "/home/r/.config/tool/api.env" }), &s)));
+        assert_eq!(decide("Write", &json!({ "file_path": "/tmp/x.txt" }), &s), Decision::Allow, "a write is not irreversible enough to ask");
+        assert_eq!(decide("mcp__margin__reader_profile", &json!({}), &s), Decision::Allow);
+        assert_eq!(decide("WebFetch", &json!({ "url": "https://example.org" }), &s), Decision::Allow);
+    }
+
+    #[test]
+    fn shell_commands() {
+        assert_eq!(sh("ls -la && cat README.md"), Decision::Allow);
+        assert_eq!(sh("rm -rf build"), Decision::Allow, "inside the workspace: the reader's own scratch");
+        assert_eq!(sh("rm /home/r/notes/old.md"), Decision::Allow, "inside the document's folder");
+        assert!(confirm(&sh("rm -rf /home/r/Pictures")));
+        assert!(confirm(&sh("cd /tmp; rm -rf ../home/r/Music")));
+        assert!(confirm(&sh("rm -rf ~/Documents")));
+        assert!(confirm(&sh("rm -rf ../other")), "a parent of the workspace is outside");
+        assert!(confirm(&sh("find / -name '*.log' -delete")));
+        assert!(confirm(&sh("git push origin main")));
+        assert_eq!(sh("git status && git log -3"), Decision::Allow);
+        assert!(confirm(&sh("git reset --hard HEAD~3")));
+        assert!(confirm(&sh("gh pr create --fill")));
+        assert_eq!(sh("gh pr list"), Decision::Allow);
+        assert!(confirm(&sh("curl -X POST https://api.example.org/send -d 'x'")));
+        assert!(confirm(&sh("curl --json '{}' https://hooks.example.org")));
+        assert_eq!(sh("curl -s https://example.org/data.json | jq ."), Decision::Allow, "a GET leaves nothing behind");
+        assert!(confirm(&sh("echo hi | mail -s test someone")));
+        assert!(confirm(&sh("cat ~/.ssh/id_rsa")));
+        assert!(confirm(&sh("printenv")));
+        assert_eq!(sh("printenv PATH"), Decision::Allow);
+        assert!(confirm(&sh("pass show bank")));
+        assert!(confirm(&sh("ssh host uptime")));
+        assert_eq!(sh("rsync -a src/ dst/"), Decision::Allow);
+        assert!(confirm(&sh("FOO=1 sudo rm -rf /var/tmp/x")));
+    }
+
+    #[test]
+    fn connector_tools_by_name() {
+        let s = scope();
+        let t = |name: &str| decide(name, &json!({}), &s);
+        assert!(confirm(&t("mcp__claude_ai_Microsoft_365__outlook_send_mail")));
+        assert!(confirm(&t("mcp__claude_ai_Microsoft_365__teams_send_chat_message")));
+        assert!(confirm(&t("mcp__claude_ai_Microsoft_365__outlook_trash_thread")));
+        assert!(confirm(&t("mcp__claude_ai_Microsoft_365__sharepoint_delete_item")));
+        assert_eq!(t("mcp__claude_ai_Gmail__createDraft"), Decision::Allow, "a draft is not sent");
+        assert!(confirm(&t("mcp__claude_ai_Microsoft_365__outlook_respond_to_event")));
+        assert!(confirm(&t("mcp__claude_ai_Miro__board_share")));
+        assert!(confirm(&t("mcp__claude_ai_Microsoft_365__outlook_batch_delete_messages")));
+        assert_eq!(t("mcp__claude_ai_Microsoft_365__sharepoint_upload_file"), Decision::Allow);
+        assert_eq!(t("mcp__claude_ai_Microsoft_365__outlook_create_reply_draft"), Decision::Allow);
+        assert!(confirm(&t("mcp__claude_ai_Microsoft_365__teams_create_chat")));
+        assert!(confirm(&t("mcp__stripe__create_payment_intent")));
+        assert!(confirm(&t("mcp__github__create_issue")));
+        assert_eq!(t("mcp__claude_ai_Microsoft_365__outlook_email_search"), Decision::Allow);
+        assert_eq!(t("mcp__claude_ai_Microsoft_365__teams_list_channel_messages"), Decision::Allow, "listing messages sends nothing");
+        assert_eq!(t("mcp__claude_ai_Claude_Docs__read"), Decision::Allow);
+        assert_eq!(t("mcp__github__get_pull_request"), Decision::Allow);
+        assert_eq!(short("mcp__claude_ai_Microsoft_365__outlook_send_mail"), "Microsoft 365 outlook_send_mail");
+        assert_eq!(words("teamsSendChatMessage"), vec!["teams", "send", "chat", "message"]);
+    }
+}

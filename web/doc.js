@@ -45,7 +45,7 @@ const norm = s => s.replace(/\s+/g, ' ').trim();
 const escapeHtml = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 const fullTime = t => new Date(t).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 const vars = p => Object.entries(p).map(([k, v]) => `--mg-${k}:${v}`).join(';');
-const BLOCK_EDIT = '.mg-note, .mg-rewrite, .mg-draw, .mg-scene, .mg-run';
+const BLOCK_EDIT = '.mg-note, .mg-expand, .mg-rewrite, .mg-draw, .mg-scene, .mg-run';
 const CONTROL = '.mg-gloss:not(.mg-off), .mg button, .mg-tick';      // what Claude's writing offers to press
 // Focus moved by a key the shell heard: the ring has to show. Left to itself the browser shows none when the last
 // element focused inside the document was focused with the mouse, because the key was not pressed in this frame.
@@ -70,6 +70,15 @@ li>.mg-note,dd>.mg-note{margin:8px 0 6px}
 .mg-note dl{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:2px 12px;margin:.3em 0}.mg-note dt{font-weight:600}.mg-note dd{margin:0}
 .mg-note.mg-live::after{content:"";display:inline-block;width:.5em;height:1em;margin-left:2px;vertical-align:text-bottom;background:var(--mg-accent);animation:mg-blink 1s steps(2) infinite}
 .mg-ask{border-left-style:dashed}
+.mg-expand{padding-top:5px;padding-bottom:5px}
+.mg-expand>summary{cursor:pointer;list-style:none;font-weight:600;color:var(--mg-accent);padding-right:4px}
+.mg-expand>summary::-webkit-details-marker{display:none}
+.mg-expand>summary::before{content:"\\25B8\\00a0";display:inline-block;transition:transform .12s}
+.mg-expand[open]>summary::before{transform:rotate(90deg)}
+.mg-expand[open]>summary{margin-bottom:.3em}
+.mg-expand.mg-live>summary::after{content:" …"}
+.mg-expand>summary>.mg-x{top:3px}
+.mg-expand:hover>summary>.mg-x,.mg-expand.mg-cur>summary>.mg-x{opacity:1}
 .mg-by{float:left;margin:0 .8em 0 0;font:inherit;font-size:.72em;font-weight:700;font-style:normal;letter-spacing:.06em;text-transform:uppercase;white-space:nowrap;color:var(--mg-accent);user-select:none;-webkit-user-select:none}
 .mg-by::before{content:"\\200b";font-size:1.3889em;font-weight:400;letter-spacing:0}
 .mg-by:has(+.mg-body>:is(ul,ol,dl,pre,table):first-child),.mg-draw>.mg-by,.mg-scene>.mg-by{float:none;display:block;margin:0 0 .2em}
@@ -721,6 +730,14 @@ export class DocView {
 		if (tag === 'note' || tag === 'ask') {
 			el = d.createElement('aside'); el.className = 'mg mg-note mg-live' + (tag === 'ask' ? ' mg-ask' : '');
 			body = d.createElement('div');
+		} else if (tag === 'expand') {
+			// What the note leaves out, for a reader who wants it: closed until opened, and open from then on (edit.opened).
+			el = d.createElement('details'); el.className = 'mg mg-note mg-expand mg-live';
+			const sum = d.createElement('summary'); sum.textContent = 'Expand: ' + (norm(edit.attrs?.title || '') || 'more');
+			el.appendChild(sum); rec.sum = sum;
+			el.open = !!edit.opened;
+			el.addEventListener('toggle', () => { if (el.open && !rec.edit.opened && !rec.writing) { rec.edit.opened = true; this.hooks.onExpand?.(rec.edit); } });
+			body = d.createElement('div');
 		} else if (tag === 'rewrite') {
 			el = table ? d.createElement('div') : where.block.el.cloneNode(false); el.removeAttribute('data-mg'); el.removeAttribute('id'); el.classList.remove('mg-replaced', 'mg-orig', 'mg-flash', 'mg-step', 'mg-at'); el.classList.add('mg', 'mg-rewrite');
 			body = d.createElement(table ? 'div' : 'span');
@@ -743,7 +760,7 @@ export class DocView {
 		const paint = () => {
 			raf = 0;
 			if (pending == null || !body) return;
-			if (tag === 'note' || tag === 'ask' || tag === 'rewrite') body.innerHTML = cleanHtml(dropPartialTag(pending));
+			if (tag === 'note' || tag === 'ask' || tag === 'rewrite' || tag === 'expand') body.innerHTML = cleanHtml(dropPartialTag(pending));
 			else if (tag === 'run') body.textContent = pending;
 		};
 		return {
@@ -755,7 +772,9 @@ export class DocView {
 				const ok = this.#finish(rec, body, where);
 				if (!ok) { el?.remove(); this.edits.delete(edit.id); return null; }
 				rec.writing = false;
-				if (el) this.#controls(rec, el);
+				// opened while it was being written: stored open (the edit is saved after this), and counted
+				if (tag === 'expand' && el.open && !rec.edit.opened) { rec.edit.opened = true; this.hooks.onExpand?.(rec.edit, { unsaved: true }); }
+				if (el) this.#controls(rec, rec.sum || el);
 				this.refreshFilter();
 				return rec.edit;
 			},
@@ -766,7 +785,7 @@ export class DocView {
 	#finish(rec, body, where) {
 		const { edit, el } = rec, d = this.dom;
 		const content = String(edit.content ?? '').trim();
-		if (edit.tag === 'note' || edit.tag === 'ask') {
+		if (edit.tag === 'note' || edit.tag === 'ask' || edit.tag === 'expand') {
 			body.innerHTML = cleanHtml(/<\w+[\s>]/.test(content) ? content : `<p>${escapeHtml(content)}</p>`);
 			el.classList.remove('mg-live');
 			return !!norm(body.textContent);

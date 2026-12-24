@@ -29,6 +29,13 @@
  *   goto                <goto> written without "/", then a note
  *   walk                three <step> ops
  *   nothing             <none/>
+ *   expand              <note> and an <expand> of 40 words; "two expands" sends two, the first of 200 words
+ *   search the document a tool call: mcp__margin__search_doc with the words after "for", then a note
+ *                       that quotes the tool's first line
+ *   read block          mcp__margin__read_block of the focus block, then a note with its length
+ *   i know              mcp__margin__reader_profile {said} (not pre-allowed: asks can_use_tool first)
+ *   my key              Read of ~/.ssh/id_ed25519: the PreToolUse hook decides (the reader is asked)
+ *   usage limit         a rate_limit_event "rejected" and a failed result that names the limit
  *   anything else       <note>
  *
  * A coach turn (one-shot, the coach system prompt) is answered from the code it is sent:
@@ -45,8 +52,21 @@
  *   none of these       <none/>; for the event "asked" a hint on the caret line; for "fail" a
  *                       hint on the line the terminal names
  *
- * Every start records {argv, cwd, env} in MOCK_CLAUDE_LOG. With MOCK_CLAUDE_NEEDS_SETTINGS=1 a
- * start with --setting-sources fails to sign in; with MOCK_CLAUDE_OLD_CLI=1 the flag is unknown.
+ * A connectors session (system prompt "You look up facts") answers with one fact and a source;
+ * with "send" in the question it first asks can_use_tool for mcp__claude_ai_Gmail__send_message.
+ *
+ * The control protocol, as Claude Code speaks it in stream-json mode:
+ *   in   control_request initialize (hooks), interrupt, set_model, get_context_usage
+ *   out  control_request mcp_message (initialize, tools/list at start; tools/call), can_use_tool,
+ *        hook_callback (PreToolUse, when registered); control_response to each request
+ *   A user message written while a turn runs is folded into it: it is echoed (isReplay) when taken
+ *   up, answered with a note of its own, and the turn ends with one result.
+ *   An interrupt ends the turn with the result subtype error_during_execution; the process stays.
+ *   total_cost_usd is a running total for the process, 0.0012 a turn, as the real CLI reports it.
+ *
+ * Every start records {argv, cwd, env} in MOCK_CLAUDE_LOG, and so does every control message in
+ * either direction ({control}, {asked}, {answer}). With MOCK_CLAUDE_NEEDS_SETTINGS=1 a start with
+ * --setting-sources fails to sign in; with MOCK_CLAUDE_OLD_CLI=1 the flag is unknown.
  */
 import fs from 'node:fs';
 const argv = process.argv.slice(2);
@@ -105,6 +125,8 @@ function reply(text) {
 	if (q.includes('goto')) return { text: `<goto block="${near[0] || id}">\n<note after="${id}"><p>The passage is in view.</p></note>` };
 	if (q.includes('walk')) return { text: `<step block="${near[0] || id}" file="${file}" start="1" end="2" title="Mock walk">First, the inputs.</step>\n<step block="${id}" file="${file}" start="3" end="4">Then the sum.</step>\n<step block="${id}">Last, the result.</step>` };
 	if (q.includes('nothing')) return { text: `<none why="the context already answers it"/>` };
+	if (q.includes('two expands')) return { text: `<note after="${id}"><p>The short answer, with one worked number: 2 × 3 = 6.</p></note><expand after="${id}" title="the long way round"><p>${'step '.repeat(200).trim()}</p></expand><expand after="${id}" title="a second one"><p>Never shown.</p></expand>` };
+	if (q.includes('expand')) return { text: `<note after="${id}"><p>Scaling by √D<sub>h</sub> keeps the scores near 1.</p></note><expand after="${id}" title="why √Dh"><p>A dot product of D<sub>h</sub> terms, each of variance 1, has variance D<sub>h</sub>. Dividing by √D<sub>h</sub> brings it back to 1, so the softmax does not saturate. ${'More words here. '.repeat(6).trim()}</p></expand>` };
 	return { text: `<note after="${id}"><p>Mock answer to <b>${q.replace(/[<>&]/g, '').slice(0, 60)}</b>.</p><p>The sum adds one term per input: w<sub>1</sub>x<sub>1</sub> + w<sub>2</sub>x<sub>2</sub>.</p></note>` };
 }
 
@@ -150,27 +172,175 @@ if (argv.includes('json') && !argv.includes('stream-json')) {       // one-shot:
 	process.exit(0);
 }
 
-let buf = '', chain = Promise.resolve(), started = false, live = true;
-process.on('SIGINT', () => { live = false; process.exit(130); });
+// ---------------------------------------------------------------------------------- stream-json session
+let buf = '', chain = Promise.resolve(), live = true, seq = 0, cost = 0, running = null;
+let model = flag('--model') || 'mock-model';
+const hooks = {}, pending = new Map(), steers = [];
+const replay = argv.includes('--replay-user-messages');
+const sdk = (() => { try { return Object.entries(JSON.parse(flag('--mcp-config') || '{}').mcpServers || {}).filter(([, v]) => v.type === 'sdk').map(([k]) => k); } catch { return []; } })();
+const allowed = (flag('--allowedTools') || '').split(/[ ,]+/).filter(Boolean);
+const promptTool = flag('--permission-prompt-tool');
+const connectors = (flag('--system-prompt') || '').startsWith('You look up facts');
+let mcpTools = [];
+process.on('SIGINT', () => { live = false; log({ killed: 'SIGINT' }); process.exit(130); });
+
+/** request() - send a control_request to the host and wait for its control_response. */
+function request(body) {
+	const request_id = `mock-${++seq}`;
+	log({ asked: body.subtype, body: body.subtype === 'mcp_message' ? body.message.method : body.tool_name || body.callback_id || '' });
+	out({ type: 'control_request', request_id, request: body });
+	return new Promise(resolve => pending.set(request_id, resolve));
+}
+const respond = (request_id, response) => out({ type: 'control_response', response: { subtype: 'success', request_id, response } });
+
+async function startMcp() {
+	for (const name of sdk) {
+		await request({ subtype: 'mcp_message', server_name: name, message: { jsonrpc: '2.0', id: 0, method: 'initialize', params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'mock-claude', version: '0' } } } });
+		await request({ subtype: 'mcp_message', server_name: name, message: { jsonrpc: '2.0', method: 'notifications/initialized' } });
+		const r = await request({ subtype: 'mcp_message', server_name: name, message: { jsonrpc: '2.0', id: 1, method: 'tools/list' } });
+		mcpTools = mcpTools.concat((r.mcp_response?.result?.tools || []).map(t => ({ ...t, full: `mcp__${name}__${t.name}` })));
+	}
+	log({ mcpTools: mcpTools.map(t => t.full) });
+}
+
+/** useTool() - one tool call as Claude Code makes it: the PreToolUse hook, a permission when the tool is not allowed, then the call. */
+async function useTool(name, input) {
+	const tool_use_id = `toolu_mock${++seq}`;
+	out({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', id: tool_use_id, name, input }] }, session_id: sid });
+	let decided = null;
+	for (const id of (hooks.PreToolUse || []).filter(h => new RegExp(h.matcher || '.*').test(name)).flatMap(h => h.hookCallbackIds)) {
+		const r = await request({ subtype: 'hook_callback', callback_id: id, input: { hook_event_name: 'PreToolUse', tool_name: name, tool_input: input, tool_use_id }, tool_use_id });
+		const d = r.hookSpecificOutput?.permissionDecision;
+		if (d) decided = { allow: d === 'allow', why: r.hookSpecificOutput.permissionDecisionReason || '' };
+	}
+	if (!decided && !allowed.includes(name) && !/^(Read|Grep|Glob)$/.test(name)) {
+		if (promptTool !== 'stdio') decided = { allow: false, why: 'no permission prompt tool' };
+		else { const r = await request({ subtype: 'can_use_tool', tool_name: name, input, tool_use_id, permission_suggestions: [] }); decided = { allow: r.behavior === 'allow', why: r.message || '' }; }
+	}
+	log({ tool: name, decided });
+	let result = { text: 'ok', err: false };
+	if (decided && !decided.allow) result = { text: `denied: ${decided.why}`, err: true };
+	else if (name.startsWith('mcp__')) {
+		const [, server, tool] = name.split('__');
+		const r = await request({ subtype: 'mcp_message', server_name: server, message: { jsonrpc: '2.0', id: ++seq, method: 'tools/call', params: { name: tool, arguments: input } } });
+		const res = r.mcp_response?.result || {};
+		result = { text: (res.content || []).map(c => c.text).join('\n'), err: !!res.isError };
+	} else if (name === 'Read') result = { text: 'MOCK KEY CONTENTS', err: false };
+	out({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id, content: result.text, is_error: result.err }] }, parent_tool_use_id: null, session_id: sid });
+	return result;
+}
+
+/** toolReply() - questions answered after a tool call; null for the others. */
+async function toolReply(text) {
+	const question = (/<question[^>]*>([\s\S]*?)<\/question>/.exec(text)?.[1] || text).toLowerCase();
+	const id = /<focus[^>]*>\s*\[([^\]]+)\]/.exec(text)?.[1] || 'b0';
+	const esc = t => t.replace(/[<>&]/g, '');
+	if (/search the document/.test(question)) {
+		const words = (/ for (.+?)[?.!]*$/.exec(question)?.[1] || 'the').trim();
+		const r = await useTool('mcp__margin__search_doc', { query: words, limit: 3 });
+		return { text: `<note after="${id}"><p>Found with search_doc: ${esc(r.text.split('\n')[0]).slice(0, 160)}</p></note>` };
+	}
+	if (/read block/.test(question)) {
+		const r = await useTool('mcp__margin__read_block', { block: id });
+		return { text: `<note after="${id}"><p>read_block returned ${r.text.length} characters${r.err ? ' (an error)' : ''}.</p></note>` };
+	}
+	if (/\bi know\b/.test(question)) {
+		const said = (/i know ([^?.!,]+)/.exec(question)?.[1] || '').trim();
+		const r = await useTool('mcp__margin__reader_profile', { said: `knows ${said}` });
+		return { text: `<note after="${id}"><p>Noted${r.err ? ' (refused)' : ''}: ${esc(r.text.split('\n')[0]).slice(0, 120)}</p></note>` };
+	}
+	if (/my key/.test(question)) {
+		const r = await useTool('Read', { file_path: `${process.env.HOME}/.ssh/id_ed25519` });
+		return { text: `<note after="${id}"><p>${r.err ? 'The reader refused: ' + esc(r.text).slice(0, 140) : 'The key was read.'}</p></note>` };
+	}
+	return null;
+}
+
+async function connectorsReply(text) {
+	const question = (/<question[^>]*>([\s\S]*?)<\/question>/.exec(text)?.[1] || '').toLowerCase();
+	if (question.includes('send')) {
+		const r = await useTool('mcp__claude_ai_Gmail__send_message', { to: 'someone@example.org', body: 'hello' });
+		return { text: r.err ? 'NONE' : 'Sent a message [Gmail, mock, today]' };
+	}
+	if (question.includes('nothing')) return { text: 'NONE' };
+	return { text: 'Design review on 2027-01-05 [Calendar, Design review, 2026-12-20]' };
+}
+
+const echo = m => { if (replay) out({ type: 'user', message: m.message, parent_tool_use_id: null, isReplay: true, session_id: sid, uuid: `u${++seq}` }); };
+const textOf = m => (m.message?.content || []).filter(c => c.type === 'text').map(c => c.text).join('\n');
+
 async function turn(m) {
-	const text = (m.message?.content || []).filter(c => c.type === 'text').map(c => c.text).join('\n');
+	const text = textOf(m);
 	const images = (m.message?.content || []).filter(c => c.type === 'image').length;
 	log({ turn: text, images });
 	if (signedOut) { out({ type: 'result', subtype: 'success', is_error: true, result: 'Not logged in · Please run /login', session_id: sid }); return; }
-	if (!started) { started = true; out({ type: 'system', subtype: 'init', session_id: sid, model: 'mock-model', tools: (flag('--tools') || '').split(','), permissionMode: flag('--permission-mode') }); }
-	const r = reply(text);
-	if (r.error) { out({ type: 'result', subtype: 'error_during_execution', is_error: true, result: r.error, session_id: sid }); return; }
-	const step = Number(process.env.MOCK_CLAUDE_CHUNK ?? 9);
-	for (let i = 0; i < r.text.length && live; i += step) {
-		out({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: r.text.slice(i, i + step) } }, session_id: sid });
-		const d = r.delay ?? delay; if (d) await sleep(d);
+	running = { interrupted: false };
+	const me = running;
+	echo(m);
+	out({ type: 'system', subtype: 'init', session_id: sid, model, tools: [...(flag('--tools') || '').split(',').filter(Boolean), ...mcpTools.map(t => t.full)], mcp_servers: sdk.map(name => ({ name, status: 'connected' })), permissionMode: flag('--permission-mode'), agents: argv.includes('--plugin-dir') ? ['margin:code-scout', 'margin:figure', 'margin:verifier'] : [], skills: argv.includes('--plugin-dir') ? ['margin:explain-median', 'margin:kernel-doc', 'margin:open-codebase'] : [], plugins: argv.includes('--plugin-dir') ? [{ name: 'margin', path: flag('--plugin-dir') }] : [] });
+	const question = (/<question[^>]*>([\s\S]*?)<\/question>/.exec(text)?.[1] || text).toLowerCase();
+	if (/usage limit/.test(question)) {
+		out({ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', resetsAt: Math.floor(Date.now() / 1000) + 3600, rateLimitType: 'five_hour', unifiedWindows: { five_hour: { utilization: 1, resetsAt: Math.floor(Date.now() / 1000) + 3600, status: 'rejected' } } }, session_id: sid });
+		out({ type: 'result', subtype: 'success', is_error: true, result: `Claude AI usage limit reached|${Math.floor(Date.now() / 1000) + 3600}`, session_id: sid, total_cost_usd: cost });
+		running = null; return;
 	}
-	out({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: r.text }] }, session_id: sid });
-	out({ type: 'result', subtype: 'success', is_error: false, result: r.text, session_id: sid, total_cost_usd: 0 });
+	const r = connectors ? await connectorsReply(text) : (await toolReply(text)) || reply(text);
+	if (r.error) { out({ type: 'result', subtype: 'error_during_execution', is_error: true, result: r.error, session_id: sid, total_cost_usd: cost }); running = null; return; }
+	const step = Number(process.env.MOCK_CLAUDE_CHUNK ?? 9);
+	const stream = async t => {
+		for (let i = 0; i < t.length && live && !me.interrupted; i += step) {
+			out({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: t.slice(i, i + step) } }, session_id: sid });
+			const d = r.delay ?? delay; if (d) await sleep(d);
+		}
+	};
+	await stream(r.text);
+	// questions written meanwhile are folded into this turn, each answered by a note of its own
+	let all = r.text, turns = 1;
+	while (steers.length && !me.interrupted) {
+		const s = steers.shift(); turns++;
+		const t = reply(textOf(s)).text || '';
+		await stream('\n' + t); all += '\n' + t;
+	}
+	if (me.interrupted) {
+		out({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: '[Request interrupted by user]' }] }, parent_tool_use_id: null, session_id: sid });
+		out({ type: 'result', subtype: 'error_during_execution', is_error: true, result: '', session_id: sid, total_cost_usd: cost, num_turns: turns });
+		running = null; return;
+	}
+	cost += 0.0012;
+	out({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: all }] }, session_id: sid });
+	out({ type: 'rate_limit_event', rate_limit_info: { status: 'allowed', resetsAt: Math.floor(Date.now() / 1000) + 3600 * 24, rateLimitType: 'seven_day', unifiedWindows: { seven_day: { utilization: Number(process.env.MOCK_CLAUDE_UTIL ?? 0.1), resetsAt: Math.floor(Date.now() / 1000) + 3600 * 24, status: 'allowed' } } }, session_id: sid });
+	out({ type: 'result', subtype: 'success', is_error: false, result: all, session_id: sid, total_cost_usd: cost, num_turns: turns });
+	running = null;
 }
+
+function control(m) {
+	const q = m.request || {};
+	log({ control: q.subtype, hooks: q.hooks ? Object.keys(q.hooks) : undefined, model: q.model });
+	if (q.subtype === 'initialize') {
+		for (const [event, list] of Object.entries(q.hooks || {})) hooks[event] = list;
+		respond(m.request_id, { commands: [{ name: 'compact' }], models: ['default', 'opus', 'sonnet', 'haiku'].map(value => ({ value })), agents: argv.includes('--plugin-dir') ? [{ name: 'margin:code-scout' }] : [], output_style: 'default' });
+		chain = chain.then(startMcp);
+	} else if (q.subtype === 'interrupt') { if (running) running.interrupted = true; steers.length = 0; respond(m.request_id, { still_queued: [] }); }
+	else if (q.subtype === 'set_model') {
+		model = q.model || 'mock-default';
+		out({ type: 'user', message: { role: 'user', content: `<local-command-stdout>Set model to ${model}</local-command-stdout>` }, isReplay: true, local_command_run: true, session_id: sid });
+		respond(m.request_id, { model });
+	} else if (q.subtype === 'get_context_usage') respond(m.request_id, { totalTokens: 4321, maxTokens: 200000, percentage: 2.16, categories: [] });
+	else out({ type: 'control_response', response: { subtype: 'error', request_id: m.request_id, error: `unsupported ${q.subtype}` } });
+}
+
 process.stdin.setEncoding('utf8');
 process.stdin.on('data', d => {
 	buf += d; let i;
-	while ((i = buf.indexOf('\n')) >= 0) { const line = buf.slice(0, i); buf = buf.slice(i + 1); if (!line.trim()) continue; let m; try { m = JSON.parse(line); } catch { continue; } if (m.type === 'user') chain = chain.then(() => turn(m)); }
+	while ((i = buf.indexOf('\n')) >= 0) {
+		const line = buf.slice(0, i); buf = buf.slice(i + 1); if (!line.trim()) continue;
+		let m; try { m = JSON.parse(line); } catch { continue; }
+		if (m.type === 'control_request') control(m);
+		else if (m.type === 'control_response') { const r = m.response || {}; log({ answer: r.request_id, ok: r.subtype === 'success' }); const f = pending.get(r.request_id); pending.delete(r.request_id); f?.(r.response || {}); }
+		else if (m.type === 'user') {
+			if (running && !running.interrupted) { log({ steer: textOf(m) }); steers.push(m); echo(m); }          // folded into the turn in flight
+			else chain = chain.then(() => turn(m));
+		}
+	}
 });
 process.stdin.on('end', () => chain.then(() => process.exit(0)));

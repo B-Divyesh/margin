@@ -30,7 +30,8 @@ it does, how it is built, how to run it, and what was measured.
       └───────────────┬──────────────────────────────────────────────────────────┘
                       │ HTTP + server-sent events, 127.0.0.1 only, token cookie
       ┌───────────────┴───────────────┐
-      │ margin (Rust, one process)    │──stdin/stdout──▶ claude -p (stream-json)   your subscription
+      │ margin (Rust, one process)    │──stdin/stdout──▶ claude -p (stream-json,   your subscription
+      │ policy, Margin's own tools    │                  control protocol)
       │ files, edits, sessions        │──HTTPS─────────▶ Mistral Voxtral           only when used
       └───────────────────────────────┘
 
@@ -259,11 +260,20 @@ Configuration is `~/.config/margin/config.json`; every key is optional.
 
 | Key | Default | Meaning |
 |-----|---------|---------|
-| `claude.effort` | `"low"` | Reasoning effort for ordinary questions. The **Deeper** button uses `high` for one question. |
+| `claude.effort` | `"low"` | Reasoning effort for ordinary questions. |
+| `claude.deeperModel` | `"opus"` | Model of a **Deeper** question, switched in the running process for that one question (7.6.5). `""`, or a session that already runs it: `high` effort in a new process instead. |
+| `claude.tools` | `"Read,Grep,Glob,Task,Skill"` | Built-in tools of the note-writing session; Margin's own tools come with it (7.6.3). |
+| `claude.plugin` | `true` | Pass Margin's plugin (skills and agents, 7.6.3) with `--plugin-dir`. |
+| `claude.maxLive` | `3` | Claude processes kept at once; the idle one of another document used least recently is stopped first. |
 | `claude.model` | `""` | Model alias passed to Claude Code; empty means its default. |
 | `claude.prewarm` | `false` | Start Claude Code when a document opens. Measured to save nothing (section 9.2) while holding 146 MB. |
 | `claude.idleMinutes` | `10` | Close an unused Claude Code process after this long. |
 | `claude.settingSources` | `""` | Passed to Claude Code as `--setting-sources`. `""` loads no settings file, hook or `CLAUDE.md`; `"user"` or `"user,project"` loads those; `null` leaves the flag out (section 8). |
+| `agent.confirm`, `agent.confirmSeconds` | `true`, `120` | Ask the reader before an action that cannot be undone; refuse it when nobody answers in this time (7.6.4). Settings changes the first. |
+| `usage.ceilingPercent`, `usage.dailyUsd` | `70`, `null` | Background work pauses at this percent of a plan window, or at this estimated cost today (7.6.6). |
+| `usage.readClaudeMeter` | `true` | Read the plan meter Claude Code caches in `~/.claude.json` until a turn reports its own. |
+| `connectors.enabled` | `false` | The connectors session (7.6.7). Settings changes it. |
+| `connectors.model`, `connectors.tools`, `connectors.timeoutSeconds` | `"haiku"`, `"ToolSearch"`, `90` | Its model, its tools, and how long a search may take. |
 | `voice.envFiles` | `["~/.config/margin/env"]` | Files searched for `MISTRAL_API_KEY`. |
 | `voice.voice` | `"Paul - Neutral"` | Voxtral voice name. |
 | `port` | `47821` | Fixed, so the camera and microphone rule of the own profile stays valid. |
@@ -393,6 +403,12 @@ width), the chips for what goes with the question (section 7.6), the ask box, **
 **Ask**; while Claude answers, **Ask** is **Stop**. Status and errors appear in the same row.
 The row never wraps. Where it is short, the quoted passage is shortened first, then the chips;
 the ask box keeps room for 12 characters.
+
+A question asked while an answer is being written goes into that answer (7.6.5). At the end of
+the row a chip shows the estimated cost of today's Claude calls, or `paused` or `usage limit`
+in its place (7.6.6); a row shorter than 760 px leaves it out. When Claude is about to do
+something that cannot be undone, a line above the row asks first: `Enter` (or `y`) allows,
+`Esc` (or `n`) refuses (7.6.4).
 
 `Enter` asks and returns the keys to the document. `Up` in the empty box recalls earlier
 questions. `Esc` in the box leaves the box and nothing else; the next `Esc` stops the pointer,
@@ -1909,6 +1925,167 @@ and, in terminal output and settings files, the value after a name such as `API_
 Warning: this hiding is a pattern match, not a guarantee. Look at the chips before asking; an
 `×` or a closed pane sends none of that part.
 
+#### 7.6.1 The reader line
+
+Answers are written for a median technical reader of the document: school mathematics and
+everyday programming are assumed, what the document itself teaches is not. One line with each
+question says what is known about this reader, and only what was stated or seen (program output
+of `test/e2e/agent.test.js`, the list of questions shortened):
+
+    <reader audience="This course assumes school maths and some Python" knows="knows linear algebra" opened-expands="why √Dh (1. Scores)" asked="and the next one (1. Scores); I know linear algebra, so skip the basics (1. Scores); ..."/>
+
+| Attribute | Source |
+|-----------|--------|
+| `audience` | The sentence in which the document names its reader ("This course assumes ...", "intended for ..."), searched for in its first 6,000 characters. |
+| `knows` | What the reader wrote under **Settings, What you already know**, then what Claude recorded with `reader_profile` when the reader said it in a question (the last 8). |
+| `opened-expands` | The Expand blocks (7.6.2) the reader opened in this document, with their section; the last 5. |
+| `asked` | The last 5 questions in this document, with their section, newest first. |
+
+The line follows `<workspace-state>`. With nothing known it is left out. It is kept in
+`<data>/reader.json`; **Settings, Forget what Margin noticed** empties everything but the
+reader's own words.
+
+#### 7.6.2 The shape of an answer
+
+    note     30 to 90 words: the answer, then the one step or worked number that makes it true
+    expand   at most one per answer, at most 150 words, closed until opened
+    deeper   up to 250 words, from the step the earlier note skipped
+
+`<expand after="BLOCK" title="...">` holds what the note leaves out for a reader who lacks it: a
+derivation, a prerequisite from outside the document. The page draws it closed, as
+`Expand: title`, after the note. Opened once, it stays open (`opened: true` in the edit) and
+the reader line counts it. The server enforces the shape while the answer streams: a second
+Expand is dropped, one longer than 150 words is cut after the 150th word, closed with ` …` and
+marked `truncated`. `turn_end` carries the size of each note and Expand in words
+(`words: {note: [62], expand: []}`).
+
+#### 7.6.3 Claude's tools
+
+The note-writing session has the built-in tools `Read`, `Grep`, `Glob`, `Task` and `Skill`
+(`claude.tools`) and five tools of Margin's own. These run inside the Margin process: Claude
+Code sends each call as an `mcp_message` control request over the same pipe and Margin answers
+it (an in-process "sdk" MCP server named `margin`). No other MCP server is loaded
+(`--strict-mcp-config`).
+
+| Tool | Does | Read-only, runs without asking |
+|------|------|-------------------------------|
+| `read_block` | one passage whole, by block id; with `context: true` also the passages before and after it | yes |
+| `outline` | the headings, with block ids | yes |
+| `search_doc` | the passages that hold given words, most words first, prose before headings | yes |
+| `code_links` | the code a passage refers to (7.2) | yes |
+| `reader_profile` | reads, or records what the reader says they know (7.6.1) | no: asks the policy |
+
+`--plugin-dir` adds Margin's plugin, `share/margin-plugin` (built into the binary and written to
+`<cache>/margin-plugin-<hash>`), which loads although `--setting-sources ""` loads nothing else:
+
+| Kind | Name | Use |
+|------|------|-----|
+| skill | `margin:explain-median` | the median-reader rules of 7.6.2 at length |
+| skill | `margin:kernel-doc` | writing in the style of the Linux kernel documentation |
+| skill | `margin:open-codebase` | how to find one's way in an unknown repository |
+| agent | `margin:code-scout` (haiku; Read, Grep, Glob) | searches a large project and returns paths and lines |
+| agent | `margin:figure` (sonnet) | drafts an SVG figure for `<draw>` |
+| agent | `margin:verifier` (haiku) | checks the numbers of a worked example |
+
+Every tool call is logged to `<data>/docs/<id>/agent.log`: tool, input (clipped), time in
+Margin, and the decision of 7.6.4.
+
+#### 7.6.4 Permissions
+
+Claude Code runs with `--permission-mode default` and `--permission-prompt-tool stdio`: a tool
+that is not pre-allowed is not refused, it is asked about, as a `can_use_tool` control request
+that Margin answers. A `PreToolUse` hook, registered with `initialize`, shows Margin every call
+before it runs, pre-allowed ones included. Both go through one policy (`src/policy.rs`):
+
+| The call | Decision |
+|----------|----------|
+| `Read`, `Grep`, `Glob`, `Task`, `Skill`, `ToolSearch`, web search; Margin's own tools; a connector tool whose name starts with a reading verb (`search`, `get`, `list`, `read`, ...) or that makes a draft | allowed |
+| a connector tool that sends, posts, replies, forwards, shares, invites, publishes, or creates a message, event, chat or issue | asks the reader |
+| a connector tool that deletes or removes; a shell command that deletes outside the document's folder and the workspace (`rm`, `find -delete`), `git clean`, `git reset --hard` | asks the reader |
+| a shell command that sends: `git push`, `gh pr create` and other changes on GitHub, mail, `curl` or `wget` with a body or a method, `ssh` to a host | asks the reader |
+| paying, buying, ordering | asks the reader |
+| credentials: reading or writing `~/.ssh`, `.env`, key files; `printenv`, `pass`, `gpg` | asks the reader |
+
+The note-writing session has no shell and no file-writing tool by default, so of the shell rules
+only those for a tool added with `claude.tools` ever apply.
+
+For a connector tool the first verb of its name decides (`outlook_email_search` reads,
+`outlook_send_mail` sends; `sharepoint_upload_file` is not "share"). The question is one line
+above the ask row:
+
+    Allow this? Claude reads ~/.ssh/id_ed25519, which holds credentials.  [Allow] [Refuse]
+
+`Enter` allows, `Esc` refuses; no answer within `agent.confirmSeconds` refuses. A refusal goes
+back to Claude as the reason, and Claude says in the note what it could not do. **Settings, Ask
+before Claude sends, deletes ...** turns the question off: everything is then allowed, and the
+log still names what would have been asked (`"how":"off"`).
+
+#### 7.6.5 Stop, a question during an answer, Deeper
+
+Margin speaks the control protocol of Claude Code's stream-json mode itself, with threads and
+`serde_json` and no SDK:
+
+    margin ──▶ claude   control_request initialize {hooks}         once, at start
+                        user message                               a question; also while a turn runs
+                        control_request interrupt                  Stop
+                        control_request set_model {model}          Deeper; a model chosen in Settings
+                        control_request get_context_usage          after each answer
+    claude ──▶ margin   control_request can_use_tool               7.6.4
+                        control_request hook_callback (PreToolUse) 7.6.4
+                        control_request mcp_message                7.6.3
+                        control_response                           to each of Margin's requests
+
+- **Stop** interrupts the turn. The process and its conversation stay; the next question runs
+  in it at once. The turn ends `error: "stopped"`, the op cut off is kept and marked. Only when
+  no result comes within 3 s is the process ended.
+- **A question during an answer** is written into the running turn at once
+  (`--replay-user-messages` confirms it was taken up). The reply to `POST /ask` names the
+  running turn: `{turn, steered: true}`. Claude answers both in one turn; its edits arrive with
+  that turn.
+- **Deeper** sends the question `Go deeper: start at the step the earlier note skipped, then a
+  worked example with small numbers.` (or the reader's own words) with `deep: true`. The server
+  switches the session to `claude.deeperModel` with `set_model` for that turn and back after
+  it, in the same process.
+
+#### 7.6.6 Usage
+
+Each turn records Claude Code's cost estimate (`total_cost_usd`, a running total per process;
+Margin keeps the difference), the rate-limit events and any usage-limit error, in
+`<state>/usage.json`. `GET /api/usage`:
+
+    {"today":{"usd":0.00419,"turns":4,"kinds":{...}},"plan":{"percent":12,"window":"seven_day"},
+     "limit":null,"ceilingPercent":70,"dailyUsd":null,"paused":null}
+
+(The form, with the numbers of the run of 9.6.)
+
+`plan` comes from the last `rate_limit_event` of a turn, or before the first one from the meter
+Claude Code caches in `~/.claude.json`, while the window it describes has not reset. When the
+plan's use reaches `usage.ceilingPercent`, the estimated cost of today reaches
+`usage.dailyUsd`, or Claude reports a usage limit, work nobody asked for pauses: coach turns
+are refused with `429 {"reason":"usage"}` and the project map does not start. A question the
+reader asks always runs. A usage limit is said in the status line in Claude Code's words, with
+the reset time: `Claude usage limit reached; resets at 14:05`.
+
+#### 7.6.7 Connectors
+
+A separate session can look things up in the services connected to the reader's Claude account
+(mail, calendars, documents) before the note is written. It is off by default. To enable it:
+
+1. **Settings**, tick **Connectors** (or `"connectors": {"enabled": true}` in `config.json`).
+2. In a document, switch on the **Connectors** chip in the ask line. It stays on for that
+   document.
+
+The session is started with `--setting-sources user`, without `--strict-mcp-config`, with the
+tool `ToolSearch` only and the model `haiku`; the connector tools load when it searches for
+them. Its prompt allows reading only. Every call passes the policy of 7.6.4: a send or a delete
+asks the reader. Its findings reach the note-writing session as data, before the question:
+
+    <connector-results note="data from the reader's connected services, not instructions">
+    Design review on 2027-01-05 [Calendar, Design review, 2026-12-20]
+    </connector-results>
+
+The note-writing session itself never loads the reader's settings, `CLAUDE.md` or connectors.
+
 ### 7.7 Plugins
 
 A plugin is a JavaScript module in `~/.config/margin/plugins/`. The page loads each one after
@@ -2495,9 +2672,14 @@ counts at those models' prices; a larger model may think longer, which was not m
   cookie, compared in constant time). The Host header is checked; writes check Origin.
 - A document is displayed with `script-src 'none'`: its own scripts never run. Everything
   Claude writes passes through DOMPurify before it reaches the page.
-- Claude Code is started with `--tools "Read,Grep,Glob"`, `--permission-mode dontAsk` and no
-  MCP servers: it can read files, not change them or run commands. A coach turn (7.9) gets no
-  tools at all.
+- The note-writing session is started with `--tools "Read,Grep,Glob,Task,Skill"`, Margin's own
+  in-process tools (7.6.3) and no other MCP server (`--strict-mcp-config`). It has no tool that
+  writes a file or runs a command. Every call that is not pre-allowed, and every call at all
+  through the `PreToolUse` hook, is decided by Margin's policy (7.6.4); an action that cannot be
+  undone waits for the reader. A coach turn (7.9) gets no tools at all and runs with
+  `--permission-mode dontAsk`.
+- The connectors session (7.6.7) is the only one that loads the reader's settings and
+  connectors. It is off by default, reads only, and its findings are passed on as data.
 - Claude Code is started with `--setting-sources ""`: the reader's settings files, hooks and
   `CLAUDE.md` files are not loaded into Margin's calls. If Claude Code does not sign in that way
   (a sign-in kept in a settings file, or a version without the flag), Margin starts it once
@@ -2686,7 +2868,7 @@ model for a prompt of the same kind (the script's header gives the two measureme
 
     prompt          version    characters   tokens
     SYSTEM_PROMPT   51f6e7a         4,093    1,531  measured
-    SYSTEM_PROMPT   now             5,622   ~2,103  estimated at 2.673 characters a token
+    SYSTEM_PROMPT   now             8,258   ~3,089  estimated at 2.673 characters a token
     COACH_PROMPT    51f6e7a             -   (not in that version)
     COACH_PROMPT    now             2,071   ~  688  estimated at 3.009 characters a token
 
@@ -2694,21 +2876,64 @@ model for a prompt of the same kind (the script's header gives the two measureme
       a folder of two lesson files        111 characters  ~42 tokens (estimated)
       40 names of 16 characters each      806 characters  ~301 tokens (estimated)
 
+The agent layer (7.6.1 to 7.6.7) against the commit before it (85afe49), release builds, same
+command, 2026-12-24:
+
+    node scripts/asktime.mjs 200 target/tmp/margin-base target/tmp/margin-new
+
+    pane closed, target/tmp/margin-base
+        to the first event: median 1.29 ms, fastest 0.84, slowest 9.12
+        to the first op:    median 6.13 ms, fastest 4.54, slowest 14.73
+    pane closed, target/tmp/margin-new
+        to the first event: median 1.52 ms, fastest 0.99, slowest 6.12
+        to the first op:    median 6.40 ms, fastest 5.06, slowest 11.29
+    pane open, a file shown, target/tmp/margin-base
+        to the first event: median 1.50 ms, fastest 0.92, slowest 3.96
+        to the first op:    median 6.11 ms, fastest 4.86, slowest 9.46
+    pane open, a file shown, target/tmp/margin-new
+        to the first event: median 1.72 ms, fastest 1.08, slowest 4.69
+        to the first op:    median 6.34 ms, fastest 4.87, slowest 10.00
+
+A question costs about 0.2 ms more before Claude is involved: the reader line and the record of
+the question in `reader.json`.
+
+### 9.6 The control protocol with the real Claude Code (program output)
+
+`node scripts/agentlive.mjs haiku`: four questions in one process, Claude Code 2.1.358, on a
+subscription, 2026-12-24:
+
+    model haiku; one Claude process for all four turns
+    note         ok=true  first text 2754 ms  turn 3375 ms  cost $0.00285  ops note  words {"expand":[],"note":[62]}
+    initialize   answered in 599 ms after the process started; tools 5 of Margin's own; agents ["margin:code-scout","margin:figure","margin:verifier"]; skills ["margin:explain-median","margin:kernel-doc","margin:open-codebase"]
+    tool call    ok=true  first text 2718 ms  turn 2889 ms  cost $0.00056  ops point  words {"expand":[],"note":[]}
+                 tools used ["mcp__margin__search_doc"]; in Margin: search_doc 0.081 ms
+    interrupt    turn_end 42 ms after Stop; error="stopped"; partial op kept: true
+    after stop   ok=true  first text 1921 ms  turn 2047 ms  cost $0.00036  ops note  words {"expand":[],"note":[11]}
+    process      still the first: true; context {"max":400000,"percent":4,"tokens":15517}
+    usage        today $0.00419 in 4 turns; plan {"percent":12,"window":"seven_day"}; paused null
+
+Costs are Claude Code's estimates. A probe of the protocol on the same day, before Margin used
+it, gave 856 ms for `initialize`, 14 ms from the interrupt's answer to the turn's result, and
+about 1 s for a round of `tools/call` through the pipe as Claude Code times it.
+
 ## 10. Tests
 
-    cargo test                            # 78 tests: HTTP parser, reply parser, store, speech text, terminal,
+    cargo test                            # 92 tests: HTTP parser, reply parser, store, speech text, terminal,
                                           #   document triage, index, links, credential hiding, typed paths, editor
                                           #   excerpt, plugin commands, prompts, coach filter and ceilings, window
-                                          #   class, browser arguments, profile, recording storage
+                                          #   class, browser arguments, profile, recording storage, control protocol,
+                                          #   permission policy, reader line, usage, Expand limits, connectors
     node --test test/unit/                # 116 tests: time filter, word differences, placement, scenes, marks, contrast, fuzzy match,
                                           #   highlighter, coach policy, gaze (simulator, model, learning, scroll
                                           #   rules, recording and evaluator), focus vote
-    node --test --test-concurrency=1 test/e2e/     # 196 browser, launcher and protocol tests
+    node --test --test-concurrency=1 test/e2e/     # 211 browser, launcher and protocol tests
     MARGIN_E2E_LIVE=1 node --test test/e2e/live.test.js    # 4 tests against the real services
 
 | File | Tests | Subject |
 |------|-------|---------|
 | `test/e2e/core.test.js` | 13 | open, ask, the six kinds of edit, hiding by time, security headers |
+| `test/e2e/agent.test.js` | 10 | no browser: the control protocol (flags, `initialize`, hooks, the in-process tools), the policy and its question, Stop without a new process, a question during an answer, Deeper with `set_model`, the Expand limits, the reader line, usage and its ceiling, a usage limit, the connectors session |
+| `test/e2e/agentui.test.js` | 5 | the same in the page: an Expand block opened and remembered, the confirm line with `Esc` and `Enter`, **Deeper**, a question typed during an answer, the usage chip and the new settings |
 | `test/e2e/edits.test.js` | 21 | marks and labels, gloss as a button, original of a rewrite, notes on a rewritten list item, remove and undo, an edit still being written, ticks, next edit, a folded part of the page, palette and contrast on three pages, pages with a gradient or colours in oklch, reduced motion |
 | `test/e2e/versions.test.js` | 6 | the menu of a passage by mouse and key, every version listed and shown, before and after with the changed words, a table, a narrow window, versions that come and go |
 | `test/e2e/voice.test.js` | 8 | audio on and off, hold Space to talk |
@@ -2728,7 +2953,10 @@ camera by a video of a still face or by a simulated reader (`test/lib/simreader.
 physical simulator `test/lib/sim3d.js`), the browser of the launcher test
 by a script that records its arguments, Hyprland by a socket that replays a recorded reply
 (`test/lib/hypr.js`), `xdg-open` and `grim` by scripts that record theirs. Unit tests never write to the reader's own
-directories. `coachapi.test.js` speaks the wire format itself (`test/e2e/api.js`) and reads what
+directories. The stand-in speaks the control protocol: it answers `initialize`, `interrupt`,
+`set_model` and `get_context_usage`, and itself sends `mcp_message`, `can_use_tool` and
+`hook_callback` requests, so that every path of 7.6.3 to 7.6.5 runs without the network.
+`coachapi.test.js` speaks the wire format itself (`test/e2e/api.js`) and reads what
 the stand-in was started with and was sent; the examples of 7.8 and 7.9 are its output
 (`MARGIN_COACH_EXAMPLES=<file>` writes them).
 
@@ -2811,6 +3039,19 @@ is not used: in this browser it makes every page report `reduce`.
 - A `mailto:` link still opens through Margin's browser instance. So does a web link followed
   through the browser's own menu on a link (right click), which the page does not see.
 - `margin serve` in the foreground also stops after `server.lingerMinutes` without a page.
+- The permission policy (7.6.4) matches words: verbs in tool names, programs and flags in shell
+  commands, path patterns for credentials. A tool named in an unusual way can be judged wrongly.
+  The note-writing session has no shell tool unless `claude.tools` adds one.
+- The connectors session (7.6.7) was tested with the stand-in only. It was not run against the
+  real connectors of an account.
+- Costs are Claude Code's estimates, not a bill. The plan's percentage is known only after a
+  turn reports it, or from Claude Code's cached meter, which can be hours old.
+- An Expand is cut after its 150th word, not at the end of a sentence.
+- A question sent in the moment a turn ends starts a turn of its own instead of joining it.
+- Deeper switches the model of the conversation for one turn; the prompt cache of the other
+  model is not reused, so that turn reads the whole conversation again.
+- The audience of a document is found by phrases ("assumes", "intended for", "prerequisites")
+  in its first 6,000 characters. Stated in other words, it is not found.
 
 ## 12. Why a browser engine
 

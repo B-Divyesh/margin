@@ -1,0 +1,6 @@
+{
+  "name": "margin",
+  "version": "0.2.0",
+  "description": "Margin's reading skills and subagents: explanations for a median reader, kernel-doc style, finding a document's code.",
+  "license": "MIT"
+}

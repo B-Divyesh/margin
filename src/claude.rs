@@ -1,17 +1,34 @@
-//! claude.rs - one long-lived Claude Code process per document.
+//! claude.rs - one long-lived Claude Code process per document, driven over the Agent SDK
+//! control protocol.
 //!
 //! Margin does not talk to an API and holds no credentials. It runs the user's own `claude`
 //! command in print mode with streaming JSON on stdin and stdout, so answers come from the
 //! account the user is signed into in Claude Code.
 //!
-//!     margin ── stdin: {"type":"user",...} ──▶ claude -p --input-format stream-json
-//!            ◀─ stdout: stream_event / assistant / result ──
+//!     margin ── stdin:  user message, control_request (initialize, interrupt, set_model,
+//!            │          get_context_usage), control_response (answers to the CLI)
+//!            ◀─ stdout: stream_event / assistant / user (replay) / result / rate_limit_event,
+//!                       control_request (can_use_tool, mcp_message, hook_callback),
+//!                       control_response (answers to Margin)
 //!
-//! The process is started when a document opens (so the first question does not wait for the
-//! command to boot), kept while the reader keeps asking, stopped after an idle period, and
-//! resumed with --resume so the conversation is not lost.
+//! The control protocol is the one the official Agent SDKs speak; it has no separate wire
+//! specification. Its message shapes follow claude-agent-sdk-python (MIT) and were checked
+//! against the installed CLI (README 9.6). Three threads per process:
 //!
-//! The tool set is fixed to Read, Grep and Glob. Nothing Claude writes is executed.
+//!   reader    reads stdout. A control_request from the CLI is answered by the Host on a
+//!             thread of its own (a permission may wait for the reader's key); a
+//!             control_response is handed to the request that waits for it; everything
+//!             else goes to the turn in flight.
+//!   stderr    keeps the last 2000 characters for error messages.
+//!   turn      the caller of ask(), which writes the question and reads until the result.
+//!
+//! Stop sends the interrupt request and keeps the process: the turn ends with the result
+//! subtype error_during_execution, which is reported as "stopped". A process that does not
+//! answer within 3 s is killed with SIGINT and resumed at the next question.
+//!
+//! A question asked while a turn runs is written at once ("steering"). Claude Code echoes
+//! every user message it takes up (--replay-user-messages): an echo before the result means
+//! the message was folded into the running turn; otherwise one more result follows.
 //!
 //! Every process is started with `--setting-sources` and the value of claude.settingSources
 //! (default ""), so that no user, project or local settings file, hook or CLAUDE.md is loaded:
@@ -22,17 +39,18 @@
 use crate::ops::OpParser;
 use crate::util::{cfg_str, config, now_ms, tail_chars};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// command() - the program and leading arguments that run Claude Code.
 /// MARGIN_CLAUDE_CMD replaces the configured command; the tests use it to substitute a mock.
-fn command() -> (String, Vec<String>) {
+pub fn command() -> (String, Vec<String>) {
     let cmd = std::env::var("MARGIN_CLAUDE_CMD").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| cfg_str("claude", "command"));
     let mut parts = cmd.split_whitespace().map(String::from);
     (parts.next().unwrap_or_else(|| "claude".into()), parts.collect())
@@ -76,6 +94,35 @@ fn sources_failed(with_flag: bool, msg: &str) -> bool {
     true
 }
 
+// ------------------------------------------------------------------------------------ host
+
+/// Cancel - set when Claude Code withdraws a request it sent (control_cancel_request), for
+/// example a permission it asked for before the turn was interrupted.
+#[derive(Clone, Default)]
+pub struct Cancel(Arc<AtomicBool>);
+
+impl Cancel {
+    pub fn cancelled(&self) -> bool { self.0.load(Ordering::SeqCst) }
+    pub fn cancel(&self) { self.0.store(true, Ordering::SeqCst) }
+}
+
+/// Host - what Claude Code calls back into while a session runs.
+///
+/// Each call runs on a thread of its own and may block: a permission can wait for the reader.
+pub trait Host: Send + Sync {
+    /// mcp() - answer one JSON-RPC message for the in-process MCP server @server.
+    /// Return: the JSON-RPC response; Null for a notification.
+    fn mcp(&self, server: &str, msg: &Value) -> Value;
+    /// permit() - answer can_use_tool. @req: {tool_name, input, tool_use_id, ...}.
+    /// Return: {behavior:"allow", updatedInput} or {behavior:"deny", message}.
+    fn permit(&self, req: &Value, cancel: &Cancel) -> Value;
+    /// hook() - answer a hook_callback registered at initialize.
+    /// Return: the hook output, e.g. {continue: true}.
+    fn hook(&self, callback: &str, input: &Value, cancel: &Cancel) -> Value;
+}
+
+// ------------------------------------------------------------------------------------ session
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionCfg {
     pub cwd: PathBuf,
@@ -84,6 +131,37 @@ pub struct SessionCfg {
     /// "" means the configured model, which in turn may be "" for the CLI's default.
     pub model: String,
     pub effort: String,
+    /// Value of --tools: the built-in tools Claude may use.
+    pub tools: String,
+    /// Value of --allowedTools: tools that run without a permission request.
+    pub allowed: Vec<String>,
+    /// Names of in-process MCP servers (type "sdk"), answered by the Host.
+    pub sdk_servers: Vec<String>,
+    /// Plugin directories (--plugin-dir): skills and subagents.
+    pub plugin_dirs: Vec<PathBuf>,
+    /// --setting-sources for this session; None takes claude.settingSources.
+    pub sources: Option<String>,
+    /// Pass --strict-mcp-config: no MCP server but the ones named here.
+    pub strict_mcp: bool,
+    /// Hooks registered at initialize: (event, matcher, callback id).
+    pub hooks: Vec<(String, String, String)>,
+    /// What the session is for, in the usage record: "ask", "connect".
+    pub kind: String,
+}
+
+impl SessionCfg {
+    /// plain() - the settings of a session with read-only tools, no host and no hooks.
+    #[cfg(test)]
+    pub fn plain(cwd: PathBuf, system_prompt: String) -> Self {
+        SessionCfg { cwd, add_dirs: vec![], system_prompt, model: String::new(), effort: String::new(), tools: "Read,Grep,Glob".into(), allowed: vec![], sdk_servers: vec![], plugin_dirs: vec![], sources: None, strict_mcp: true, hooks: vec![], kind: "ask".into() }
+    }
+}
+
+/// TurnOpts - what one question changes for its own turn only.
+#[derive(Default, Clone)]
+pub struct TurnOpts {
+    /// A model for this turn (set_model before it, the session's model again after it).
+    pub model: Option<String>,
 }
 
 enum Line {
@@ -91,25 +169,51 @@ enum Line {
     Eof,
 }
 
+type Writer = Arc<Mutex<Option<ChildStdin>>>;
+type Pending = Arc<Mutex<HashMap<String, Sender<Value>>>>;
+
+/// write_line() - write one JSON line to the process. Return: false if it is gone.
+fn write_line(w: &Writer, v: &Value) -> bool {
+    let mut g = w.lock().unwrap();
+    let Some(s) = g.as_mut() else { return false };
+    let ok = s.write_all((v.to_string() + "\n").as_bytes()).and_then(|_| s.flush()).is_ok();
+    if !ok { *g = None; }
+    ok
+}
+
 struct Inner {
     child: Option<Child>,
-    stdin: Option<ChildStdin>,
+    stdin: Writer,
     rx: Option<Receiver<Line>>,
     session_id: Option<String>,
     stderr: Arc<Mutex<String>>,
     resumed: bool,
+    /// The model the running process reports (system/init).
     model: Value,
     /// The running process was started with --setting-sources.
     with_sources: bool,
+    /// The last total_cost_usd of the running process: the CLI reports a running total.
+    cost_seen: f64,
 }
 
 pub struct Session {
     pub cfg: SessionCfg,
+    host: Option<Arc<dyn Host>>,
     inner: Mutex<Inner>,
     turn: Mutex<()>,
     stop: AtomicBool,
     busy: AtomicBool,
     last_used: AtomicU64,
+    pending: Pending,
+    seq: AtomicU64,
+    /// (a turn takes questions, texts of the user messages written during it, the first included).
+    sent: Mutex<(bool, Vec<String>)>,
+    /// What the process said at initialize and system/init: {initialize, init}.
+    info: Arc<Mutex<Value>>,
+    /// The model to switch to before the next turn, set by switch_model().
+    want_model: Mutex<Option<String>>,
+    /// The model the session runs at after a switch_model(); None: the configured one.
+    normal: Mutex<Option<String>>,
 }
 
 /// kill_later() - ask a process to stop, then make sure it has.
@@ -125,15 +229,48 @@ fn kill_later(mut child: Child, signal: i32) {
     });
 }
 
+/// user_line() - a user message with text and images.
+fn user_line(text: &str, images: &[(String, String)]) -> Value {
+    let mut content = vec![json!({ "type": "text", "text": text })];
+    for (media, data) in images { content.push(json!({ "type": "image", "source": { "type": "base64", "media_type": media, "data": data } })); }
+    json!({ "type": "user", "message": { "role": "user", "content": content }, "parent_tool_use_id": null })
+}
+
+/// replay_text() - the text of a user message Claude Code echoed back, if @m is such an echo.
+fn replay_text(m: &Value) -> Option<String> {
+    if m["type"] != "user" || m["isReplay"] != true || !m["local_command_run"].is_null() { return None; }
+    m["message"]["content"].as_array()?.iter().find(|c| c["type"] == "text").and_then(|c| c["text"].as_str()).map(String::from)
+}
+
+/// result_error() - the message of a failed result.
+fn result_error(m: &Value) -> String {
+    m["result"].as_str().filter(|s| !s.is_empty()).map(String::from)
+        .or_else(|| m["errors"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("; ")).filter(|s| !s.is_empty()))
+        .or_else(|| m["subtype"].as_str().map(String::from)).unwrap_or_else(|| "error".into())
+}
+
 impl Session {
+    #[cfg(test)]
     pub fn new(cfg: SessionCfg, session_id: Option<String>) -> Self {
+        Self::with_host(cfg, session_id, None)
+    }
+
+    /// with_host() - a session whose control requests are answered by @host.
+    pub fn with_host(cfg: SessionCfg, session_id: Option<String>, host: Option<Arc<dyn Host>>) -> Self {
         Session {
             cfg,
-            inner: Mutex::new(Inner { child: None, stdin: None, rx: None, session_id, stderr: Default::default(), resumed: false, model: Value::Null, with_sources: false }),
+            host,
+            inner: Mutex::new(Inner { child: None, stdin: Arc::new(Mutex::new(None)), rx: None, session_id, stderr: Default::default(), resumed: false, model: Value::Null, with_sources: false, cost_seen: 0.0 }),
             turn: Mutex::new(()),
             stop: AtomicBool::new(false),
             busy: AtomicBool::new(false),
             last_used: AtomicU64::new(now_ms()),
+            pending: Default::default(),
+            seq: AtomicU64::new(0),
+            sent: Mutex::new((false, vec![])),
+            info: Arc::new(Mutex::new(json!({}))),
+            want_model: Mutex::new(None),
+            normal: Mutex::new(None),
         }
     }
 
@@ -149,17 +286,35 @@ impl Session {
     pub fn idle_ms(&self) -> u64 {
         now_ms().saturating_sub(self.last_used.load(Ordering::Relaxed))
     }
+    /// info() - {initialize: the CLI's answer to initialize, init: the last system/init}.
+    pub fn info(&self) -> Value {
+        self.info.lock().unwrap().clone()
+    }
+    /// model() - the model the running process reported, or Null.
+    pub fn model(&self) -> Value {
+        self.inner.lock().unwrap().model.clone()
+    }
 
     fn args(&self, resume: Option<&str>, sources: Option<&str>) -> Vec<String> {
         let c = config();
+        let cfg = &self.cfg;
         let pick = |own: &str, key: &str| if own.is_empty() { c["claude"][key].as_str().unwrap_or("").to_string() } else { own.to_string() };
-        let (model, effort) = (pick(&self.cfg.model, "model"), pick(&self.cfg.effort, "effort"));
-        let mut a: Vec<String> = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--include-partial-messages", "--verbose",
-            "--tools", "Read,Grep,Glob", "--permission-mode", "dontAsk", "--disallowedTools", "mcp__*", "--strict-mcp-config", "--system-prompt"].iter().map(|s| s.to_string()).collect();
-        a.push(self.cfg.system_prompt.clone());
+        let model = self.normal.lock().unwrap().clone().unwrap_or_else(|| pick(&cfg.model, "model"));
+        let effort = pick(&cfg.effort, "effort");
+        let mut a: Vec<String> = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--include-partial-messages", "--verbose", "--replay-user-messages",
+            "--permission-mode", "default", "--permission-prompt-tool", "stdio"].iter().map(|s| s.to_string()).collect();
+        a.push("--tools".into()); a.push(cfg.tools.clone());
+        if !cfg.allowed.is_empty() { a.push("--allowedTools".into()); a.push(cfg.allowed.join(",")); }
+        if !cfg.sdk_servers.is_empty() {
+            let servers: serde_json::Map<String, Value> = cfg.sdk_servers.iter().map(|n| (n.clone(), json!({ "type": "sdk", "name": n }))).collect();
+            a.push("--mcp-config".into()); a.push(json!({ "mcpServers": servers }).to_string());
+        }
+        if cfg.strict_mcp { a.push("--strict-mcp-config".into()); }
+        for d in &cfg.plugin_dirs { a.push("--plugin-dir".into()); a.push(d.to_string_lossy().into_owned()); }
+        a.push("--system-prompt".into()); a.push(cfg.system_prompt.clone());
         if !model.is_empty() { a.push("--model".into()); a.push(model); }
         if !effort.is_empty() { a.push("--effort".into()); a.push(effort); }
-        for d in &self.cfg.add_dirs { a.push("--add-dir".into()); a.push(d.to_string_lossy().into_owned()); }
+        for d in &cfg.add_dirs { a.push("--add-dir".into()); a.push(d.to_string_lossy().into_owned()); }
         if let Some(id) = resume { a.push("--resume".into()); a.push(id.to_string()); }
         if let Some(s) = sources { a.push("--setting-sources".into()); a.push(s.to_string()); }
         a
@@ -167,18 +322,34 @@ impl Session {
 
     fn spawn(&self, inner: &mut Inner) -> Result<(), String> {
         let (bin, pre) = command();
-        let sources = setting_sources(None);
+        let sources = setting_sources(self.cfg.sources.as_deref());
         let mut cmd = Command::new(&bin);
         cmd.args(pre).args(self.args(inner.session_id.as_deref(), sources.as_deref())).current_dir(&self.cfg.cwd).env("MARGIN", "1")
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = cmd.spawn().map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { format!("Cannot run \"{bin}\". Install Claude Code and sign in.") } else { format!("Cannot run \"{bin}\": {e}") })?;
+        let writer: Writer = Arc::new(Mutex::new(child.stdin.take()));
         let (tx, rx) = mpsc::channel();
         let stdout = child.stdout.take().unwrap();
+        let (w2, pending, host, info) = (writer.clone(), self.pending.clone(), self.host.clone(), self.info.clone());
         std::thread::spawn(move || {
+            let cancels: Arc<Mutex<HashMap<String, Cancel>>> = Default::default();
             for line in BufReader::with_capacity(64 * 1024, stdout).lines() {
                 let Ok(line) = line else { break };
                 if line.trim().is_empty() { continue; }
-                if let Ok(v) = serde_json::from_str::<Value>(&line) { if tx.send(Line::Msg(v)).is_err() { return; } }
+                let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+                match v["type"].as_str().unwrap_or("") {
+                    "control_request" => answer(&v, host.clone(), &w2, &cancels),
+                    "control_response" => {
+                        let id = v["response"]["request_id"].as_str().unwrap_or("").to_string();
+                        if let Some(waiter) = pending.lock().unwrap().remove(&id) { let _ = waiter.send(v["response"].clone()); }
+                    }
+                    "control_cancel_request" => { if let Some(c) = cancels.lock().unwrap().get(v["request_id"].as_str().unwrap_or("")) { c.cancel(); } }
+                    "keep_alive" => {}
+                    _ => {
+                        if v["type"] == "system" && v["subtype"] == "init" { info.lock().unwrap()["init"] = v.clone(); }
+                        if tx.send(Line::Msg(v)).is_err() { return; }
+                    }
+                }
             }
             let _ = tx.send(Line::Eof);
         });
@@ -193,23 +364,90 @@ impl Session {
                 if t.len() > 4000 { *t = tail_chars(&t, 2000).to_string(); }
             }
         });
-        inner.stdin = child.stdin.take();
+        inner.stdin = writer.clone();
         inner.rx = Some(rx);
         inner.stderr = tail;
         inner.resumed = inner.session_id.is_some();
         inner.with_sources = sources.is_some();
+        inner.cost_seen = 0.0;
         inner.child = Some(child);
+        // The first message is initialize: it registers the hooks. Its answer (commands, models,
+        // agents) is kept for info(); nothing waits for it, since Claude Code reads its input in order.
+        let mut hooks = serde_json::Map::new();
+        for (event, matcher, id) in &self.cfg.hooks {
+            let list = hooks.entry(event.clone()).or_insert_with(|| json!([]));
+            list.as_array_mut().unwrap().push(json!({ "matcher": matcher, "hookCallbackIds": [id] }));
+        }
+        let (id, wait) = self.register();
+        write_line(&writer, &json!({ "type": "control_request", "request_id": id, "request": { "subtype": "initialize", "hooks": if hooks.is_empty() { Value::Null } else { Value::Object(hooks) } } }));
+        let info = self.info.clone();
+        let t0 = Instant::now();
+        std::thread::spawn(move || { if let Ok(r) = wait.recv_timeout(Duration::from_secs(60)) { let mut i = info.lock().unwrap(); i["initialize"] = r["response"].clone(); i["initializeMs"] = json!(t0.elapsed().as_millis() as u64); } });
         Ok(())
+    }
+
+    /// register() - a fresh request id and the channel its control_response arrives on.
+    fn register(&self) -> (String, Receiver<Value>) {
+        let id = format!("mg-{}-{}", std::process::id(), self.seq.fetch_add(1, Ordering::Relaxed));
+        let (tx, rx) = mpsc::channel();
+        self.pending.lock().unwrap().insert(id.clone(), tx);
+        (id, rx)
+    }
+
+    /// control() - send a control request to the running process and wait for its answer.
+    /// @req: e.g. {subtype: "set_model", model: "opus"}.
+    ///
+    /// Return: the response body, Err with the CLI's error, "not running", or "no answer".
+    pub fn control(&self, req: Value, timeout: Duration) -> Result<Value, String> {
+        let w = { let inner = self.inner.lock().unwrap(); if inner.child.is_none() { return Err("not running".into()); } inner.stdin.clone() };
+        let (id, rx) = self.register();
+        if !write_line(&w, &json!({ "type": "control_request", "request_id": id, "request": req })) { self.pending.lock().unwrap().remove(&id); return Err("not running".into()); }
+        let r = rx.recv_timeout(timeout);
+        self.pending.lock().unwrap().remove(&id);
+        match r {
+            Ok(r) if r["subtype"] == "success" => Ok(r["response"].clone()),
+            Ok(r) => Err(r["error"].as_str().unwrap_or("error").to_string()),
+            Err(_) => Err("no answer".into()),
+        }
+    }
+
+    /// context_usage() - {tokens, max, percent} of the conversation, from get_context_usage.
+    pub fn context_usage(&self) -> Option<Value> {
+        let r = self.control(json!({ "subtype": "get_context_usage" }), Duration::from_secs(3)).ok()?;
+        let tokens = r["totalTokens"].as_u64()?;
+        Some(json!({ "tokens": tokens, "max": r["maxTokens"], "percent": r["percentage"] }))
+    }
+
+    /// switch_model() - use @model from the next turn on, without a new process.
+    /// "" is the configured model (Claude Code's default when that is "" too).
+    pub fn switch_model(&self, model: &str) {
+        let m = if model.is_empty() { cfg_str("claude", "model") } else { model.to_string() };
+        let mut normal = self.normal.lock().unwrap();
+        if normal.as_deref() == Some(m.as_str()) { return; }                    // already switched: no request per turn
+        *self.want_model.lock().unwrap() = Some(m.clone());
+        *normal = Some(m);
+    }
+
+    /// normal_model() - the model of this session outside a Deeper turn ("" for Claude Code's default).
+    fn normal_model(&self) -> String {
+        self.normal.lock().unwrap().clone().unwrap_or_else(|| if self.cfg.model.is_empty() { cfg_str("claude", "model") } else { self.cfg.model.clone() })
+    }
+
+    /// set_model() - switch the running process to @model ("" for Claude Code's default).
+    fn set_model(&self, model: &str) -> Result<Value, String> {
+        let r = self.control(json!({ "subtype": "set_model", "model": if model.is_empty() { Value::Null } else { json!(model) } }), Duration::from_secs(5))?;
+        if let Some(m) = r["model"].as_str() { self.inner.lock().unwrap().model = json!(m); }
+        Ok(r)
     }
 
     fn reap(inner: &mut Inner) {
         if let Some(c) = inner.child.as_mut() {
-            if matches!(c.try_wait(), Ok(Some(_)) | Err(_)) { inner.child = None; inner.stdin = None; inner.rx = None; }
+            if matches!(c.try_wait(), Ok(Some(_)) | Err(_)) { inner.child = None; *inner.stdin.lock().unwrap() = None; inner.rx = None; }
         }
     }
 
     fn kill(inner: &mut Inner, signal: i32) {
-        inner.stdin = None;
+        *inner.stdin.lock().unwrap() = None;
         inner.rx = None;
         if let Some(c) = inner.child.take() { kill_later(c, signal); }
     }
@@ -223,10 +461,29 @@ impl Session {
         self.last_used.store(now_ms(), Ordering::Relaxed);
     }
 
-    /// interrupt() - stop the turn in flight. Return: true if there was one.
+    /// interrupt() - stop the turn in flight: the interrupt request is sent at once and the
+    /// process is kept. Return: true if there was a turn.
     pub fn interrupt(&self) -> bool {
         if !self.busy() { return false; }
         self.stop.store(true, Ordering::Relaxed);
+        let w = self.inner.lock().unwrap().stdin.clone();
+        let (id, _rx) = self.register();
+        self.pending.lock().unwrap().remove(&id);                              // nobody waits: ask() sees the result
+        write_line(&w, &json!({ "type": "control_request", "request_id": id, "request": { "subtype": "interrupt" } }));
+        true
+    }
+
+    /// steer() - write a question into the turn in flight.
+    ///
+    /// Claude Code takes it up at its next step, inside the running turn or as the next turn;
+    /// ask() reads on until it is answered either way. Return: false if no turn runs.
+    pub fn steer(&self, text: &str, images: &[(String, String)]) -> bool {
+        if !self.busy() { return false; }
+        let w = self.inner.lock().unwrap().stdin.clone();
+        let mut sent = self.sent.lock().unwrap();
+        if !sent.0 { return false; }                                        // the turn has read its last result
+        if !write_line(&w, &user_line(text, images)) { return false; }
+        sent.1.push(text.to_string());
         true
     }
 
@@ -239,51 +496,89 @@ impl Session {
     /// ask() - send one message and stream the reply.
     /// @text:    the user message (see prompt::build_turn()).
     /// @images:  [(media type, base64 data)] attached to the message.
+    /// @opts:    what changes for this turn only (a model).
     /// @emit:    receives parser events (start, delta, end) and {type:"status", text}.
     ///
-    /// Turns run one at a time, in order. Return: the turn_end payload
-    /// {type, ok, ms, firstMs, model, cost, stray, text, error}; the caller forwards it.
-    pub fn ask(&self, text: &str, images: &[(String, String)], timeout: Duration, emit: &mut dyn FnMut(Value)) -> Value {
+    /// Turns run one at a time, in order; a question for a running turn goes to steer().
+    /// Return: the turn_end payload {type, ok, ms, firstMs, model, cost, stray, text, error,
+    /// steered, limit}; the caller forwards it.
+    pub fn ask(&self, text: &str, images: &[(String, String)], opts: &TurnOpts, timeout: Duration, emit: &mut dyn FnMut(Value)) -> Value {
         let _turn = self.turn.lock().unwrap();
         self.busy.store(true, Ordering::Relaxed);
         self.stop.store(false, Ordering::Relaxed);
+        *self.sent.lock().unwrap() = (true, vec![text.to_string()]);
         let t0 = Instant::now();
         let mut parser = OpParser::new();
         let (mut acc, mut model, mut first_ms) = (String::new(), Value::Null, None::<u64>);
         let (mut saw_delta, mut thinking) = (false, false);
-        let mut content = vec![json!({ "type": "text", "text": text })];
-        for (media, data) in images { content.push(json!({ "type": "image", "source": { "type": "base64", "media_type": media, "data": data } })); }
-        let line = json!({ "type": "user", "message": { "role": "user", "content": content }, "parent_tool_use_id": null }).to_string() + "\n";
+        let line = user_line(text, images);
+        let (mut cost, mut limit) = (0.0f64, Value::Null);
+        let mut restore: Option<String> = None;
 
         let mut attempt = 0;
-        let outcome: Result<(Value, Value), String> = 'turn: loop {
+        let outcome: Result<(), String> = 'turn: loop {
             attempt += 1;
-            let rx = {
+            let (rx, w) = {
                 let mut inner = self.inner.lock().unwrap();
                 Self::reap(&mut inner);
-                if inner.child.is_none() { if let Err(e) = self.spawn(&mut inner) { break Err(e); } }
-                let wrote = inner.stdin.as_mut().map(|s| s.write_all(line.as_bytes()).and_then(|_| s.flush()).is_ok()).unwrap_or(false);
-                if !wrote {
-                    Self::kill(&mut inner, libc::SIGTERM);
-                    if attempt < 2 { continue; }
-                    break Err("Claude is not accepting input.".into());
+                if inner.child.is_some() && inner.rx.is_none() { Self::kill(&mut inner, libc::SIGTERM); }      // its output was left unread: start clean
+                if inner.child.is_none() {
+                    if let Err(e) = self.spawn(&mut inner) { break Err(e); }
+                    self.want_model.lock().unwrap().take();                     // the new process was started with the session's model
                 }
-                inner.rx.take().expect("a running process has a receiver")
+                (inner.rx.take().expect("a running process has a receiver"), inner.stdin.clone())
             };
+            // A model asked for in the settings, then one for this turn only (Deeper): set_model, same process.
+            if let Some(m) = self.want_model.lock().unwrap().take() { if let Err(e) = self.set_model(&m) { eprintln!("margin: could not switch the model to {m}: {e}"); } }
+            restore = None;
+            if let Some(m) = opts.model.as_deref().filter(|m| !m.is_empty()) {
+                match self.set_model(m) { Ok(_) => restore = Some(self.normal_model()), Err(e) => eprintln!("margin: could not switch the model to {m}: {e}") }
+            }
+            if !write_line(&w, &line) {
+                let mut inner = self.inner.lock().unwrap();
+                Self::kill(&mut inner, libc::SIGTERM);
+                if attempt < 2 { continue; }
+                break Err("Claude is not accepting input.".into());
+            }
             let mut heard = false;
+            let mut taken = 0usize;                                          // user messages Claude Code took up
+            let mut interrupted: Option<Instant> = None;
+            let give_back = |rx: Receiver<Line>| { self.inner.lock().unwrap().rx = Some(rx); };
             loop {
                 // Checked on every pass: a reply that streams without pause must still stop at once.
                 let stopped = self.stop.load(Ordering::Relaxed);
                 if stopped || t0.elapsed() > timeout {
-                    Self::kill(&mut self.inner.lock().unwrap(), libc::SIGINT);
-                    break 'turn Err(if stopped { "stopped".into() } else { "timed out".into() });
+                    match interrupted {
+                        None => {
+                            interrupted = Some(Instant::now());
+                            if !stopped { let (id, _r) = self.register(); self.pending.lock().unwrap().remove(&id); write_line(&w, &json!({ "type": "control_request", "request_id": id, "request": { "subtype": "interrupt" } })); }
+                        }
+                        Some(t) if t.elapsed() > Duration::from_secs(3) => {   // no result after the interrupt: end the process, resume later
+                            Self::kill(&mut self.inner.lock().unwrap(), libc::SIGINT);
+                            break 'turn Err(if stopped { "stopped".into() } else { "timed out".into() });
+                        }
+                        _ => {}
+                    }
                 }
                 match rx.recv_timeout(Duration::from_millis(50)) {
                     Ok(Line::Msg(m)) => {
                         heard = true;
                         if let Some(id) = m["session_id"].as_str() { self.inner.lock().unwrap().session_id = Some(id.to_string()); }
+                        if let Some(t) = replay_text(&m) { if self.sent.lock().unwrap().1.iter().any(|s| *s == t) { taken += 1; } continue; }
                         match m["type"].as_str().unwrap_or("") {
-                            "system" if m["subtype"] == "init" => { model = m["model"].clone(); self.inner.lock().unwrap().model = model.clone(); emit(json!({ "type": "status", "text": "connected", "model": model })); }
+                            "system" if m["subtype"] == "init" => {
+                                if model.is_null() || model != m["model"] { model = m["model"].clone(); self.inner.lock().unwrap().model = model.clone(); emit(json!({ "type": "status", "text": "connected", "model": model })); }
+                            }
+                            "system" if m["subtype"] == "api_retry" => {
+                                let why = m["error"].as_str().or(m["error_status"].as_str()).unwrap_or("").to_string();
+                                if why.contains("limit") { limit = json!({ "status": "retrying", "why": why }); crate::usage::limit_seen(&limit); }
+                                emit(json!({ "type": "status", "text": "retrying", "why": why, "attempt": m["attempt"] }));
+                            }
+                            "rate_limit_event" => {
+                                let info = &m["rate_limit_info"];
+                                crate::usage::rate_limit(info);
+                                if info["status"] == "rejected" { limit = info.clone(); emit(json!({ "type": "status", "text": "limit", "resetsAt": info["resetsAt"] })); }
+                            }
                             "stream_event" => {
                                 let e = &m["event"];
                                 let (et, dt) = (e["type"].as_str().unwrap_or(""), e["delta"]["type"].as_str().unwrap_or(""));
@@ -302,7 +597,7 @@ impl Session {
                             "assistant" => {
                                 for c in m["message"]["content"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
                                     if c["type"] == "tool_use" {
-                                        let detail = c["input"]["file_path"].as_str().or(c["input"]["pattern"].as_str()).unwrap_or("");
+                                        let detail = c["input"]["file_path"].as_str().or(c["input"]["pattern"].as_str()).or(c["input"]["block"].as_str()).or(c["input"]["query"].as_str()).unwrap_or("");
                                         emit(json!({ "type": "status", "text": "looking", "tool": c["name"], "detail": detail }));
                                     } else if c["type"] == "text" && !saw_delta {          // no partial messages arrived: use the whole block
                                         let piece = c["text"].as_str().unwrap_or("");
@@ -314,11 +609,16 @@ impl Session {
                             }
                             "result" => {
                                 let failed = m["is_error"] == true;
-                                let (resumed, with_sources) = { let mut inner = self.inner.lock().unwrap(); inner.rx = Some(rx); (inner.resumed, inner.with_sources) };
+                                let total = m["total_cost_usd"].as_f64();
+                                let (resumed, with_sources) = {
+                                    let mut inner = self.inner.lock().unwrap();
+                                    if let Some(t) = total { cost += if t >= inner.cost_seen { t - inner.cost_seen } else { t }; inner.cost_seen = t; }
+                                    (inner.resumed, inner.with_sources)
+                                };
+                                if interrupted.is_some() { self.sent.lock().unwrap().0 = false; give_back(rx); break 'turn Err(if self.stop.load(Ordering::Relaxed) { "stopped".into() } else { "timed out".into() }); }
                                 if failed {
-                                    let msg = m["result"].as_str().map(String::from)
-                                        .or_else(|| m["errors"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("; ")).filter(|s| !s.is_empty()))
-                                        .or_else(|| m["subtype"].as_str().map(String::from)).unwrap_or_else(|| "error".into());
+                                    let msg = result_error(&m);
+                                    let msg = if crate::usage::is_limit(&msg) { limit = json!({ "status": "rejected", "why": msg }); crate::usage::limit_seen(&limit); crate::usage::limit_message(&msg) } else { msg };
                                     if resumed && attempt < 2 && acc.is_empty() && msg.to_lowercase().contains("no conversation found") {
                                         let mut inner = self.inner.lock().unwrap();
                                         inner.session_id = None;
@@ -329,9 +629,17 @@ impl Session {
                                         Self::kill(&mut self.inner.lock().unwrap(), libc::SIGTERM);
                                         continue 'turn;
                                     }
+                                    give_back(rx);
                                     break 'turn Err(msg);
                                 }
-                                break 'turn Ok((m["total_cost_usd"].clone(), Value::Null));
+                                // A question written while this turn ran and not yet taken up gets a result of its own.
+                                {
+                                    let mut sent = self.sent.lock().unwrap();
+                                    if taken < sent.1.len() && taken > 0 { drop(sent); emit(json!({ "type": "status", "text": "writing", "steered": true })); continue; }
+                                    sent.0 = false;
+                                }
+                                give_back(rx);
+                                break 'turn Ok(());
                             }
                             _ => {}
                         }
@@ -342,6 +650,7 @@ impl Session {
                         let tail = inner.stderr.lock().unwrap().trim().lines().last().unwrap_or("").to_string();
                         let resumed = inner.resumed;
                         Self::kill(&mut inner, libc::SIGTERM);
+                        if interrupted.is_some() { break 'turn Err(if self.stop.load(Ordering::Relaxed) { "stopped".into() } else { "timed out".into() }); }
                         if !heard && attempt < 3 && sources_failed(inner.with_sources, &tail) { continue 'turn; }
                         if !heard && resumed && attempt < 2 {                     // the stored session could not be resumed: start a new one
                             inner.session_id = None;
@@ -353,13 +662,45 @@ impl Session {
                 }
             }
         };
+        let steered = { let mut sent = self.sent.lock().unwrap(); sent.0 = false; sent.1.len().saturating_sub(1) };
         let stray = parser.end(&mut |ev| emit(ev.to_json()));
+        if let Some(m) = restore { let _ = self.set_model(&m); }
         if model.is_null() { model = self.inner.lock().unwrap().model.clone(); }
+        if cost > 0.0 { crate::usage::record(&self.cfg.kind, cost); }
         self.busy.store(false, Ordering::Relaxed);
         self.last_used.store(now_ms(), Ordering::Relaxed);
-        let (ok, cost, error) = match outcome { Ok((cost, _)) => (true, cost, Value::Null), Err(e) => (false, Value::Null, Value::String(e)) };
-        json!({ "type": "turn_end", "ok": ok, "ms": t0.elapsed().as_millis() as u64, "firstMs": first_ms, "model": model, "cost": cost, "stray": stray, "text": acc, "error": error })
+        let (ok, error) = match outcome { Ok(()) => (true, Value::Null), Err(e) => (false, Value::String(e)) };
+        json!({ "type": "turn_end", "ok": ok, "ms": t0.elapsed().as_millis() as u64, "firstMs": first_ms, "model": model, "cost": cost, "stray": stray, "text": acc, "error": error, "steered": steered, "limit": limit })
     }
+}
+
+/// answer() - answer one control request from Claude Code, on a thread of its own.
+fn answer(v: &Value, host: Option<Arc<dyn Host>>, w: &Writer, cancels: &Arc<Mutex<HashMap<String, Cancel>>>) {
+    let id = v["request_id"].clone();
+    let req = v["request"].clone();
+    let (w, cancels) = (w.clone(), cancels.clone());
+    let key = id.as_str().unwrap_or("").to_string();
+    let cancel = Cancel::default();
+    cancels.lock().unwrap().insert(key.clone(), cancel.clone());
+    std::thread::spawn(move || {
+        let sub = req["subtype"].as_str().unwrap_or("");
+        let body: Result<Value, String> = match (sub, host.as_ref()) {
+            (_, None) => Err(format!("Margin does not answer {sub} here")),
+            ("mcp_message", Some(h)) => {
+                let r = h.mcp(req["server_name"].as_str().unwrap_or(""), &req["message"]);
+                Ok(json!({ "mcp_response": if r.is_null() { json!({ "jsonrpc": "2.0", "result": {} }) } else { r } }))
+            }
+            ("can_use_tool", Some(h)) => Ok(h.permit(&req, &cancel)),
+            ("hook_callback", Some(h)) => Ok(h.hook(req["callback_id"].as_str().unwrap_or(""), &req["input"], &cancel)),
+            _ => Err(format!("unsupported control request {sub}")),
+        };
+        cancels.lock().unwrap().remove(&key);
+        let response = match body {
+            Ok(b) => json!({ "subtype": "success", "request_id": id, "response": b }),
+            Err(e) => json!({ "subtype": "error", "request_id": id, "error": e }),
+        };
+        write_line(&w, &json!({ "type": "control_response", "response": response }));
+    });
 }
 
 impl Drop for Session {
@@ -397,11 +738,13 @@ pub struct OnceOpts<'a> {
     pub env: &'a [(&'a str, &'a str)],
     /// A handle that stops the call from another thread.
     pub kill: Option<&'a Kill>,
+    /// What the call is for, in the usage record: "coach", "map", ...
+    pub kind: &'a str,
 }
 
 impl Default for OnceOpts<'_> {
     fn default() -> Self {
-        OnceOpts { cwd: None, add_dirs: vec![], system_prompt: "", schema: None, model: "", effort: "", tools: "", timeout: Duration::from_secs(60), setting_sources: None, env: &[], kill: None }
+        OnceOpts { cwd: None, add_dirs: vec![], system_prompt: "", schema: None, model: "", effort: "", tools: "", timeout: Duration::from_secs(60), setting_sources: None, env: &[], kill: None, kind: "once" }
     }
 }
 
@@ -417,7 +760,7 @@ fn strip_fence(s: &str) -> &str {
 /// analysis and for coach turns.
 ///
 /// A start that cannot sign in with --setting-sources is repeated once without the flag, within
-/// the same time limit.
+/// the same time limit. The cost is added to the day's usage under @o.kind.
 ///
 /// Return: (data, text). data is the object that matches the schema, or Null without one.
 /// Err("stopped") when @o.kill was used, Err("Claude took too long") at the time limit.
@@ -469,8 +812,12 @@ fn once_run(prompt: &str, o: &OnceOpts, sources: Option<&str>, deadline: Instant
     };
     let mut m: Value = serde_json::from_str(out.trim()).map_err(|_| { let e = err_tail.lock().unwrap().trim().to_string(); if e.is_empty() { "no output from Claude".to_string() } else { e } })?;
     if let Value::Array(items) = &m { m = items.iter().find(|x| x["type"] == "result").cloned().unwrap_or(Value::Null); }
+    if let Some(usd) = m["total_cost_usd"].as_f64() { crate::usage::record(o.kind, usd); }
     let text = m["result"].as_str().unwrap_or("").to_string();
-    if m["is_error"] == true { return Err(if text.is_empty() { "Claude reported an error".into() } else { text }); }
+    if m["is_error"] == true {
+        if crate::usage::is_limit(&text) { crate::usage::limit_seen(&json!({ "status": "rejected", "why": text })); }
+        return Err(if text.is_empty() { "Claude reported an error".into() } else { text });
+    }
     if o.schema.is_none() { return Ok((Value::Null, text)); }
     let data = if m["structured_output"].is_object() { m["structured_output"].clone() } else { serde_json::from_str(strip_fence(&text)).unwrap_or(Value::Null) };
     if data.is_object() { Ok((data, text)) } else { Err("the reply did not match the schema".into()) }
@@ -504,7 +851,7 @@ mod tests {
         assert!(!sources_failed(false, "Not logged in · Please run /login"), "a process started without the flag is not started again");
         assert!(!sources_failed(true, "mock failure"));
         let d = OnceOpts::default();
-        assert!(d.setting_sources.is_none() && d.env.is_empty() && d.kill.is_none() && d.timeout == Duration::from_secs(60));
+        assert!(d.setting_sources.is_none() && d.env.is_empty() && d.kill.is_none() && d.timeout == Duration::from_secs(60) && d.kind == "once");
         let k = Kill::default();
         let k2 = k.clone();
         assert!(!k.killed());
@@ -517,5 +864,39 @@ mod tests {
         assert_eq!(strip_fence("```json\n{\"a\":1}\n```"), "{\"a\":1}");
         assert_eq!(strip_fence("  {\"a\":1} "), "{\"a\":1}");
         assert_eq!(strip_fence("```\nx\n```"), "x");
+    }
+
+    #[test]
+    fn the_command_line_speaks_the_control_protocol() {
+        let mut cfg = SessionCfg::plain("/tmp".into(), "SYS".into());
+        cfg.sdk_servers = vec!["margin".into()];
+        cfg.allowed = vec!["mcp__margin__read_block".into(), "mcp__margin__outline".into()];
+        cfg.plugin_dirs = vec!["/p/margin-plugin".into()];
+        cfg.tools = "Read,Grep,Glob,Task,Skill".into();
+        let s = Session::new(cfg, None);
+        let a = s.args(Some("sid"), Some(""));
+        let val = |k: &str| a[a.iter().position(|x| x == k).unwrap() + 1].clone();
+        assert_eq!(val("--permission-mode"), "default");
+        assert_eq!(val("--permission-prompt-tool"), "stdio");
+        assert_eq!(val("--tools"), "Read,Grep,Glob,Task,Skill");
+        assert_eq!(val("--allowedTools"), "mcp__margin__read_block,mcp__margin__outline");
+        assert_eq!(val("--mcp-config"), r#"{"mcpServers":{"margin":{"name":"margin","type":"sdk"}}}"#);
+        assert_eq!(val("--plugin-dir"), "/p/margin-plugin");
+        assert_eq!(val("--resume"), "sid");
+        assert_eq!(val("--setting-sources"), "");
+        assert!(a.contains(&"--replay-user-messages".to_string()) && a.contains(&"--strict-mcp-config".to_string()));
+        assert!(!a.iter().any(|x| x.contains("dangerously") || x == "dontAsk"));
+    }
+
+    #[test]
+    fn echoes_and_errors() {
+        let echo = json!({ "type": "user", "isReplay": true, "message": { "content": [{ "type": "text", "text": "q" }] } });
+        assert_eq!(replay_text(&echo).as_deref(), Some("q"));
+        let local = json!({ "type": "user", "isReplay": true, "local_command_run": true, "message": { "content": "<local-command-stdout>Set model</local-command-stdout>" } });
+        assert_eq!(replay_text(&local), None, "the echo of a model switch is not a question");
+        let tool = json!({ "type": "user", "message": { "content": [{ "type": "tool_result" }] } });
+        assert_eq!(replay_text(&tool), None);
+        assert_eq!(result_error(&json!({ "subtype": "error_during_execution", "result": "" })), "error_during_execution");
+        assert_eq!(result_error(&json!({ "errors": ["a", "b"] })), "a; b");
     }
 }

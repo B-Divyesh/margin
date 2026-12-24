@@ -31,7 +31,9 @@ export async function startServer(o = {}) {
 	const token = 'e2e' + Math.random().toString(36).slice(2);
 	const env = {
 		...process.env, MARGIN_DATA_DIR: path.join(dir, 'data'), MARGIN_STATE_DIR: path.join(dir, 'state'), MARGIN_CACHE_DIR: path.join(dir, 'cache'), MARGIN_CONFIG_DIR: path.join(dir, 'config'),
-		MARGIN_TOKEN: token, MARGIN_PORT: '0', MOCK_CLAUDE_LOG: path.join(dir, 'mock.log'), ...o.env,
+		MARGIN_TOKEN: token, MARGIN_PORT: '0', MOCK_CLAUDE_LOG: path.join(dir, 'mock.log'),
+		// the plan meter Claude Code caches; a test never reads the reader's own
+		MARGIN_CLAUDE_JSON: path.join(dir, 'claude.json'), ...o.env,
 	};
 	if (!o.live) env.MARGIN_CLAUDE_CMD = `node ${path.join(ROOT, 'test/mock-claude.js')}`;
 	// MARGIN_E2E_DISK=1 serves web/ from disk (no rebuild between edits); the default tests the files embedded in the binary.
