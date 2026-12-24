@@ -42,6 +42,9 @@ fn remote_forms() {
     assert_eq!(k("/var/cache/repo"), None, "a local path is no forge");
     assert_eq!(k("../other"), None);
     assert_eq!(k("https://github.com/acme"), None, "an owner is not a repository");
+    assert_eq!(k("https://github.com/acme/.."), None, "a name of dots would be a clone destination of ..");
+    assert_eq!(k("https://github.com/-oProxyCommand=x/y"), None, "a name that reads as an option");
+    assert_eq!(k("https://github.com/acme/.github"), Some("github.com/acme/.github".into()));
 }
 
 #[test]

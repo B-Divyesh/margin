@@ -80,7 +80,8 @@ pub fn parse_remote(url: &str) -> Option<RemoteKey> {
     }
     let owner = segs.first()?.trim_start_matches('~').to_lowercase();
     let name = segs.get(1)?.trim_end_matches(".git").to_lowercase();
-    let ok = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+    // A name that is only dots would make a clone destination of `..`; one that starts with `-` reads as an option.
+    let ok = |s: &str| !s.is_empty() && !s.starts_with('-') && !s.chars().all(|c| c == '.') && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
     (ok(&owner) && ok(&name)).then_some(RemoteKey { host, owner, name })
 }
 
