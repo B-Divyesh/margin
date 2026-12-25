@@ -522,23 +522,26 @@ $('recent-unit').addEventListener('change', e => setFilter({ unit: e.target.valu
  *
  *   wide   the three choices for Claude's edits stand in the bar (1100 px and wider);
  *          otherwise they are one button with a popover
+ *   sq0    the chips beside the title shorten (the codebase chip drops its branch)
  *   sq1    tighter spacing            sq2   "Eyes: paused" reads "Eyes" (the dashed outline says paused)
  *   sq3    the shortest Edits face, no kind chip        sq4   the title may shrink to nothing
+ *   sqc    (wide form only) the codebase chip is hidden
  *
  * The title gives way first, but only down to about fourteen characters: below that the next
- * form is tried, and only the last one lets the title go under its six.
+ * form is tried, and only the last one lets the title go under its six. The wide form is kept
+ * with sq0, then sq0 and sq1, then without the codebase chip, before it is given up.
  */
 function fitBar() {
 	if (pop.matches(':popover-open')) return;                              // changing its form would close it; fitted again when it closes
 	const t = $('doc-title'), id = $('doc-id');
 	const room = () => bar.scrollWidth <= bar.clientWidth && id.scrollWidth <= id.clientWidth;
 	const good = () => room() && (t.scrollWidth <= t.clientWidth || t.clientWidth >= 110);
-	bar.classList.remove('sq1', 'sq2', 'sq3', 'sq4');
+	bar.classList.remove('sq0', 'sq1', 'sq2', 'sq3', 'sq4', 'sqc');
 	const wide = innerWidth >= 1100;
 	bar.classList.toggle('wide', wide); pop.toggleAttribute('popover', !wide);
 	if (wide && good()) return;
-	if (wide) { bar.classList.remove('wide'); pop.setAttribute('popover', ''); }
-	for (const c of ['sq1', 'sq2', 'sq3']) { if (good()) return; bar.classList.add(c); }
+	if (wide) { for (const c of ['sq0', 'sq1', 'sqc']) { bar.classList.add(c); if (good()) return; } bar.classList.remove('wide', 'sq0', 'sq1', 'sqc'); pop.setAttribute('popover', ''); }
+	for (const c of ['sq0', 'sq1', 'sq2', 'sq3']) { if (good()) return; bar.classList.add(c); }
 	if (!room()) bar.classList.add('sq4');
 }
 // Not a ResizeObserver on the bar: fitting changes what is in the bar, never its size, and must not call itself.
@@ -1068,9 +1071,9 @@ function toggleSide() {
 }
 // Before the listener above: the one case in which the button does not open or close.
 $('side-toggle').addEventListener('click', e => { if (stage.dataset.dock === 'one' && app.sideOpen && stage.dataset.front !== 'side') { e.stopImmediatePropagation(); front('side'); } }, true);
-/** stepPane() - [ and ]: the tab before or after the one shown; opens the Workspace if it is closed. */
+/** stepPane() - [ and ]: the tab before or after the one shown, among those offered for this document; opens the Workspace if it is closed. */
 function stepPane(d) {
-	const ids = [...panes.keys()]; if (!ids.length) return;
+	const ids = [...panes.values()].filter(p => !p.tab.hidden).map(p => p.id); if (!ids.length) return;
 	const i = ids.indexOf(app.pane);
 	app.showPane(app.sideOpen && i >= 0 ? ids[(i + d + ids.length) % ids.length] : ids[Math.max(0, i)]);
 	front('side');
@@ -1272,7 +1275,7 @@ async function boot() {
 	const ready = checkStatus();
 	app.statusReady = ready;
 	const plugins = await getJson('/api/plugins').then(r => r.plugins.map(n => '/plugins/' + n)).catch(() => []);          // the reader's own, from <config>/plugins/
-	for (const mod of ['/gaze/index.js', '/workspace.js', ...plugins]) {
+	for (const mod of ['/gaze/index.js', '/workspace.js', '/connections.js', ...plugins]) {
 		try { await loadExt(mod); }
 		catch (err) {
 			// A plugin of the reader's own that fails is reported and skipped; the reader goes on working.

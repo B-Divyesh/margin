@@ -60,7 +60,7 @@ test('Claude\'s palette in the document is taken from the tokens', () => {
 
 test('the bar, the ask line, menus, panels, cards, dialogs, explainers and the eye-tracking screens write no pixel value of their own', () => {
 	const out = execFileSync(process.execPath, [new URL('../../scripts/pxcount.mjs', import.meta.url).pathname], { encoding: 'utf8' });
-	for (const f of ['web/app.css', 'web/doc.js', 'web/versions.js', 'web/draw.js', 'web/scene.js', 'web/gaze/screen.js', 'web/gaze/recui.js']) {
+	for (const f of ['web/app.css', 'web/connections.css', 'web/doc.js', 'web/versions.js', 'web/draw.js', 'web/scene.js', 'web/gaze/screen.js', 'web/gaze/recui.js']) {
 		const m = new RegExp(`^${f.replace('.', '\\.')}\\s+(\\d+) stray`, 'm').exec(out);
 		assert.ok(m, `${f} is counted`);
 		assert.equal(+m[1], 0, `${f}: run node scripts/pxcount.mjs -v`);

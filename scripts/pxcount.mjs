@@ -15,7 +15,7 @@ import fs from 'node:fs'; import path from 'node:path'; import { execFileSync } 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const args = process.argv.slice(2), verbose = args.includes('-v'), ref = args.find(a => a !== '-v');
 const read = f => (ref ? execFileSync('git', ['show', `${ref}:${f}`], { cwd: ROOT, encoding: 'utf8' }) : fs.readFileSync(path.join(ROOT, f), 'utf8'));
-const FILES = ['web/app.css', 'web/doc.js', 'web/versions.js', 'web/draw.js', 'web/scene.js', 'web/gaze/screen.js', 'web/gaze/recui.js'];
+const FILES = ['web/app.css', 'web/connections.css', 'web/doc.js', 'web/versions.js', 'web/draw.js', 'web/scene.js', 'web/gaze/screen.js', 'web/gaze/recui.js'];
 
 /** css() - the style text of @file: the whole of a .css, the template strings and quoted rules of a module. */
 function css(file, text) {

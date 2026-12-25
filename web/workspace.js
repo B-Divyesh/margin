@@ -700,9 +700,15 @@ export async function init(app) {
 	}
 	/** correct() - store the reader's correction for this document and set the workspace up again from it. */
 	async function correct(fix) {
-		try { const w = await app.getJson(`/api/doc/${W.docId}/work`, json('PUT', fix)); hidePop(); app.doc.work = w; keepDraft(); app.offerPanes?.(app.doc); setUp(app.doc, true); }
+		try { apply(await app.getJson(`/api/doc/${W.docId}/work`, json('PUT', fix))); }
 		catch (e) { app.toast(`Not changed: ${e.message}`, 5000); }
 	}
+	/** apply() - take a new workspace of this document into use (a correction, a clone); extensions with onWork(doc) hear of it. */
+	function apply(w) {
+		hidePop(); app.doc.work = w; keepDraft(); app.offerPanes?.(app.doc); setUp(app.doc, true);
+		for (const x of app.extensions) { try { x.onWork?.(app.doc); } catch (e) { console.warn('onWork failed', e); } }
+	}
+	Object.assign(W, { correct, apply });          // for connections.js: the codebase chip switches the project
 	chip.setAttribute('aria-haspopup', 'dialog'); chip.setAttribute('aria-expanded', 'false');
 	chip.addEventListener('click', () => { if (pop.hidden) showPop(); else hidePop(); });
 	document.addEventListener('mousedown', e => { if (!pop.hidden && !pop.contains(e.target) && !e.target.closest('#ws-chip, .sys-doc')) hidePop(); });

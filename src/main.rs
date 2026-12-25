@@ -12,6 +12,7 @@ mod assets;
 mod claude;
 mod coach;
 mod connect;
+mod connections;
 mod gazerec;
 mod http;
 mod ops;
@@ -48,6 +49,7 @@ USAGE
     margin serve [--port N]  run the server in the foreground
     margin stop              stop the running server
     margin status            server, browser profile, window class, open windows
+    margin codebase FILE     the codebases a document refers to, with points and reasons
     margin --wm-class        print the class (Wayland app id) of Margin's windows
     margin --version
 
@@ -234,6 +236,7 @@ fn main() {
         }
         Some("stop") => { say(format_args!("{}", if stop_server(Duration::from_secs(3)) { "stopped" } else { "not running" })); Ok(true) }
         Some("status") => { status(); Ok(true) }
+        Some("codebase") => connections::cli(&args[1..]),
         _ => {
             // Everything after "--" is a file name, whatever it starts with.
             let split = args.iter().position(|a| a == "--").unwrap_or(args.len());

@@ -165,7 +165,7 @@ impl Ctx {
         let cwd = self.work.root_of(&doc.id).unwrap_or_else(|| doc.dir.clone());
         let mut sessions = self.sessions.lock().unwrap();
         let old = sessions.get(&doc.id).cloned();
-        let add_dirs = { let mut v = vec![doc.dir.clone(), store::doc_dir(&doc.id)]; let w = crate::work::scratch_dir(&doc.id); if w.is_dir() { v.push(w); } v.retain(|d| *d != cwd); v.dedup(); v };
+        let add_dirs = { let mut v = vec![doc.dir.clone(), store::doc_dir(&doc.id)]; let w = crate::work::scratch_dir(&doc.id); if w.is_dir() { v.push(w); } v.extend(crate::connections::extra_dirs(&doc.id, &cwd)); v.retain(|d| *d != cwd); v.dedup(); v };
         // No model given: the one the session runs at now, which a switch_model() may have changed since its start.
         let model = model.map(String::from).or_else(|| old.as_ref().map(|s| s.current_model())).unwrap_or_default();
         let effort = effort.map(String::from).or_else(|| old.as_ref().map(|s| s.cfg.effort.clone())).unwrap_or_default();
@@ -507,6 +507,10 @@ fn route(ctx: &Arc<Ctx>, req: Request) -> Result<Response, Response> {
             }
             let mut d = doc.to_json();
             d["work"] = ctx.work.summary(ctx, &doc);
+            // the codebases of the document (connections.rs): the chip in the bar, the GitHub tab, the clone offer
+            let root = (d["work"]["mode"] == "project").then(|| PathBuf::from(d["work"]["project"]["root"].as_str().unwrap_or("")));
+            crate::connections::publish(&doc, root.as_deref(), "guess");
+            d["connections"] = crate::connections::summary(&doc, root.as_deref());
             Response::json(200, &json!({ "doc": d, "edits": edits }))
         }
         // The document page and its own assets (images, stylesheets beside it).
@@ -605,7 +609,7 @@ fn route(ctx: &Arc<Ctx>, req: Request) -> Result<Response, Response> {
         (_, ["api", "gaze", "rec", rest @ ..]) => crate::gazerec::handle(&req, rest),
         ("GET", ["plugins", ..]) => match work::route(ctx, &req, &segs) { Some(r) => r?, None => fail(404, "no such route") },
         ("GET", _) if !req.path.starts_with("/api/") => static_file(ctx, &req),
-        _ => match work::route(ctx, &req, &segs) { Some(r) => r?, None => fail(404, "no such route") },
+        _ => match crate::connections::route(ctx, &req, &segs).or_else(|| work::route(ctx, &req, &segs)) { Some(r) => r?, None => fail(404, "no such route") },
     })
 }
 
@@ -634,6 +638,7 @@ fn shutdown(ctx: &Ctx, record: &Path) -> ! {
     for s in ctx.sessions.lock().unwrap().values() { s.close(); }
     for s in ctx.connectors.lock().unwrap().values() { s.close(); }
     ctx.work.shutdown();
+    crate::connections::shutdown();
     if read_json(record).is_some_and(|v| v["pid"] == std::process::id()) { let _ = fs::remove_file(record); }
     std::process::exit(0);
 }
