@@ -666,6 +666,46 @@ Other documents, window, one run each (program output)::
   and without the strips differ by -7.6 to +7.3 ms over all runs, around a 25-68 ms
   read-back. A frame draws at most 6 textured quads.
 
+7.4 Baseline before the crate split (M0)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Key points:
+
+- Recorded with the binary of commit 05a88a8 before milestone M0 changed anything: one
+  crate, ``lto = "thin"``, 78,924,752 bytes.
+- These are the numbers the M0 regression limits compare with (native-plan section 5.4).
+- The window passes the 18 interaction checks and the 22 asking checks of section 9.
+
+Method: as 7.1, on the course document at 1920 x 1080 CSS px, scale 2. Every run went
+through ``systemd-run --user --scope --slice=build.slice`` with no display
+(``WAYLAND_DISPLAY``, ``DISPLAY``, ``HYPRLAND_INSTANCE_SIGNATURE`` and
+``DBUS_SESSION_BUS_ADDRESS`` unset), ``GPUI_HEADLESS=1``, scratch ``XDG_RUNTIME_DIR`` and
+``MARGIN_*_DIR``, and ``MARGIN_PORT=0``. The slice's CPU quota of 600 % shows as "6
+threads available". Load average 0.5; a test compositor of another project ran on the
+machine. 25 December 2026.
+
+Program output of ``python3 tests/tools/gates.py BASE`` over 3 runs of ``margin-native
+bench COURSE`` and 5 runs of ``margin-native shots COURSE OUT``::
+
+    warm first frame       132 / 123 / 129 / 128 / 126                  median 128.00 ms
+    PSS, page loaded       139 / 139.6 / 140.1 / 140.3 / 139.2          median 139.60 MB
+    scroll p99             4.45 / 5.36 / 6.58 / 7.36 / 4.67             median 5.36 ms
+    PSS after scrolling    115.2 / 114.9 / 115.5 / 115.9 / 100.8        median 115.20 MB
+    open to first screen   120.8 / 107.9 / 114.9                        median 114.90 ms
+    strip paint median     9 / 8.2 / 8.9                                median 8.90 ms
+    edit repaint           17.4 / 19.1 / 20.6                           median 19.10 ms
+
+``shots ../test/fixtures/sample.html OUT --interact --edits tests/edits/sample.edits.json``:
+``interaction: 0 failed``, 18 checks ``ok``. ``shots ../test/fixtures/sample.html OUT --w
+1280 --h 900 --ask`` against a scratch ``margin serve`` with test/mock-claude.js:
+``asking: 0 failed``, 22 checks ``ok``.
+
+Note: scroll p99 is above the M0 limit of 6.5 ms in 2 of these 5 runs, and edit repaint
+above the limit of 20 ms in 1 of 3. The limits are checked on the medians.
+
+A crate-only rebuild with this profile took 212-218 s (native-plan section 3.1, observed
+before M0; not measured again here).
+
 8. What fails and what is missing
 ---------------------------------
 
