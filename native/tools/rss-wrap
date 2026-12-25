@@ -1,0 +1,24 @@
+#!/usr/bin/env python3
+"""rss-wrap - a RUSTC_WRAPPER that logs the peak memory and time of every compiler run.
+
+    RUSTC_WRAPPER=native/tools/rss-wrap RSS_LOG=FILE cargo build ...   (native/x does this
+                                                                      when MARGIN_RSS_LOG is set)
+
+Cargo runs it as ``rss-wrap RUSTC ARGS...``. It runs rustc and appends one tab-separated line
+to $RSS_LOG (default ./rss.tsv): crate name, crate type, peak RSS in MB (ru_maxrss of
+os.wait4(), which covers the linker rustc waits for), seconds, and the exit: a code, or
+the signal that killed it (SIGKILL when build.slice's memory limit stops it).
+"""
+import os, signal, sys, time
+
+argv = sys.argv[1:]
+arg = lambda k: argv[argv.index(k) + 1] if k in argv and argv.index(k) + 1 < len(argv) else "-"
+t0 = time.monotonic()
+pid = os.posix_spawnp(argv[0], argv, os.environ)
+_, status, ru = os.wait4(pid, 0)
+code = os.waitstatus_to_exitcode(status)
+how = signal.Signals(-code).name if code < 0 else str(code)
+line = f"{arg('--crate-name')}\t{arg('--crate-type')}\t{ru.ru_maxrss / 1024:.1f}\t{time.monotonic() - t0:.2f}\t{how}\n"
+with open(os.environ.get("RSS_LOG", "rss.tsv"), "a") as f:
+    f.write(line)
+sys.exit(128 - code if code < 0 else code)

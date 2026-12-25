@@ -1,0 +1,14 @@
+#!/bin/sh
+# cargo-locked - cargo for the root crate, under the build lock that native/x takes
+# (native/README section 2; native-plan section 3.5), so that a root build and a native
+# build never run at the same time.
+#
+#     scripts/cargo-locked build --release
+#
+# The lock is $MARGIN_BUILD_LOCK, else $XDG_RUNTIME_DIR/margin-build.lock. flock -o closes
+# it in cargo, so a program that cargo starts (cargo run) does not keep it.
+lock=${MARGIN_BUILD_LOCK:-${XDG_RUNTIME_DIR:-/tmp}/margin-build.lock}
+if ! flock -n -o "$lock" true; then
+	echo "cargo-locked: waiting for the build lock $lock" >&2
+fi
+exec flock -o "$lock" cargo "$@"

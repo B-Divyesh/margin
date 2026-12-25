@@ -1,0 +1,108 @@
+#!/bin/bash
+# x - build, test and run margin-native's workspace under the build lock (native-plan 3.5).
+#
+#     native/x build [ARGS]      cargo build --release --workspace ARGS (--bin NAME: one binary)
+#     native/x test [ARGS]       cargo test --release --workspace ARGS
+#     native/x shots SUITE|ARGS  build margin-shots and run it headless: no display, scratch
+#                                Margin directories, port 0. SUITE is interact (the 18 checks
+#                                of README 9), ask (the 22 asking checks), or margin-shots' own
+#                                arguments: FILE OUTDIR [options]
+#     native/x deps              fail when a crate other than the UI crates depends on gpui
+#     native/x times             the build log
+#
+# Every cargo run takes flock on $MARGIN_BUILD_LOCK (default $XDG_RUNTIME_DIR/margin-build.lock;
+# scripts/cargo-locked takes the same lock for the root crate), refuses to start with less than
+# 1.0 GB free, runs without a RUSTC_WRAPPER (sccache caches neither binaries nor incremental
+# units), and appends a line to $CARGO_TARGET_DIR/build-times.tsv (default native/target):
+# date, command, the crates compiled, seconds, exit status, bytes in the target directory.
+# MARGIN_RSS_LOG=FILE runs every rustc under tools/rss-wrap, which logs its peak memory.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+target=${CARGO_TARGET_DIR:-$here/target}
+lock=${MARGIN_BUILD_LOCK:-${XDG_RUNTIME_DIR:-/tmp}/margin-build.lock}
+min_free=1000000000
+
+die() { echo "x: $*" >&2; exit 1; }
+
+# locked CMD [ARGS] - one cargo command for the whole workspace, under the lock, logged
+locked() {
+	local cmd=$1; shift
+	local at=$target; [ -d "$at" ] || at=$here
+	local free; free=$(df -B1 --output=avail "$at" | tail -1 | tr -d ' ')
+	[ "$free" -ge "$min_free" ] || die "only $((free / 1000000)) MB free on the disk of $at; at least $((min_free / 1000000)) MB are needed (native-plan 3.4)"
+	exec 9>>"$lock"
+	if ! flock -n 9; then echo "x: waiting for the build lock $lock" >&2; flock 9; fi
+	if [ -n "${MARGIN_RSS_LOG:-}" ]; then
+		export RUSTC_WRAPPER=$here/tools/rss-wrap RSS_LOG=$MARGIN_RSS_LOG
+	else
+		export RUSTC_WRAPPER=
+	fi
+	local err; err=$(mktemp)
+	local t0=$EPOCHREALTIME st=0
+	# cargo's standard error goes to the terminal and to $err, where the crates compiled are read
+	{ (cd "$here" && cargo "$cmd" --release --workspace "$@") 2>&1 1>&3 | tee "$err" 1>&2; st=${PIPESTATUS[0]}; } 3>&1
+	local secs; secs=$(awk "BEGIN { printf \"%.1f\", $EPOCHREALTIME - $t0 }")
+	local built; built=$(sed -n 's/^ *Compiling \([^ ]*\) .*/\1/p' "$err" | paste -sd, -)
+	rm -f "$err"
+	mkdir -p "$target"
+	[ -s "$target/build-times.tsv" ] || printf 'date\tcommand\tcompiled\tseconds\tstatus\ttarget_bytes\n' > "$target/build-times.tsv"
+	printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$(date -Is)" "$cmd $*" "${built:--}" "$secs" "$st" "$(du -sb "$target" | cut -f1)" >> "$target/build-times.tsv"
+	return "$st"
+}
+
+# headless BIN [ARGS] - run BIN with no display and Margin's directories in a scratch folder
+headless() {
+	local s; s=$(mktemp -d)
+	mkdir -p "$s"/{state,data,config,cache,run,xdgstate}
+	chmod 700 "$s/run"
+	local slice=()
+	# as the cargo and node shims of this machine do: inside build.slice when Claude Code runs it
+	if [ -n "${CLAUDECODE:-}" ] && ! grep -q '/build.slice/' /proc/self/cgroup 2>/dev/null && command -v systemd-run >/dev/null; then
+		slice=(systemd-run --user --scope --quiet --collect --slice=build.slice --)
+	fi
+	local st=0
+	"${slice[@]}" env -u WAYLAND_DISPLAY -u DISPLAY -u HYPRLAND_INSTANCE_SIGNATURE -u DBUS_SESSION_BUS_ADDRESS \
+		GPUI_HEADLESS=1 MARGIN_PORT=0 XDG_RUNTIME_DIR="$s/run" XDG_STATE_HOME="$s/xdgstate" \
+		MARGIN_STATE_DIR="$s/state" MARGIN_DATA_DIR="$s/data" MARGIN_CONFIG_DIR="$s/config" MARGIN_CACHE_DIR="$s/cache" \
+		"$@" || st=$?
+	rm -rf "$s"
+	return "$st"
+}
+
+case "${1:-}" in
+build | test)
+	locked "$@"
+	;;
+shots)
+	shift
+	# a suite's pictures stay in $X_SHOTS_OUT, default target/shots/SUITE, to be looked at
+	out=${X_SHOTS_OUT:-$target/shots/${1:-}}
+	case "${1:-}" in
+	interact) shift; set -- "$here/../test/fixtures/sample.html" "$out" --interact --edits "$here/tests/edits/sample.edits.json" "$@" ;;
+	ask)
+		shift
+		set -- "$here/../test/fixtures/sample.html" "$out" --w 1280 --h 900 --ask "$@"
+		# the server and the stand-in Claude of this checkout, unless named
+		[ -n "${MARGIN_BIN:-}" ] || { [ -x "$here/../target/release/margin" ] && export MARGIN_BIN=$here/../target/release/margin; } || die "ask needs MARGIN_BIN (the margin server); build the root crate or name it"
+		export MARGIN_CLAUDE_CMD=${MARGIN_CLAUDE_CMD:-node $here/../test/mock-claude.js}
+		;;
+	esac
+	locked build --bin margin-shots
+	# the lock stays held while the harness runs: another checkout's build would replace the binary
+	headless "$target/release/margin-shots" "$@"
+	;;
+deps)
+	# crates of this workspace that depend on gpui, directly or not (native-plan 2.3)
+	users=$(cd "$here" && cargo tree --workspace -e normal -i gpui --prefix none 2>/dev/null | sed -n 's/^\(margin-[a-z-]*\) v[^ ]* (\/.*/\1/p' | sort -u)
+	echo "$users"
+	bad=$(echo "$users" | grep -vxE 'margin-(shell|reader|eyes|term|work|native|shots)' || true)
+	[ -z "$bad" ] || die "these crates must not depend on gpui: $bad"
+	;;
+times)
+	column -t -s $'\t' "$target/build-times.tsv"
+	;;
+*)
+	sed -n '2,19s/^# \{0,1\}//p' "$0"
+	exit 2
+	;;
+esac
