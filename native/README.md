@@ -3,8 +3,10 @@ margin-native
 
 :Date: 25 December 2026
 :Source files: native/src/*.rs, native/tests/parity.rs, native/tests/parity/*,
-               native/tests/parity/fixtures/*.html, native/tests/edits/*.edits.json
-:Status: prototype. Reads HTML, Markdown, text and PDF; shows Claude's edits read-only.
+               native/tests/parity/fixtures/*.html, native/tests/edits/*.edits.json,
+               native/tests/tools/*.py
+:Status: prototype. Reads HTML, Markdown, text and PDF; shows Claude's edits and asks
+         Claude through the Margin server (section 5.2).
 
 This document describes margin-native, a reader window for Margin documents that needs no
 browser, and the measurements that decide whether it can replace the browser view.
@@ -16,7 +18,9 @@ browser, and the measurements that decide whether it can replace the browser vie
 
 margin-native opens one file in a window. Blitz (Stylo, Taffy, Parley) lays out and paints
 the page on a document thread; vello_cpu rasterises it into strips; gpui shows the strips
-with ``paint_image`` and draws everything else itself (passage mark, outline, find bar).
+with ``paint_image`` and draws everything else itself (passage mark, outline, find bar,
+ask bar, versions). A third thread talks to the Margin server: the window is one more page
+of it, as a browser tab is, and Claude's answers stream into the document as edits.
 
 Note: gpui 0.3 cannot host a foreign wgpu surface on Linux, so the page reaches the GPU as
 CPU-painted images. This is the main cost of the design (section 7.3).
@@ -32,6 +36,11 @@ CPU-painted images. This is the main cost of the design (section 7.3).
                     │   paint prefetch strips ─── Tile ───────► keep packed
                     ▼                                           ▼
                blocks: ids, edits (blocks.rs, edits.rs)     keys, wheel, mouse, clipboard
+                    ▲                                           │ ask, stop, x, u, v
+                    │ Cmd::Edit (begin, update, commit)         ▼
+                    └──────────────────────────────────── server thread (client.rs)
+                                                            POST /api/doc/:id/ask ...
+                                                            GET /api/doc/:id/events (SSE)
 
 2. Build and run
 ----------------
@@ -42,6 +51,9 @@ CPU-painted images. This is the main cost of the design (section 7.3).
     cargo build --release                  # 8.5 min cold on 3 jobs, 3.5-4 min for the crate alone
     target/release/margin-native FILE      # .html .htm .md .markdown .txt .pdf
     target/release/margin-native FILE --edits path/to/edits.json --dark
+
+Note: the window opens its document through the Margin server, and starts ``margin
+serve`` when none runs (section 5.2). ``--no-server`` reads without it.
 
 Options:
 
@@ -55,6 +67,9 @@ Options:
     ``--no-edits`` turns that off. The other commands read it only with ``--auto-edits``.
 ``--dark``, ``--light``
     Fix the colour scheme. Without them the window follows the system.
+``--no-server``
+    Do not open the document through the Margin server: no ask bar answers, edits are
+    read from Margin's store only. ``--edits FILE`` implies it.
 ``--w``, ``--h``, ``--scale``
     Size of the offscreen window of the ``bench``, ``png`` and ``shots`` commands.
 
@@ -66,6 +81,10 @@ Environment:
 ``XDG_STATE_HOME``
     The window keeps its last size in ``$XDG_STATE_HOME/margin-native/window.json``
     (default ``~/.local/state/margin-native``).
+``MARGIN_STATE_DIR``, ``MARGIN_BIN``
+    Where the Margin server records itself (``server.json``; default
+    ``$XDG_STATE_HOME/margin``), and the program started as ``MARGIN_BIN serve`` when no
+    server runs (default ``margin`` on the PATH). Section 5.2.
 
 Commands for measurement and tests (no window on the desktop):
 
@@ -79,11 +98,12 @@ Commands for measurement and tests (no window on the desktop):
     One viewport painted by the engine alone.
 ``bench FILE``
     The gates measured on the document thread (section 7).
-``shots FILE OUTDIR [--interact] [--pre-dark|--pre-light] [--pre-w W]``
+``shots FILE OUTDIR [--interact] [--ask] [--pre-dark|--pre-light] [--pre-w W]``
     The real Reader view in a gpui window drawn by gpui's headless Vulkan renderer:
     PNGs, frame timing, memory, and with ``--interact`` the key, wheel, mouse and clipboard
-    checks of section 9. ``--pre-*`` start the document thread with another scheme or width
-    than the window has, as a start with a wrong guess does (section 3.4).
+    checks of section 9. ``--ask`` asks Claude through a Margin server of its own with a
+    stand-in Claude (section 9). ``--pre-*`` start the document thread with another scheme
+    or width than the window has, as a start with a wrong guess does (section 3.4).
 
 Warning: ``shots`` and ``bench`` must run with ``GPUI_HEADLESS=1`` and without
 ``WAYLAND_DISPLAY``/``DISPLAY`` when a desktop is running; they never open a window.
@@ -116,24 +136,50 @@ A strip is painted once and redrawn by the GPU on every scroll frame.
 3.2 Chunked open
 ~~~~~~~~~~~~~~~~
 
-``source::split`` cuts the HTML at direct children of main/article/body once 24 KB have
-passed, keeping tags balanced. The first part is parsed and laid out; each further part is
-appended with ``reparent_children`` between paints.
+``source::split`` cuts the HTML at direct children of main/article/body, keeping tags
+balanced. The first part holds about 24 KB; the parts after it double in size, 24, 48, 96
+KB and so on up to 512 KB (``engine::FIRST_PART``, ``NEXT_PART``, ``MAX_PART``). The first
+part is parsed and laid out; each further part is appended between paints.
+
+Each part costs a style and layout pass over the page so far, so equal parts made the open
+quadratic: with doubling parts the passes add up to about twice one whole layout. The cap
+bounds how long the document thread is busy with one part, during which strips for a
+scroll wait.
+
+A part is parsed in pieces of about 24 KB of whole children (``source::PIECE``):
+``set_inner_html`` takes time that grows with the square of the children of the fragment
+(a 512 KB part of 17,000 paragraphs took 2.4 s to parse, its 24 KB pieces 4 ms each).
 
 A page the source cut cannot split (implied end tags, as in the Lua manual; a raw tag in
 Markdown, as in Margin's README) is parsed whole by html5ever, so the tree is the one a
 browser builds, and cut in the DOM instead (``engine::detach_parts``): the children of the
-content element after the first ~24 KB are detached and appended again one run per step.
+content element after the first ~24 KB are detached and appended again, in runs of the
+same doubling sizes.
 
-::
+Warning: Blitz's ``query_selector`` finds a next sibling by searching the parent's
+children. Over an element with 68,000 children one query took 6 s. margin-native walks the
+tree itself (``blocks::walk``) for the stacked-table labels, the outline, the SVG colours
+and the content element.
 
-    page                   cut       parts after the first  first screen painted  whole page laid out
-    course document        source    13                     110.5 ms              340.1 ms
-    Lua 5.4 manual         DOM       20                     143.3 ms              394.3 ms
-    Margin README.md       DOM       12                     109.8 ms              244.3 ms
+1920 x 1080 CSS px, load average 2-4 (program output of ``margin-native bench FILE``; the
+synthetic pages are written by ``tests/tools/bigpage.py``)::
 
-(program output of ``margin-native bench FILE``; first screen counted from the start of the
-document thread.)
+    page                         cut     parts after the first  first screen painted  whole page laid out
+    Margin README.md             DOM     4 (max 49.8 ms)        113.3 ms              238.2 ms
+    15,000 paragraphs, 0.8 MB    source  6 (max 291.7 ms)        89.2 ms              742.4 ms
+    68,000 paragraphs, 2.0 MB    source  8 (max 606.9 ms)       100.1 ms             2480.9 ms
+
+The 2.0 MB page at 1280 x 900 CSS px, one run each (program output; the part sizes are set
+with ``MARGIN_NATIVE_MAX_PART`` in KB)::
+
+    doubling, up to 512 KB:       first screen   106.3 ms, whole page  2658.3 ms (8 parts, median 309.9 ms, max 628.5 ms)
+    doubling, no cap:             first screen    76.5 ms, whole page  2310.1 ms (7 parts, median 194.0 ms, max 820.4 ms)
+    24 KB parts (previous build): first screen    76.8 ms, whole page 10893.9 ms (82 parts, median 110.7 ms, max 189.9 ms)
+    whole page at once (--whole): first screen  1926.6 ms, whole page  1766.5 ms
+
+Before the walks and the pieces, the same page with 24 KB parts took 289,761 ms to lay
+out (82 parts, median 899 ms; program output, load average 7), and with doubling parts
+30,798 ms.
 
 3.3 Fidelity fixes
 ~~~~~~~~~~~~~~~~~~
@@ -143,6 +189,11 @@ SVG colours
     figures drew black. ``svgfix.rs`` collects every value, resolves them with Stylo in a
     small probe document with the page's head, and rewrites the attributes before parsing.
     The original stays in ``data-mg-<attr>`` so a change of colour scheme resolves again.
+    The probe also carries Margin's style sheet and the page's tone (``data-mg-tone``), so
+    ``var(--mg-accent)`` in Claude's drawings resolves to rgb(109, 40, 168) on a light
+    ground and rgb(201, 160, 247) on a dark one (test ``claude_accent_follows_the_tone``);
+    before, it resolved to nothing and drew black. A drawing that arrives while Claude
+    writes has its new values resolved before it is placed.
 Fonts
     The page's Google Fonts (Source Serif 4, IBM Plex Sans and Mono, JetBrains Mono) are
     bundled (assets/fonts, OFL) and registered under their CSS family names. The network
@@ -188,10 +239,24 @@ tree: computed ``display`` and ``visibility``, ``text-transform``, line breaks a
 boxes and SVG ``<text>`` (Chrome lays it out as a block), tabs between table cells, and
 ``textContent`` for a block with a ``display: none`` ancestor (closed <details>).
 
-``innerText`` details taken from Chrome with tests/parity/fixtures/edge.html: <textarea>
-and <noscript> are left out; a <select> reads as its options, one per line;
-``capitalize`` upper-cases after any character that is not a letter, digit, apostrophe
-(' or ’) or a combining mark ("Don't Stop-Me Now", "3d-Print E-Mail").
+``innerText`` details taken from Chrome with tests/parity/fixtures/edge*.html:
+
+- <textarea> and <noscript> are left out; a <select> reads as its options, one per line.
+- ``capitalize`` upper-cases after any character that is not a letter, digit, apostrophe
+  (' or ’) or a combining mark ("Don't Stop-Me Now", "3d-Print E-Mail").
+- The fallback content of <canvas>, <video>, <audio>, <iframe> and <object> is not text
+  (an <object> figure hashes as its caption alone).
+- MathML: every element inside <math> is on a line of its own, <math> itself only when
+  ``display="block"``; a one-letter <mi> without ``mathvariant`` reads as its Mathematical
+  Italic letter (h as U+210E); <annotation> is left out. ``x + 1`` reads ``𝑥\n+\n1``.
+- ``text-transform: uppercase`` under ``lang="tr"`` or ``"az"`` (the page's own lang, read
+  before ``prepare()`` removes it) maps i to İ and ı to I: "İSTANBUL ILIK".
+
+Tree walks keep their own stack and stop at 4000 levels; the document thread and the
+commands run on 256 MB stacks (``worker::DOC_STACK``, address space only), because Blitz
+styles and lays out recursively: before, 600 nested elements overflowed the 2 MB stack
+and aborted. A page nested 1000 deep is in ``cargo test``; one nested 4000 deep opened in
+the window harness (program output: first frame 635 ms, 0 frames with a strip missing).
 
 Parity, web reader against margin-native (program output, section 9 commands)::
 
@@ -203,6 +268,8 @@ Parity, web reader against margin-native (program output, section 9 commands)::
     prd: web 11 blocks, native 11, same id in the same place 11 (100.0 %)
     edge: 32/32 ids equal in order (native 32 blocks)
     fragment: 13/13 ids equal in order (native 13 blocks)
+    edge2: 37/37 ids equal in order (native 37 blocks)
+    edge3: 8/8 ids equal in order (native 8 blocks)
     course: 619/619 ids equal in order (native 619 blocks)
     course part 2: 197/197 ids equal in order (native 197 blocks)
     Lua 5.4 manual: 2166/2166 ids equal in order (native 2166 blocks)
@@ -210,7 +277,8 @@ Parity, web reader against margin-native (program output, section 9 commands)::
 
 edge.html holds the cases a review found (emoji in a list item, ``text-transform``,
 form fields, <noscript>, repeated text); fragment.html is a page without <body> whose
-text starts with a non-ASCII letter right after ``<``, with implied end tags.
+text starts with a non-ASCII letter right after ``<``, with implied end tags; edge2.html
+and edge3.html hold fallback content, MathML (with KaTeX's markup) and Turkish text.
 
 Note: the two course documents are private; their web ids are not in the repository. The
 fixture ids are in tests/parity/web/ and checked by ``cargo test``.
@@ -221,6 +289,13 @@ fixture ids are in tests/parity/web/ and checked by ``cargo test``.
 ``edits.rs`` reads edits.json, leaves out removed edits, orders by time and places each
 edit as web/doc.js does: on its block, else after ``prev``, before ``next``, at the end of
 its section, else at the end. An edit whose block is in a part not yet loaded waits for it.
+
+Where a passage is rewritten, its edits go where the passage shows (web/doc.js
+``#visibleEl()``, ``#rehome()``): a gloss on its words is looked for in the rewrite that
+shows, a note on a list item or definition goes inside the rewrite of the item, and moves
+back when the reader chooses the author's text. A rewrite of a table that holds no
+<table> is a note: the table stays (``tests/edits/tricky.edits.json``,
+``table.edits.json``).
 
 =========  ============================================================================
 note, ask  ``aside.mg.mg-note`` with byline and sanitised body
@@ -233,15 +308,20 @@ scene      a placeholder: scenes play in the web view only
 
 ``sanitize.rs`` parses a fragment in an inert document and keeps only DOMPurify's
 ``NOTE_TAGS`` with ``colspan``/``rowspan`` for notes, and an SVG allow-list without
-style, image, foreignObject, a, use, script, animate, set, ``style`` and ``href``. Key ``h``
-hides all edits and shows the replaced originals; ``h`` again restores them.
+style, image, foreignObject, a, use, script, animate, set, ``style`` and ``href``. As
+DOMPurify does, an element that is not allowed is removed and its content kept, except
+for the elements of ``DEFAULT_FORBID_CONTENTS`` (script, style, math, svg in a note,
+video, iframe, noscript, title and the rest of that list), whose content goes with them:
+``<p>See <a href="...">the paper</a></p>`` keeps "the paper". Whether a content is markup
+at all is the web reader's test, ``/<\w+[\s>]/``. Key ``h`` hides all edits and shows the
+replaced originals; ``h`` again restores them.
 
 Rewrite versions
     Several rewrites of one block are versions; ``edits::refresh`` picks the one to show as
     ``refreshFilter()`` in web/doc.js does. A version's rank is ``max(t, pick)``; the highest
     rank wins, the later one on a tie. When the block's latest ``undone`` is above the
-    winner's rank, the author's text shows and no version does. The reader picks and undoes
-    in the web view; margin-native reads ``pick`` and ``undone`` from edits.json.
+    winner's rank, the author's text shows and no version does. Key ``v`` compares the
+    versions and makes one show (5.1); the choice is stored as ``pick`` or ``undone``.
 Gloss
     A click on a glossed phrase shows its meaning under it (``data-open`` on the
     ``span.mg-gloss``, the rule of mg_style.css); a second click, or a click on the
@@ -260,11 +340,107 @@ test/fixtures/sample.html (program output, abridged)::
 
 (the comments on the right are not program output.)
 
+5.1 Asking Claude
+~~~~~~~~~~~~~~~~~
+
+Key points:
+
+- ``/`` opens the ask bar for the marked passage; the answer streams into the page.
+- The window makes and stores the edits; the server only runs Claude (as for the web).
+- ``x``, ``u`` and ``v`` remove, bring back and compare edits, stored at once.
+
+The question is about the focus: the marked passage, else the passage on the reading
+line, 38 % down the window (web/doc.js ``pickFocus()``). ``Cmd::Ask`` asks the document
+thread for the request body, as web/doc.js ``context()`` builds it::
+
+    {turn, question, spoken: false, deep,
+     focus: {block: {id, tag, text}, source: "click" | "reading line", confidence},
+     selection,                           the selected text, at most 1500 characters
+     nearby: [{id, tag, text}, ...],      the 3 passages before and the 3 after
+     position,                            the passage's section
+     edits: [...]}                        edits on those passages, oldest first
+
+The answer arrives on the document's event stream as ``{kind: "claude", turn, type}``
+and is applied as web/app.js ``onClaude()`` and ``endTurn()`` apply it:
+
+=================  ==============================================================
+start              an edit begins at ``attrs.after`` or ``attrs.block`` if that is a
+                   passage of the page, else at the focus; it shows at once, marked
+                   ``mg-live`` (``EditCmd::Begin``)
+delta              more content: the body is parsed again, a tag still open at the end
+                   cut off (``EditCmd::Update``). Pieces that arrive together cost one
+                   layout: the document thread applies the latest content once its
+                   queue is empty
+end                the edit is finished and sanitised (``EditCmd::Commit``); the window
+                   POSTs its record to ``/api/doc/:id/edits``. A note without words,
+                   a gloss whose phrase is not there, are taken out
+turn_end           ops without an end are taken out; a reply without tags becomes a
+                   note; the ask bar says ``stopped``, ``Nothing to add: ...``, ``No
+                   edit was made. Try asking more specifically.`` or the time taken
+status, steered    the ask bar's status line (``looking at ...``, ``writing ...``)
+goto, point        the view goes to the passage, the mark is put on it
+open, propose,     the Workspace's: the ask bar says the answer has a part for the
+hint, step         web reader
+=================  ==============================================================
+
+``Esc`` (or the Stop button) POSTs ``/api/doc/:id/stop``; the server ends the op being
+written, so what Claude wrote before Stop stays as a note, as in the web reader.
+A question asked while an answer runs goes into it (the server answers ``steered``).
+
+``x`` removes the edit under the mark (the one clicked, else the newest on the passage;
+an edit still being written cannot be removed: ``Esc`` stops it) and PATCHes
+``{removed: true}``; ``u`` brings back the last one removed, in its place, with
+``{removed: false}``. ``v`` lists the versions of the marked passage, the author's text
+first, and shows the one selected beside the one before it: words taken out struck through
+on red, words put in underlined on green (a longest common subsequence of the words).
+``Enter`` makes the selected version show and stores ``pick`` on it, or ``undone`` on all
+rewrites for the author's text, with the time rule of web/doc.js ``choose()``.
+
+The ask bar takes typing, Backspace, Ctrl+U (clear), Ctrl+V (paste as one line) and Up /
+Down for earlier questions. ``Shift+Enter`` asks for a deeper answer; empty, it asks
+"Go deeper: start at the step the earlier note skipped, then a worked example with small
+numbers.", as the web reader does.
+
+5.2 The connection to Margin
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``client.rs`` finds the server as the ``margin`` launcher does: ``server.json`` in the
+state directory (``$MARGIN_STATE_DIR``, else ``$XDG_STATE_HOME/margin``, else
+``~/.local/state/margin``) names the port and the session token, and ``GET /api/ping``
+must answer with that token. When no server answers, the window starts ``margin serve``
+(``$MARGIN_BIN`` if set) in a session of its own, output appended to ``server.log``, and
+waits up to 8 s; the server outlives the window and stops by itself when no page has been
+connected for its linger time. On its own thread the client then:
+
+::
+
+    POST  /api/open {path}             the document's id and its stored edits; the edits
+                                       the window lacks are added, those removed
+                                       elsewhere are taken out (EditCmd::Sync)
+    GET   /api/doc/:id/events          read on a second thread; one Ev::Net per event
+    POST  /api/doc/:id/blocks          the passages, once the page is whole
+    POST  /api/doc/:id/ask | stop      the ask bar
+    POST  /api/doc/:id/edits           a finished edit
+    PATCH /api/doc/:id/edits/:eid      {removed}, {pick}, {undone}
+
+Every request carries ``x-margin-token`` and goes to 127.0.0.1 only. When the event
+stream ends, the client looks for the server again every 3 s, opens the document again and
+resynchronises the edits; answers being written are reported as lost. Until the server
+answers, the page reads as before and the ask bar says why asking is off. Confirmations
+Claude asks for (``kind: "agent"``) are answered in the web reader only.
+
 6. Keys
 -------
 
 =====================  ==============================================================
-j / k                  mark the next / previous passage (a bar in the left gutter)
+j / k                  mark the next / previous passage (a bar in the left gutter); a
+                       rewritten passage is marked where its rewrite shows
+/                      ask about the marked passage; Enter asks, Shift+Enter asks
+                       deeper, Up an earlier question, Esc closes the bar (5.1)
+Esc                    stop the answer being written; else drop the mark
+x / u                  remove the edit at the mark / bring the last one back
+v                      versions of the marked passage; Left / Right select, Enter shows
+                       the selected one, Esc closes
 Space, PageDown        one window down; Shift+Space, b, PageUp one window up
 Up / Down, Home / End  a line; top and end
 g                      outline; j / k / Enter, or a click, to go to a heading
@@ -274,7 +450,7 @@ Ctrl+F                 find; Enter next, Shift+Enter previous, Escape closes. Th
 mouse drag, Ctrl+C     select text and copy it
 click on a gloss       show or hide its meaning
 h                      hide or show Claude's edits
-Ctrl+Q, Ctrl+W         quit
+Ctrl+Q, Ctrl+W         quit, also while a bar or panel is open
 =====================  ==============================================================
 
 7. Measured gates
@@ -344,6 +520,33 @@ Start with a wrong guess, program output (one run each)::
 The dark shots of a start that guessed light are pixel-identical to the shots of a start
 that guessed dark (top and figures 1, 3 and 5 compared).
 
+Cold and warm start. The runs above had the system fonts in the page cache. A cold start
+was measured after ``tests/tools/evict-fonts.py`` advised the kernel to drop the 836 font
+files fontconfig lists (870 MB) and the binary from the page cache
+(``POSIX_FADV_DONTNEED``). test/fixtures/sample.html, 1920 x 1080 CSS px, this build,
+program output of ``shots``, in the order run::
+
+    warm:  platform and text system  26 ms, first frame 126 ms after the process started
+    cold:  platform and text system 529 ms, first frame 678 ms after the process started
+    warm:  platform and text system  25 ms, first frame 130 ms after the process started
+    cold:  platform and text system 421 ms, first frame 612 ms after the process started
+    cold:  platform and text system 492 ms, first frame 772 ms after the process started
+
+The same page, this build, with ``--interact`` and 6 edits (program output)::
+
+    PSS with the page loaded and the first screen drawn (no read-back yet): 85.1 MB (+ SwapPss 0.0 MB)
+    PSS after scrolling: 75.8 MB (+ SwapPss 0.0 MB); strips held by the window: 7 (11.3 MB);
+      GPU driver memory (DRM fdinfo, not in PSS): 202.5 MB
+    interaction: 0 failed
+
+A page of 15,000 paragraphs, 0.8 MB (``margin-native bench``, 1920 x 1080, program
+output)::
+
+    open to first screen painted:      93.0 ms   (gate <= 300 ms)
+    open to whole page laid out:      652.1 ms   (6 parts after the first, median 60.0 ms, max 247.0 ms)
+    memory after open (PSS):       145.5 MB (+ SwapPss 0.0 MB)
+    edit (note after a paragraph): inserted=true, DOM 10.14 ms, layout 40.6 ms, repaint of 6 strips 33.8 ms, total   84.6 ms   (gate <= 50 ms)
+
 Document thread (``margin-native bench COURSE``), program output::
 
     open to first screen painted:     110.5 ms   (gate <= 300 ms)
@@ -361,14 +564,22 @@ Gate                   Limit     Result
 =====================  ========  ==========================================================
 PSS                    150 MB    pass: 133.2-133.8 MB loaded (5 of 5 runs), 99-111 MB
                                  after scrolling, 119-122 MB after the interaction checks.
-Open to first paint    300 ms    pass: 134-224 ms (5 of 5 runs); 129-144 ms with a wrong
-                                 guess of scheme or width. A cold font cache costs about
-                                 0.5 s more (7.3).
+Open to first paint    300 ms    pass warm, fail cold. Warm: 134-224 ms (5 of 5 runs);
+                                 129-144 ms with a wrong guess of scheme or width; 126-130
+                                 ms on sample.html. Cold (font files not in the page
+                                 cache): 612-772 ms on sample.html (3 of 3 runs fail),
+                                 0.4-0.5 s of it gpui's font scan (7.3).
 Scroll frame p90       16.7 ms   pass: 0.20-0.26 ms to build a frame; p99 at most 5.7 ms,
                                  max 6.8 ms; no missing strips.
-Edit repaint           50 ms     pass: 17.2 ms (DOM 0.15, layout 3.3, 6 strips 13.8).
+Edit repaint           50 ms     pass on the course document: 17.2 ms (DOM 0.15, layout
+                                 3.3, 6 strips 13.8). Fail on 15,000 paragraphs: 84.6 ms
+                                 (DOM 10.1, layout 40.6, 6 strips 33.8).
 Idle CPU               1 %       pass: 0.00 % on the document thread; no timers or frames
                                  are requested when nothing changes.
+PSS + GPU driver       none set  course document: 133.5 MB PSS + 168.5 MB GPU driver
+memory                           memory = 302 MB (previous build); sample.html, this
+                                 build: 85.1 + 202.5 = 287.6 MB. The GPU driver memory
+                                 is Vulkan's (DRM fdinfo) and is not in PSS.
 =====================  ========  ==========================================================
 
 Other documents, window, one run each (program output)::
@@ -381,10 +592,14 @@ Other documents, window, one run each (program output)::
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 - First paint: the document thread has the first screen painted 110-145 ms after start.
-  The window waits for gpui: its text system scans the 972 system fonts (758 MB) when it
-  starts, 21-27 ms with a warm page cache, 111 ms in one run above and about 496 ms cold
-  (measured after a build had evicted the cache). gpui_platform builds its own text
-  system; skipping the scan needs a Platform wrapper (83 methods) and is not done.
+  The window waits for gpui: its text system scans the system fonts (836 files, 870 MB)
+  when it starts, 25-26 ms with a warm page cache and 421-529 ms cold (7.2). gpui's Linux
+  platform builds its text system with that scan (``CosmicTextSystem::new``); gpui has a
+  constructor without it, ``new_without_system_fonts``, reachable through a wrapper of
+  the ``Platform`` trait (86 methods) given to ``Application::with_platform``. It is not
+  done: the ask bar, the outline and the versions draw the page's own text (headings,
+  passages) with gpui, and without the system fonts a script that IBM Plex lacks (CJK,
+  Arabic, Devanagari, ...) would draw as boxes there.
 - PSS loaded, 133 MB: binary 33 MB of file-backed pages, page (DOM, styles, layout, SVG
   trees) about 40 MB, strips held by the window about 18 MB, gpui, wgpu and the Vulkan
   driver the rest.
@@ -405,7 +620,10 @@ Other documents, window, one run each (program output)::
 8. What fails and what is missing
 ---------------------------------
 
-- First paint depends on gpui's font scan: about 0.5 s more with a cold page cache.
+- First paint fails the gate cold: gpui's font scan costs 0.4-0.5 s with a cold page
+  cache (7.2, 7.3).
+- Edit repaint scales with the page: 84.6 ms on a page of 15,000 paragraphs, over the
+  50 ms gate (layout 40.6 ms of it, Blitz's).
 - Fast scrolling at 4000 CSS px/s shows blank rows in 5 of 240 frames; reading speed shows
   none.
 - Measured in gpui's headless renderer, not on the live desktop: Wayland presentation,
@@ -419,8 +637,10 @@ Other documents, window, one run each (program output)::
   done natively. Scenes (``tag: scene``) show a placeholder.
 - PDF: pages are whole images (up to 20 MB each at scale 2), no text layer, no find, no
   selection, no block ids.
-- No ask bar: margin-native does not talk to Margin's server yet; edits are read from a
-  file or from Margin's store, read-only, and are read once at open.
+- Asking: the ask bar is one line of text with no cursor movement, selection or input
+  method (IME); voice is not there. Workspace ops (open, propose, hint, step), code links
+  and confirmations need the web reader; scenes show a placeholder. Edits stored while
+  the window was open in another view arrive only when the event stream reconnects.
 - Blitz gaps seen on the course document: no borders on inline boxes (worked around for
   glosses), ``position: sticky`` laid out as relative.
 - If the layout engine panics (a bug in margin-native or Blitz), the window shows "could
@@ -435,7 +655,7 @@ renderer that can share the wgpu device) is the fallback toolkit.
 
 ::
 
-    cargo test --release                      # 17 unit tests, 5 integration tests
+    cargo test --release                      # 27 unit tests, 8 integration tests
 
     # block id parity: web ids from the web reader in a headless browser
     MARGIN_BIN=path/to/margin MARGIN_E2E_DISK=1 flock browser.lock \
@@ -469,6 +689,54 @@ shows, so find skips it.
 
 ``MARGIN_NATIVE_TEST_PANIC=1`` makes the document thread panic at open; ``shots`` then
 saves ``{tag}-error.png`` (the message box) and fails.
+
+Asking, end to end: ``shots --ask`` starts a Margin server of its own (one with the ask,
+stop and edits API of section 5.2) with test/mock-claude.js as Claude, and types questions
+as a person would. It refuses to run unless every Margin directory and the port are named, so that
+the user's server, store and settings are never used::
+
+    S=$(mktemp -d)
+    MARGIN_PORT=0 MARGIN_STATE_DIR=$S/state MARGIN_DATA_DIR=$S/data \
+    MARGIN_CONFIG_DIR=$S/config MARGIN_CACHE_DIR=$S/cache \
+    MARGIN_BIN=path/to/margin MARGIN_CLAUDE_CMD="node test/mock-claude.js" \
+    GPUI_HEADLESS=1 target/release/margin-native shots ../test/fixtures/sample.html $S/out \
+        --w 1280 --h 900 --ask
+
+Program output (light)::
+
+    ok   the window opens the document in Margin (0 ms; )
+    ok   / opens the ask bar
+    ok   Enter asks; the note streams in after the marked passage ba2623h (184 ms: committed ef14fa57f8e note ba2623h)
+    ok   the window shows one edit more (0 -> 1)
+    ok   Margin stores the note (1 edits stored)
+    ok   a slow answer streams into the page, piece by piece
+    ok   Esc stops it (19 ms; the bar says "stopped")
+    ok   two answers are over (2)
+    ok   the part written before Stop is kept as a note
+    ok   x removes the newest edit at the mark (removed ecbe2b0a66c; 2 -> 1 shown)
+    ok   Margin marks it removed
+    ok   u brings it back, in its place
+    ok   Margin has it again
+    ok   a rewrite replaces the passage
+    ok   v shows the two versions, the rewrite showing (Some(1))
+    ok   Left Enter brings the author's text back (the rewrite is kept, undone)
+    ok   Esc closes the versions
+    ok   a drawing is added
+    ok   the drawing's arrow is in Claude's colour (7821 px of it on screen)
+    ok   Margin stores the drawing as written
+    ok   a reply without tags becomes a note
+    PSS of the window after asking: 77.5 MB (+ SwapPss 0.0 MB)
+    asking: 0 failed
+
+With ``--dark`` the same 21 checks pass (PSS 77.2 MB after asking). On
+test/fixtures/dark.html, a dark page, they pass too, and the drawing's accent is the dark
+one: 7728 pixels of rgb(201, 160, 247) and none of rgb(109, 40, 168) in the shot
+(counted in the PNG with Pillow).
+
+The server is ready before the window's first screen, so the document is open in Margin
+at the first check ("0 ms"). Margin stores a drawing as Claude wrote it, as the web
+reader does; the stand-in's drawing carries a <script> and an ``onload`` handler, which
+are removed where it is shown (``sanitize.rs``).
 
 Shots of the course document (light and dark, top and five figures) are written to
 native/shots/ (not tracked) and were compared by eye with the browser's shots of the same
