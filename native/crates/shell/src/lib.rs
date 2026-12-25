@@ -1,24 +1,35 @@
 //! margin-shell - margin-native's frame around the views: the process set-up, the theme the
 //! design tokens give, and the gpui application with its window.
 //!
-//!     init()     first thing in main: the start time, GL probing off, malloc tuned
+//!     init()     first thing in main: the start time, GL probing off, malloc tuned, the
+//!                ready pipe taken, the display server chosen
 //!     theme      the colours, shadow and type styles of the window's own elements
 //!     app        the gpui application and its one window (native-plan 2.2: the Root of M3)
+//!     ready      the ready byte for the launcher (native-plan 2.1)
+//!     display    is there a display server to open a window on?
 //!
 //! Feature crates (margin-reader) build on this; it knows no document.
 pub mod app;
+pub mod display;
+pub mod ready;
 pub mod theme;
 
 /// START - when the process began; first-paint times count from here.
 pub static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
 /// init() - set up the process: record START, keep wgpu from loading the GL driver, tune
-/// malloc. Call it first thing in main, before any thread exists (it sets an environment
-/// variable).
+/// malloc, take the ready pipe (ready.rs), and drop a WAYLAND_DISPLAY whose socket is gone
+/// when an X server is there (gpui would try the Wayland one and panic). Call it first thing
+/// in main, before any thread exists (it changes environment variables).
 pub fn init() {
     START.get_or_init(std::time::Instant::now);
     skip_gl_probe();
     tune_malloc();
+    ready::take();
+    if matches!(display::find(), Ok(display::Display::X11(_))) && std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        // SAFETY: before any thread exists (above)
+        unsafe { std::env::remove_var("WAYLAND_DISPLAY") };
+    }
 }
 
 /// tune_malloc() - give large buffers back to the system when they are freed.

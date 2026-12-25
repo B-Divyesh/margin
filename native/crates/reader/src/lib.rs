@@ -222,6 +222,10 @@ pub struct Reader {
     client: Option<client::Client>,
     /// the document's id in Margin, once it is open there
     pub doc_id: Option<String>,
+    /// the document's title as Margin's server gives it (POST /api/open)
+    pub server_title: Option<String>,
+    /// the title the window has now ("<title> · Margin", native-plan 2.7)
+    pub window_title: String,
     /// why Margin cannot be reached, while it cannot
     pub offline: Option<String>,
     /// the passages, for Margin, once the page is whole
@@ -363,6 +367,8 @@ impl Reader {
             clicked_edit: None,
             client,
             doc_id: None,
+            server_title: None,
+            window_title: String::new(),
             offline: None,
             blocks: None,
             turns: HashMap::new(),
@@ -535,8 +541,9 @@ impl Reader {
 
     fn on_net(&mut self, n: Net) {
         match n {
-            Net::Opened { doc, port, edits } => {
+            Net::Opened { doc, title, port, edits } => {
                 self.note(format!("opened {doc} on port {port}, {} edits stored", edits.len()));
+                self.server_title = Some(title).filter(|t| !t.trim().is_empty());
                 if self.offline.take().is_some() {
                     self.say("Margin is back.".into());
                 }
@@ -1491,6 +1498,16 @@ impl Reader {
 impl Render for Reader {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let frame_start = Instant::now();
+        // the window's title: the server's title of the document once it is open there, as
+        // the web reader sets document.title (web/app.js:578); until then the page's own
+        let named = self.server_title.as_deref().or(Some(self.title.as_str()).filter(|t| !t.trim().is_empty()));
+        if let Some(name) = named {
+            let want = format!("{} · Margin", name.trim());
+            if want != self.window_title {
+                window.set_window_title(&want);
+                self.window_title = want;
+            }
+        }
         // follow the window's size and scale
         let vs = window.viewport_size();
         let v = (f32::from(vs.width), f32::from(vs.height), window.scale_factor());
@@ -1606,6 +1623,9 @@ impl Render for Reader {
         let page = canvas(
             move |_b, _w, _cx| (),
             move |bounds, _, window, _cx| {
+                // the first frame of the window is being drawn: ready for the launcher
+                // (native-plan 2.1; nothing happens when no launcher waits)
+                margin_shell::ready::signal();
                 for tl in &draw {
                     if tl.fill >> 24 != 0 {
                         let [r, g, b, a] = tl.fill.to_le_bytes();
@@ -1742,7 +1762,7 @@ pub fn run(args: margin_doc::cmd::Args) -> Result<(), String> {
     let opts = Opts { width_css: w, height_css: h, scale, scheme, auto_edits: args.opts.edits.is_none() && args.auto_edits != Some(false), margin, start_margin: margin, ..args.opts.clone() };
     let pre = prespawn(path.clone(), opts.clone());
     let title = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let window = margin_shell::app::AppWindow { app_id: "margin-native", title: format!("{title} · Margin"), fonts: margin_doc::fonts::ui_fonts() };
+    let window = margin_shell::app::AppWindow { app_id: "margin", title: format!("{title} · Margin"), fonts: margin_doc::fonts::ui_fonts() };
     margin_shell::app::run(window, move |window, cx| {
         cx.new(|cx| {
             let mut r = Reader::new(path, opts, Some(pre), window, cx, true).0;

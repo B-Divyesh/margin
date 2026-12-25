@@ -13,13 +13,17 @@ pub struct AppWindow {
 
 /// run() - start gpui on this platform and open one window whose root view @build makes.
 ///
-/// A window that cannot open (no GPU presentation: Vulkan on an X server without DRI3, a
-/// broken driver) must not leave a process without a window: it says why and the process
-/// exits with status 1, so that scripts and launchers see it.
+/// The platform may be Wayland or X11, never headless: GPUI_HEADLESS is margin-shots' alone
+/// (native-plan M1). Without a display server to reach, run() says so and returns an error
+/// before gpui starts, instead of gpui's panic. A window that cannot open (no GPU
+/// presentation: Vulkan on an X server without DRI3, a broken driver) must not leave a
+/// process without a window: it says why and the process exits with status 1, so that
+/// scripts and launchers see it.
 pub fn run<V: 'static + Render>(w: AppWindow, build: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static) -> Result<(), String> {
+    crate::display::find()?;
     let failed = std::rc::Rc::new(std::cell::Cell::new(false));
     let failed2 = failed.clone();
-    gpui_platform::application().run(move |cx: &mut App| {
+    gpui_platform::linux(gpui::WindowingModes::WAYLAND | gpui::WindowingModes::X11).run(move |cx: &mut App| {
         let _ = cx.text_system().add_fonts(w.fonts);
         let bounds = Bounds::centered(None, size(px(1280.0), px(1000.0)), cx);
         let opened = cx.open_window(
