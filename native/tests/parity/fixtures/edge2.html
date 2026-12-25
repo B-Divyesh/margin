@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>edge2</title>
+<style>
+.up{text-transform:uppercase} .bf::before{content:"GEN "} .ib{display:inline-block} .ct{display:contents}
+.hid{visibility:hidden} .col{visibility:collapse} .flex{display:flex} .grid{display:grid}
+.pre{white-space:pre}
+</style></head>
+<body>
+<p>Plain paragraph with <b>bold</b> and <i>italic</i>.</p>
+<figure><img src="x.png" alt="ALT TEXT"><figcaption>Caption under image</figcaption></figure>
+<figure><canvas width="10" height="10">Canvas fallback text</canvas><figcaption>Canvas caption</figcaption></figure>
+<figure><video>Video fallback</video><figcaption>Video caption</figcaption></figure>
+<figure><object data="nope.bin">Object fallback</object><figcaption>Obj caption</figcaption></figure>
+<pre>line one
+<span style="display:block">block span</span>line <span class="ib">inline block</span> three</pre>
+<table><caption>Cap</caption><tr><td>a<p>para in cell</p>b</td><td>c<br>d</td></tr><tr class="col"><td>collapsed row</td></tr><tr><td class="hid">hidden cell</td><td>shown</td></tr></table>
+<div class="code"><div>row 1</div><div>row 2</div><span class="bf">span</span></div>
+<div class="eq"><span class="up">straße</span> <span class="ct">contents <b>x</b></span></div>
+<figure><div class="flex"><span>f1</span><span>f2</span></div><div class="grid"><span>g1</span><span>g2</span></div></figure>
+<figure><iframe srcdoc="<p>iframe inner</p>">iframe fallback</iframe><figcaption>iframe cap</figcaption></figure>
+<details><summary>Sum</summary><pre>inside closed details
+second line</pre><p>para in details</p></details>
+<details open><summary>Open sum</summary><pre>inside open details</pre></details>
+<dialog><p>dialog para</p></dialog>
+<figure><ruby>漢<rt>kan</rt>字<rt>ji</rt></ruby><figcaption>ruby</figcaption></figure>
+<figure><svg viewBox="0 0 10 10"><text x="1" y="5">svg text</text><desc>svg desc</desc><title>svg title</title></svg><figcaption>with svg</figcaption></figure>
+<pre class="pre">   spaced    out   </pre>
+<figure><math><mi>x</mi><mo>+</mo><mn>1</mn></math> after math</figure>
+<blockquote><p>Quote para</p>tail text in quote</blockquote>
+<ul><li>Item with <ul><li>nested item</li></ul></li><li>ab<ol><li>short own</li></ol></li></ul>
+<dl><dt>Term</dt><dd>Def one</dd><dd>Def two</dd></dl>
+<p>Tab	and&nbsp;nbsp and zero&#8203;width</p>
+<p class="up">ǆ ß ﬁ ŉ</p>
+<figure><select><option>o1</option><optgroup label="G"><option>o2</option></optgroup></select><button>btn text</button><input value="inp"><label>lbl</label></figure>
+<figure><span style="display:none">gone</span><span style="position:absolute">abs</span><span style="float:left">flt</span>rest</figure>
+<figure><table><tr><th>h1</th><th>h2</th></tr></table><p>after table in fig</p></figure>
+<figure><div style="display:list-item">li-ish</div><div style="display:table"><div style="display:table-row"><div style="display:table-cell">tc1</div><div style="display:table-cell">tc2</div></div></div></figure>
+<figure><span style="display:block">a</span><span style="display:inline-flex">b</span><span style="display:inline-grid">c</span><span style="display:inline-table">d</span>e</figure>
+<p>    </p>
+<h2>Heading <span hidden>hidden span</span> end</h2>
+<figure><noscript>ns</noscript><template>tpl</template><script>var s=1</script><style>.x{}</style>visible</figure>
+</body></html>
