@@ -388,7 +388,7 @@ framed in black. The window title is "<document> · Margin".
 Program output of `node scripts/shots.mjs` at the four tile sizes of a 1920x1080 screen
 (1900x1020, 944x1020, 944x504, 624x1020), 85 pictures: the bar is 40 px high in every
 picture, no page scrolls sideways, no control is cut off. Program output of
-`node scripts/contrast.mjs`, the 22 pairs of `design/tokens.json` in both schemes (44 checks): lowest
+`node scripts/contrast.mjs`, the 24 pairs of `design/tokens.json` in both schemes (48 checks): lowest
 contrast of text 5.64:1 (floor 4.5), of a control's outline or a mark 3.10:1 (floor 3).
 
 ### 2.2 The ask line
@@ -700,8 +700,9 @@ the colour of its text: light text means a dark page.
 
 The menu is 288 px wide with 28 px rows. It stands 24 px right of the block when the margin
 holds it, else under the pointer. The menu key opens the same menu on the block that holds the
-keyboard, with the first line, the author's text, under the keyboard. A selection, a link, a
-picture and a field keep the browser's menu; so does any place with `Shift` held.
+keyboard, with the version the document shows under the keyboard, so that `Enter` pressed at
+once changes nothing; `Home` goes to the author's text. A selection, a link, a picture and a
+field keep the browser's menu; so does any place with `Shift` held.
 
 The comparison stands in the place of the block, as a card with a 2 px accent rule:
 
@@ -2583,10 +2584,11 @@ counts at those models' prices; a larger model may think longer, which was not m
 **Key points**
 
 - One file, `design/tokens.json`, holds every measure and colour; `scripts/tokens.mjs` writes
-  `web/tokens.css` and `web/lib/tokens.js` from it, and a unit test fails when they differ.
+  `web/tokens.css`, `web/lib/tokens.js` and `src/page.css` (the style sheet of a Markdown or
+  text page) from it, and a unit test fails when they differ.
 - Three faces, bundled and subset: Margin Sans (IBM Plex Sans), Margin Mono (JetBrains Mono),
   Margin Serif (Source Serif 4). An HTML document keeps its own faces.
-- The mark is drawn on a 64-unit grid so that it is sharp at 16 px; `design/logo.py` draws it.
+- The mark is drawn on whole pixels at 16, 22, 24 and 32 px; `design/logo.py` draws it.
 
 | Token group | Values |
 |-------------|--------|
@@ -2594,7 +2596,7 @@ counts at those models' prices; a larger model may think longer, which was not m
 | `size` (heights) | 20 key cap, 24 chip, 28 control, 32 dialog button, 36 input box, 40 bar, 44 row, 48 ask line |
 | `radius` | 4, 6, 8, 12 px |
 | `type` | 11/16 caps, 12/16 meta, 13/20 interface, 15/24 input, 16/24 title, 32/40 display; mono 11/16 keys, 13/20 code, 13/18 editor; serif 17/28 body |
-| `measure` | 34em line length for Markdown documents |
+| `measure` | 34em line length for Markdown documents; plain text keeps 100 columns |
 | `motion` | 120, 160, 240 ms, `cubic-bezier(.2,0,0,1)` |
 
 The interface's style sheets write no length of their own: program output of
@@ -2622,29 +2624,69 @@ Faces. `design/fonts.py` takes the variable fonts, fixes the optical size at 17 
 punctuation, super- and subscripts, arrows, mathematical operators, box drawing and geometric
 shapes, and writes woff2. A subset is a Modified Version under the SIL Open Font License 1.1, and the
 Reserved Font Names "Source" and "Plex" may not name it, so the faces are called Margin Serif,
-Margin Sans and Margin Mono. The licence and the copyright lines are in `web/fonts/OFL.txt`.
+Margin Sans and Margin Mono. The named instances of a variable face are renamed too
+("MarginSans-SemiBold"); `fonts.py` stops if any name record outside the notices (copyright,
+trademark, maker, designer, description, addresses, licence) still names the upstream family.
+The licence and the copyright lines are in `web/fonts/OFL.txt`.
+
+Program output of `design/fonts.py` (fontTools 4.69.1):
 
     file                        bytes
-    margin-serif.woff2          71688   Source Serif 4 4.004, roman
-    margin-serif-italic.woff2   69728   Source Serif 4 4.004, italic
-    margin-sans.woff2           66948   IBM Plex Sans 3.201
-    margin-mono.woff2           41672   JetBrains Mono 2.211
-    total                      250036
+    margin-serif.woff2          71616   Source Serif 4 4.004, roman
+    margin-serif-italic.woff2   69780   Source Serif 4 4.004, italic
+    margin-sans.woff2           67088   IBM Plex Sans 3.201
+    margin-mono.woff2           27140   JetBrains Mono 2.211, without its ligatures
+    total                      235624
 
 The faces are served from `/fonts/`; the woff2 files are stored as they are, since they are
-already compressed.
+already compressed. Margin Mono leaves out the `calt` feature, where JetBrains Mono keeps its
+programming ligatures: code reads as typed (`!=`, `->`, `=>` stay two characters) in the
+document, in Claude's notes and in the editor alike, and the face is 723 glyphs instead of 862.
+
+A Markdown or text page asks for the faces it uses in its head (`<link rel="preload">`, in
+`src/store.rs` page()), so they arrive while the page is parsed and the first layout is set in
+them. Without the preloads the page was laid out twice: once in the fallback faces, once more
+when the faces came, and the reader's place waited for the second (`DocView.load()`). Program
+output of `node scripts/opentime.mjs 4 MAIN BEFORE NOW`: the address to "ready", median of 4
+runs after one warm-up, and the part spent waiting for the faces:
+
+    file                  85afe49   without preloads   with preloads   of it waiting for faces
+    generated, 1.10 MB     993 ms        1775 ms           1013 ms              62 ms
+    README.md, 205 kB      469 ms         666 ms            511 ms              16 ms
+    prd.md, 0.6 kB         398 ms         389 ms            364 ms               2 ms
+
+85afe49 is the commit before the bundled faces; "without preloads" is a build of 67dcea0, which
+has the faces and no preloads. Long words and addresses break at the edge of the column instead of running
+sideways (`overflow-wrap: anywhere` on paragraphs, list items and headings).
 
 Mark. Two lines of the author's text in paper colour, and between them a longer line in the
 accent hung from a short rule in the left margin: Claude's note in a document.
 
 | File | Use |
 |------|-----|
-| `design/logo/mark-small.svg` | 16 to 32 px: square line ends, every edge on a whole pixel |
+| `design/logo/mark-small.svg` | 16 px and the favicon: square line ends, every edge on a whole pixel |
+| `design/logo/mark-22.svg`, `mark-24.svg`, `mark-32.svg` | 22 and 24 px on grids of their own (one unit a pixel, 3-pixel strokes); 32 px |
 | `design/logo/mark.svg` | 48 px and up, `share/margin.svg`: round line ends |
 | `design/logo/mark-mono.svg` | one colour (`currentColor`), no tile: the bar |
 | `design/logo/lockup.svg`, `lockup-dark.svg` | mark and the word "margin" as outlines |
 | `share/icons/hicolor/<n>x<n>/apps/margin.png` | n = 16, 22, 24, 32, 48, 64, 128, 256, 512; installed by `scripts/install.sh` |
 | `web/icon.svg` | the window's icon (favicon) |
+
+The tile has an edge of white at 16 % inside it, one pixel wide up to 32 px, so that it stands
+out on a dark panel and on the dark start screen; on a light ground it is a faint rim. Program
+output of `python3 design/iconcheck.py`: opaque pixels whose colour is a blend of two of the
+mark's colours, that is an edge between pixels. The blends at 16 to 32 px are the inside of the
+rounded corners.
+
+     16 px   12 of  236 opaque pixels are blends ( 5.1 %)
+     22 px   16 of  452 opaque pixels are blends ( 3.5 %)
+     24 px   16 of  536 opaque pixels are blends ( 3.0 %)
+     32 px   28 of  968 opaque pixels are blends ( 2.9 %)
+     48 px  212 of 2156 opaque pixels are blends ( 9.8 %)
+
+The same check of the icons before (commit 67dcea0), which had no edge and drew 22 and 24 px from
+the 64-unit grid: 0, 104, 90, 0 and 80 blends at 16, 22, 24, 32 and 48 px. The edge costs the
+blends of its rounded inner corners; 22 and 24 px lost 88 and 74.
 
 The companion overlay of the Nudge work (pointer, caption cards, drawn strokes, confirm pill,
 listening indicator) is specified in `design/companion.md`, with the same tokens.
@@ -2655,15 +2697,15 @@ All numbers are from one laptop (Intel i7-8550U, 8 GB, Linux). `scripts/measure.
 
 ### 9.1 Size and start-up (program output)
 
-    binary size:        2452440 bytes
-    web UI embedded:    1224729 bytes of source; text gzip-compressed inside the binary, fonts as they are
-    process start:      3.57 ms (median of 20 runs of --version)
-    server listening:   3.35 ms after exec (median of 5)
-    server idle memory: 5580 kB resident, 4 threads
+    binary size:        2439976 bytes
+    web UI embedded:    1210813 bytes of source; text gzip-compressed inside the binary, fonts as they are
+    process start:      2.31 ms (median of 20 runs of --version)
+    server listening:   4.83 ms after exec (median of 5)
+    server idle memory: 5956 kB resident, 4 threads
 
 The time to listening varied between 2.4 and 8.8 ms over four runs of the script on an earlier
-day. The three bundled faces (section 8.1) add 250,036 bytes: the same build of the commit before
-them (85afe49) is 2,191,576 bytes, so the binary grew by 260,864 bytes, 11.9 %.
+day. The three bundled faces (section 8.1) add 235,624 bytes: the same build of the commit before
+them (85afe49) is 2,191,576 bytes, so the binary grew by 248,400 bytes, 11.3 %.
 
 The `margin FILE` command returns in 18 ms when it has to start the server first (median of
 10 runs, 13 to 36 ms) and in 6 ms when a server runs (4 to 19 ms): program output of
@@ -2805,7 +2847,7 @@ model for a prompt of the same kind (the script's header gives the two measureme
                                           #   document triage, index, links, credential hiding, typed paths, editor
                                           #   excerpt, plugin commands, prompts, coach filter and ceilings, window
                                           #   class, browser arguments, profile, recording storage
-    node --test test/unit/                # 121 tests: design tokens, time filter, word differences, placement, scenes, marks, contrast, fuzzy match,
+    node --test test/unit/                # 122 tests: design tokens, time filter, word differences, placement, scenes, marks, contrast, fuzzy match,
                                           #   highlighter, coach policy, gaze (simulator, model, learning, scroll
                                           #   rules, recording and evaluator), focus vote
     node --test --test-concurrency=1 test/e2e/     # 196 browser, launcher and protocol tests
@@ -2841,6 +2883,9 @@ the stand-in was started with and was sent; the examples of 7.8 and 7.9 are its 
 |--------|--------|
 | `node scripts/shots.mjs DIR [WxH ...]` | A picture of every state at each window size; per picture the bar height, the placement of the Workspace, and in capitals anything cut off or scrolling sideways. `SHOTS_DARK=1` for the dark scheme. |
 | `node scripts/contrast.mjs` | The contrast ratio of every pair of colours the shell uses, in both schemes. |
+| `node scripts/opentime.mjs [RUNS] [BINARY ...]` | The time from the address to "ready" for three Markdown files, and the part spent waiting for the faces (section 8.1). |
+| `node scripts/pxcount.mjs [-v]` | Lengths in px in the style sheets that do not come from a token (section 8.1). |
+| `python3 design/iconcheck.py` | The blended pixels of the small icons (section 8.1). |
 | `node scripts/keys.mjs` | The key table of section 2.3. |
 | `node scripts/coach.mjs` | The coach's numbers and places: the two program-output tables of section 7.10. |
 
