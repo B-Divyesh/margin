@@ -194,7 +194,7 @@ impl DocHost {
     fn scope(&self) -> Scope {
         let mut roots = vec![crate::work::scratch_dir(&self.doc.id)];
         if let Some(c) = self.ctx.upgrade() { if let Some(r) = c.work.root_of(&self.doc.id) { roots.insert(0, r); } }
-        Scope { doc_dir: self.doc.dir.clone(), roots, secrets: policy::config_secrets() }
+        Scope { doc_dir: self.doc.dir.clone(), roots, secrets: policy::known_secrets() }
     }
 
     /// log() - one line in the document's agent.log: every tool call and what was decided.

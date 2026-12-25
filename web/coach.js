@@ -190,7 +190,7 @@ export function initCoach(app, E) {
 	/** ask() - a question to the reader's own Claude session, about the passage this code belongs to. */
 	function ask(text, block) {
 		const b = app.view.block(block) || app.view.block(C.passage?.block);
-		app.ask(text, b ? { focus: { block: b, source: 'code', confidence: 1 } } : {});
+		app.ask(text, { own: false, ...(b ? { focus: { block: b, source: 'code', confidence: 1 } } : {}) });          // the page wrote it: not the reader's words
 	}
 	/** more() - the buttons of a hint are questions: More (why, level 2), Show me (a proposal), Walk me through (steps in the document). */
 	function more(kind) {

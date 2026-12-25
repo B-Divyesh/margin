@@ -204,7 +204,9 @@ matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => setT
 
 /**
  * ask() - send a question about the current focus.
- * @question: text.  @o: {spoken, deep, focus} - focus overrides pickFocus().
+ * @question: text.  @o: {spoken, deep, focus, origin, own} - focus overrides pickFocus(); own: false when
+ *            the page wrote the question rather than the reader (it then never backs what Claude records
+ *            about the reader).
  */
 export /**
  * askExtras() - what extensions add to a question, and the chips in the ask line that say so.
@@ -271,7 +273,7 @@ async function ask(question, o = {}) {
 	const slim = b => ({ id: b.id, tag: b.tag, text: b.said || b.text });
 	try {
 		const r = await postJson(`/api/doc/${app.doc.id}/ask`, {
-			turn, question, spoken: !!o.spoken,
+			turn, question, spoken: !!o.spoken, own: o.own !== false && !o.origin,
 			focus: { block: ctx.block, source: f.source, confidence: f.confidence, line: f.line || '', alternatives: (f.alternatives || []).map(slim) },
 			selection: sel && !sel.isCollapsed ? sel.toString().slice(0, 1500) : '',
 			nearby: ctx.nearby, position: ctx.position, edits: ctx.edits,

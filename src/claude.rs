@@ -539,9 +539,11 @@ impl Session {
     }
 
     /// interrupt() - stop the turn in flight: the interrupt request is sent at once and the
-    /// process is kept. Return: true if there was a turn.
+    /// process is kept. Turns waiting behind it are not touched here; the caller stops them by
+    /// their own flags (TurnOpts.cancel), so that each one ends before it writes anything.
+    /// Return: true if there was a turn.
     pub fn interrupt(&self) -> bool {
-        if !self.busy() || self.queued.load(Ordering::SeqCst) > 0 { return false; }
+        if !self.busy() { return false; }
         let w = self.inner.lock().unwrap().stdin.clone();
         self.stop.store(true, Ordering::SeqCst);
         self.send_interrupt(&w);
@@ -641,7 +643,7 @@ impl Session {
             if let Some(m) = opts.model.as_deref().filter(|m| !m.is_empty()) {
                 match self.set_model(m) { Ok(_) => restore = Some(self.normal_model()), Err(e) => eprintln!("margin: could not switch the model to {m}: {e}") }
             }
-            if self.stop.load(Ordering::SeqCst) || cancelled() { give_back(rx); live = true; break 'turn Err("stopped".into()); }
+            if self.stop.load(Ordering::SeqCst) || cancelled() { gone.insert(me.clone()); give_back(rx); live = true; break 'turn Err("stopped".into()); }    // never written: nothing to settle
             if !write_line(&w, &line) {
                 let mut inner = self.inner.lock().unwrap();
                 Self::kill(&mut inner, libc::SIGTERM);

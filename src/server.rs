@@ -123,9 +123,10 @@ pub struct DocState {
     pub blocks_file: Option<String>,
     /// The turn being written now; a question asked meanwhile is written into it (steering).
     pub turn: Option<String>,
-    /// Set by POST /stop: stops that turn wherever it is (the connectors look-up, waiting for an
-    /// earlier turn, or the answer).
-    pub turn_stop: Option<Arc<AtomicBool>>,
+    /// One stop flag per turn of the document that has not ended yet, oldest first: the running
+    /// turn and every turn that waits behind it. POST /stop sets them all, which ends
+    /// each turn wherever it is (the connectors look-up, waiting for an earlier turn, or the answer).
+    pub turn_stops: Vec<Arc<AtomicBool>>,
     /// The sentence in which the document names its reader (reader::audience()), once read.
     pub audience: Option<Option<String>>,
 }
@@ -343,8 +344,9 @@ fn events(ctx: &Arc<Ctx>, id: String) -> Response {
 }
 
 /// POST /api/doc/:id/ask - ask Claude about the document.
-/// Body: {question, spoken, focus, selection, nearby, position, edits, model, effort, deep,
-///        connectors, turn, images}
+/// Body: {question, spoken, own, focus, selection, nearby, position, edits, model, effort, deep,
+///        connectors, turn, images}. own: false when the page wrote the question (the coach's
+///        buttons, the terminal's "ask about this error"), not the reader.
 /// The reply streams on the event channel as {kind:"claude", turn, ...event}.
 ///
 /// While a turn is being written, the question is written into it at once (steering) and the
@@ -364,7 +366,9 @@ fn ask(ctx: &Arc<Ctx>, doc: store::Doc, q: Value) -> Response {
     let text = prompt::with_state(text, &crate::coach::state_line(&ctx.work, &doc, &q));      // one line about the workspace goes with every question
     let audience = ctx.audience(&doc);
     let text = crate::reader::with_reader(text, &crate::reader::line(&doc.id, audience.as_deref()));
-    crate::reader::asked(&doc.id, q["question"].as_str().unwrap_or(""), q["position"].as_str().unwrap_or(""));      // after the line: it lists the questions before this one
+    // After the line: it lists the questions before this one. Only the reader's own words can back a reader_profile statement.
+    let own = q["own"] != false && !q["question"].as_str().unwrap_or("").trim_start().starts_with("The coach said");
+    crate::reader::asked(&doc.id, q["question"].as_str().unwrap_or(""), q["position"].as_str().unwrap_or(""), own);
     let mut images: Vec<(String, String)> = q["images"].as_array().map(|a| a.iter().filter_map(|i| Some((i["mediaType"].as_str()?.to_string(), i["base64"].as_str()?.to_string()))).take(4).collect()).unwrap_or_default();
     match shell::capture(&q["screen"]) {                                          // only when the reader switched it on: true is the screen, a stableId one window
         Ok(img) => images.extend(img),
@@ -399,7 +403,7 @@ fn ask(ctx: &Arc<Ctx>, doc: store::Doc, q: Value) -> Response {
     let cancel = Arc::new(AtomicBool::new(false));
     opts.cancel = Some(cancel.clone());
     session.enqueue(); opts.enqueued = true;                                 // a question that comes before the thread below starts is not steered past this turn
-    { let mut st = ctx.state.lock().unwrap(); let d = st.entry(doc.id.clone()).or_default(); d.turn = Some(turn.clone()); d.turn_stop = Some(cancel.clone()); }
+    { let mut st = ctx.state.lock().unwrap(); let d = st.entry(doc.id.clone()).or_default(); d.turn = Some(turn.clone()); d.turn_stops.push(cancel.clone()); }
     ctx.hub.push(&doc.id, &json!({ "kind": "claude", "turn": turn, "type": "turn_start", "question": q["question"], "deeper": opts.model }));
     let mut guard = crate::coach::Guard::new(&ctx.work, &doc);                // drops an <open> or <propose> whose path leaves the workspace
     let connectors = q["connectors"] == true;
@@ -418,7 +422,10 @@ fn ask(ctx: &Arc<Ctx>, doc: store::Doc, q: Value) -> Response {
         // Stopped during the look-up: no answer is written (session.ask() returns at once too).
         let mut emit = |e: Value| { let Some(e) = guard.check(e) else { return }; let Some(mut e) = shape.check(e) else { return }; e["kind"] = json!("claude"); e["turn"] = json!(turn2); ctx2.hub.push(&id, &e); };
         let mut done = session.ask(&text, &images, &opts, timeout, &mut emit);
-        { let mut st = ctx2.state.lock().unwrap(); if let Some(d) = st.get_mut(&id) { if d.turn.as_deref() == Some(turn2.as_str()) { d.turn = None; d.turn_stop = None; } } }
+        { let mut st = ctx2.state.lock().unwrap(); if let Some(d) = st.get_mut(&id) {
+            d.turn_stops.retain(|f| !Arc::ptr_eq(f, &cancel));
+            if d.turn.as_deref() == Some(turn2.as_str()) { d.turn = None; }
+        } }
         crate::agent::withdraw(&id);                                         // a confirm line of this turn does not outlive it
         done["kind"] = json!("claude");
         done["turn"] = json!(turn2);
@@ -537,9 +544,10 @@ fn route(ctx: &Arc<Ctx>, req: Request) -> Result<Response, Response> {
         }
         ("POST", ["api", "doc", id, "ask"]) => { let doc = doc_or_404(id)?; ask(ctx, doc, req.json()?) }
         ("POST", ["api", "doc", id, "stop"]) => {
-            // The latest turn's flag first: it holds while that turn still looks up connectors or waits for an earlier one.
-            let flag = ctx.state.lock().unwrap().get(*id).and_then(|d| d.turn_stop.clone());
-            let flagged = flag.map(|f| !f.swap(true, Ordering::SeqCst)).unwrap_or(false);
+            // Every turn of the document first, the running one and those waiting behind it: a flag holds while
+            // its turn looks up connectors or waits, and a waiting turn that finds it set writes nothing to Claude.
+            let flags: Vec<Arc<AtomicBool>> = ctx.state.lock().unwrap().get(*id).map(|d| d.turn_stops.clone()).unwrap_or_default();
+            let flagged = flags.iter().fold(false, |any, f| !f.swap(true, Ordering::SeqCst) || any);
             let s = ctx.sessions.lock().unwrap().get(*id).cloned();                  // interrupt() writes to the process: not under the map's lock
             let stopped = s.map(|s| s.interrupt()).unwrap_or(false);
             let c = ctx.connectors.lock().unwrap().get(*id).cloned();

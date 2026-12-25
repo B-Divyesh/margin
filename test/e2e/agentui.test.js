@@ -176,6 +176,33 @@ test('Stop, then a question typed at once: it is answered in a turn of its own, 
 	assert.deepEqual(r.errors, []);
 });
 
+test('Stop while a Deeper question and another wait behind an answer: all three end, the answer stops growing at once', async () => {
+	await r.click(P, 9);
+	const before = await r.turnsDone();
+	const n0 = (await r.edits()).length, n = server.mockLog().length;
+	await r.ask('a slow answer', { wait: false });
+	await r.frame().waitForFunction(() => document.querySelector('.mg-live')?.textContent.length > 40, { timeout: 8000 });
+	await r.page.keyboard.press('/');
+	await r.page.waitForFunction('document.activeElement && document.activeElement.id === "ask-input"');
+	await r.page.keyboard.type('go deeper on this', { delay: 2 });
+	await r.page.keyboard.down('Shift'); await r.page.keyboard.press('Enter'); await r.page.keyboard.up('Shift');          // Deeper: a turn of its own, waiting
+	await r.ask('and the bias as well', { wait: false });
+	await r.page.waitForFunction(() => [...window.__margin.turns.values()].filter(t => !t.result).length === 3, { timeout: 5000 });
+	await r.page.click('#ask-stop');
+	const t0 = performance.now();
+	await r.page.waitForFunction(k => (window.__margin.turnsDone || 0) >= k + 3, { timeout: 5000 }, before);
+	const ms = performance.now() - t0;
+	const turns = await r.ev(() => [...window.__margin.turns.values()].slice(-3).map(t => ({ q: t.question, error: t.result.error })));
+	assert.deepEqual(turns, ['a slow answer', 'go deeper on this', 'and the bias as well'].map(q => ({ q, error: 'stopped' })));
+	assert.ok(ms < 1500, `all three ended ${ms.toFixed(0)} ms after Stop`);
+	const edits = (await r.edits()).slice(n0);
+	assert.ok(edits.every(e => (e.text.match(/arrives slowly/g) || []).length < 12), 'the slow answer was cut, not written to its end');
+	assert.ok(!edits.some(e => /Mock answer to (go deeper|and the bias)/.test(e.text)), 'neither waiting question was answered');
+	assert.ok(!server.mockLog().slice(n).some(l => l.turn?.includes('go deeper on this') || l.turn?.includes('and the bias as well') || l.control === 'set_model'), 'neither reached Claude');
+	assert.equal(await r.ev(() => document.getElementById('ask-stop').hidden), true);
+	assert.deepEqual(r.errors, []);
+});
+
 test('the usage chip shows today\'s cost; Settings keep the reader\'s level and the agent switches', async () => {
 	const chip = await r.ev(() => ({ hidden: document.getElementById('usage-chip').hidden, text: document.getElementById('usage-chip').textContent, title: document.getElementById('usage-chip').title }));
 	assert.equal(chip.hidden, false);

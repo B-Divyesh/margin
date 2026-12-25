@@ -227,6 +227,35 @@ test('Deeper asked while an answer is written waits for it and runs on the stron
 	assert.doesNotMatch(note('tslow11'), /go deeper|one more thing/);
 });
 
+test('Stop while a Deeper question and another wait behind an answer: the answer ends at once, neither waiting turn writes anything', async () => {
+	const before = starts().length, n = log().length;
+	await post(server, `/api/doc/${doc.id}/ask`, { turn: 'tslow12', question: 'a slow answer about errors', focus: FOCUS });
+	await stream.wait(e => e.turn === 'tslow12' && e.type === 'delta');
+	assert.deepEqual((await post(server, `/api/doc/${doc.id}/ask`, { turn: 'tdeep4', question: 'go deeper on errors', focus: FOCUS, deep: true })).json, { turn: 'tdeep4' });
+	assert.deepEqual((await post(server, `/api/doc/${doc.id}/ask`, { turn: 'tafter5', question: 'and the bias as well', focus: FOCUS })).json, { turn: 'tafter5' });
+	await sleep(250);
+	const at = stream.all.length, n1 = log().length, t0 = performance.now();
+	assert.deepEqual((await post(server, `/api/doc/${doc.id}/stop`, {})).json, { stopped: true });
+	const end = await stream.wait(e => e.turn === 'tslow12' && e.type === 'turn_end', 5000);
+	const ms = performance.now() - t0;
+	assert.equal(end.error, 'stopped', 'the running answer is the one stopped');
+	assert.ok(ms < 1000, `it ended ${ms.toFixed(0)} ms after Stop`);
+	const ends = [];
+	for (const t of ['tdeep4', 'tafter5']) ends.push(await stream.wait(e => e.turn === t && e.type === 'turn_end', 5000));
+	assert.deepEqual(ends.map(e => [e.ok, e.error]), [[false, 'stopped'], [false, 'stopped']], 'both waiting turns end stopped');
+	await sleep(300);
+	const later = stream.all.slice(at);
+	assert.ok(!later.some(e => ['tdeep4', 'tafter5'].includes(e.turn) && ['delta', 'start', 'end'].includes(e.type)), 'neither waiting turn wrote anything');
+	assert.ok(!later.slice(later.indexOf(end) + 1).some(e => e.turn === 'tslow12' && ['delta', 'start', 'end'].includes(e.type)), 'nothing of the slow answer after its end');
+	assert.ok(!log().slice(n).some(l => l.turn?.includes('go deeper on errors') || l.turn?.includes('and the bias as well') || l.steer), 'neither waiting question reached Claude');
+	assert.ok(!log().slice(n1).some(l => l.control === 'set_model'), 'nor was the model switched for the Deeper one');
+	assert.equal(log().slice(n1).filter(l => l.control === 'interrupt').length, 1, 'one interrupt, for the running answer');
+	const r = await q('after stopping all three');
+	assert.equal(r.end.ok, true);
+	assert.equal(starts().length, before, 'the process was kept');
+	examples.stopQueue = Math.round(ms);
+});
+
 test('an Expand block: at most one per answer, at most 150 words; note sizes are reported', async () => {
 	const r = await q('expand on why');
 	const ex = r.ops.find(o => o.tag === 'expand');
