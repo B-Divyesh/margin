@@ -137,25 +137,25 @@ Layers; a crate uses only crates of lower layers (``Cargo.toml`` of each)::
               margin-doc         margin-client                 no gpui
     layer 0   margin-proto                                     no gpui
 
-====================  ===========================================================  ====  ==========
-Package               Holds                                                        gpui  Tests
-====================  ===========================================================  ====  ==========
-``crates/proto``      design tokens (``tokens.rs``), turn state and status text    no    5 unit
-                      of the ask bar (``ask.rs``), ``now_ms()``
-``crates/client``     the Margin server: server.json, open, events, ask, edits     no    1 unit
-``crates/doc``        the document thread and all that needs no window:            no    28 unit,
-                      ``engine``, ``worker``, ``blocks``, ``edits``,                     9 parity
-                      ``sanitize``, ``source``, ``svgfix``, ``fold``, ``fonts``,
-                      ``net``, ``pdf``, ``store``, ``sys``, ``tiles``,
-                      ``outline``, ``diff``, ``cmd`` (blocks, edits, png),
-                      ``mem`` (/proc)
-``crates/shell``      process set-up (``init()``: start time, GL probe, malloc),   yes   none
-                      theme from the tokens, the gpui application and window
-``crates/reader``     the Reader view: strips, mark, outline, find, selection,     yes   none
-                      versions, ask bar
-``bin/margin-native`` the command line: window, ``blocks``, ``edits``, ``png``     yes   none
-``bin/margin-shots``  the headless window suites and the bench                     yes   none
-====================  ===========================================================  ====  ==========
+======================  ===========================================================  ====  ==========
+Package                 Holds                                                        gpui  Tests
+======================  ===========================================================  ====  ==========
+``crates/proto``        design tokens (``tokens.rs``), turn state and status text    no    5 unit
+                        of the ask bar (``ask.rs``), ``now_ms()``
+``crates/client``       the Margin server: server.json, open, events, ask, edits     no    1 unit
+``crates/doc``          the document thread and all that needs no window:            no    28 unit,
+                        ``engine``, ``worker``, ``blocks``, ``edits``,                     9 parity
+                        ``sanitize``, ``source``, ``svgfix``, ``fold``, ``fonts``,
+                        ``net``, ``pdf``, ``store``, ``sys``, ``tiles``,
+                        ``outline``, ``diff``, ``cmd`` (blocks, edits, png),
+                        ``mem`` (/proc)
+``crates/shell``        process set-up (``init()``: start time, GL probe, malloc),   yes   none
+                        theme from the tokens, the gpui application and window
+``crates/reader``       the Reader view: strips, mark, outline, find, selection,     yes   none
+                        versions, ask bar
+``bin/margin-native``   the command line: window, ``blocks``, ``edits``, ``png``     yes   none
+``bin/margin-shots``    the headless window suites and the bench                     yes   none
+======================  ===========================================================  ====  ==========
 
 Two seams keep the crates without gpui free of it:
 
@@ -638,6 +638,10 @@ Scroll frame
     frame at 60 Hz, the strips unpacked in ``render()`` within that time, and the number of
     frames with a strip missing.
 
+Note: ``bench`` and ``shots`` are margin-shots' since M0 (section 2); 7.2 to 7.4 were
+measured with ``margin-native bench`` and ``margin-native shots``, the same code before
+the crate split.
+
 Warning: the numbers printed in the previous version of this section (PSS 145-146 MB
 loaded, 155-159 MB after the interaction checks) were read with the harness's read-back
 image alive; one of them also ran beside another margin-native process. They are
@@ -812,6 +816,157 @@ above the limit of 20 ms in 1 of 3. The limits are checked on the medians.
 A crate-only rebuild with this profile took 212-218 s (native-plan section 3.1, observed
 before M0; not measured again here).
 
+7.5 Build times and gates after the crate split (M0)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Key points:
+
+- Without LTO a one-line change in margin-reader is rebuilt and both binaries relinked in
+  4.5 s, against 212-218 s for the one crate under thin LTO (47 times faster).
+- The first cold build without LTO took 16 min 14 s at ``-j2``. Its largest rustc (Stylo)
+  peaked at 1,748 MB. No rustc was killed.
+- The gates of 7.4 hold after the split. margin-native is 0.7 % smaller than before.
+
+7.5.1 Cold build
+^^^^^^^^^^^^^^^^
+
+The release directory was removed (``rm -rf native/target/release``: 2.99 to 5.60 GB free
+on ``/``) and the commit with the new profile and the single crate (77b9a56) was built
+alone inside build.slice (MemoryHigh 2.5 GiB, MemoryMax 3.5 GiB), with every rustc under
+``tools/rss-wrap`` and the slice sampled every second by ``tools/memlog``::
+
+    systemd-run --user --scope --slice=build.slice --unit=margin-m0-cold-j2 -- \
+        env MARGIN_RSS_LOG=rss.tsv native/x build -j2 --timings
+    native/tools/memlog <build.slice cgroup> margin-m0-cold-j2 memory.tsv
+
+Results (program output of cargo, rss-wrap and memlog; the logs are
+``native/logs/m0-cold-rustc.tsv`` and ``native/logs/m0-cold-memory.tsv``):
+
+========================================  ===================================================
+Wall time                                 975.2 s (cargo: ``Finished ... in 16m 14s``)
+Crates compiled                           570 (731 units with build-script runs)
+rustc processes                           689; sum of their times 1,897.9 s
+Peak RSS per rustc                        median 155.4 MB; 93 over 250 MB, 14 over 500 MB,
+                                          1 over 1,000 MB
+build.slice ``memory.peak``               2,198 MB (638 MB of it held by other processes at
+                                          the start); the build's own scope 2,145 MB
+Killed by the slice (``oom_kill``)        none; no ``-j1`` rerun was needed
+Exit status                               cargo 0; six rustc runs without a crate name
+                                          (feature probes of build scripts) exited with 1,
+                                          as probes do
+``du -sb native/target``                  2,017,482,218 bytes; 3.55 GB free on ``/`` after
+========================================  ===================================================
+
+The largest rustc processes (rss-wrap; seconds are the process's wall time)::
+
+    crate                 kind    peak RSS     time
+    style (Stylo)         lib     1747.8 MB   177.8 s
+    gpui                  lib      935.4 MB    98.8 s
+    ash                   lib      870.2 MB    12.8 s
+    margin_native         bin      806.7 MB    22.3 s    the single crate, before the split
+    blitz_dom             lib      799.9 MB    99.8 s
+    gpui_platform_linux   lib      751.1 MB    72.9 s
+    read_fonts            lib      747.2 MB    47.5 s
+    x11rb_protocol        lib      662.8 MB    35.3 s
+    naga                  lib      618.0 MB    45.3 s
+    wgpu_core             lib      559.0 MB    41.2 s
+
+The build scope's memory, the largest sample in each 2 minutes (memlog)::
+
+    minute     0     2     4     6     8    10    12    14    16
+    MB       833   944   932  1048  2130  1397  1295  1265  1451
+
+The split workspace then built on these dependencies in 20.6 s (all seven workspace crates,
+from nothing).
+
+7.5.2 Rebuilds
+^^^^^^^^^^^^^^
+
+Each step is one ``native/x build --timings`` of the whole workspace at ``-j3`` after
+inserting one line (``std::hint::black_box(0u8);``) into a function of one crate, then
+after taking it out again. Wall time is ``native/x``'s; the units and their times are
+cargo's timing report. Program output, 25 December 2026::
+
+    change              wall    units rebuilt (s)
+    none                0.8 s   none
+    margin-reader +1    4.5 s   reader 2.30, margin-native 0.82, margin-shots 1.38
+    margin-reader -1    4.1 s   reader 2.22, margin-native 0.70, margin-shots 1.08
+    margin-shell +1     4.2 s   shell 0.16, reader 0.46, margin-native 0.74, margin-shots 2.79
+    margin-shell -1     4.1 s   shell 0.16, reader 0.44, margin-native 2.68, margin-shots 2.67
+    margin-doc +1       7.7 s   doc 5.86, reader 0.50, margin-native 0.66, margin-shots 0.99
+    margin-doc -1       7.8 s   doc 5.77, reader 0.48, margin-native 0.69, margin-shots 0.98
+    margin-native +1    1.5 s   margin-native 0.65
+    margin-native -1    1.4 s   margin-native 0.66
+
+Link time: the margin-native unit after a change to its own ``main.rs`` (compile of a
+54-line crate plus the link of the 78 MB binary with rust-lld) is 0.65 s, so the link
+takes at most that.
+
+The goal of native-plan 5.4 (a reader change in 90 s or less) is met by a factor of 20;
+opt-level 2 for the UI crates was not tried.
+
+7.5.3 Gates
+^^^^^^^^^^^
+
+The binaries were measured interleaved (run 1 of each, then run 2 of each, ...) as in 7.4,
+with another project's nested compositor running (load average 1.4-1.7 at the start):
+
+base
+    The binary of 7.4: one crate, thin LTO, 78,924,752 bytes.
+nolto
+    One crate, the M0 profile (commit 77b9a56), 78,787,928 bytes.
+new
+    The split workspace: ``margin-shots``, 79,201,192 bytes (``margin-native``
+    78,370,528 bytes).
+
+Medians (``tests/tools/gates.py``, program output)::
+
+                          base     nolto      new
+    warm first frame    133.0     142.0     134.0  ms
+    PSS, page loaded    133.0     132.7     134.0  MB
+    scroll p99            5.41      5.35      5.57 ms
+    PSS after scrolling 108.3     107.9     109.5  MB
+    open to first screen 110.8    115.0     109.6  ms
+    strip paint median    8.7       9.6       8.6  ms
+    edit repaint         17.2      19.2      18.5  ms
+
+``python3 tests/tools/gates.py BASE NEW`` against the baseline recorded in 7.4 (program
+output)::
+
+    warm first frame       128 / 134 / 139 / 134 / 129                  median 134.00 ms
+    PSS, page loaded       133.8 / 133.7 / 134 / 134.2 / 134.4          median 134.00 MB
+    scroll p99             5.86 / 5.57 / 6.42 / 4.51 / 4.56             median 5.57 ms
+    PSS after scrolling    111.4 / 109.4 / 109.5 / 109.6 / 109.2        median 109.50 MB
+    open to first screen   109.6 / 108.3 / 115.4                        median 109.60 ms
+    strip paint median     8.6 / 8.3 / 9.2                              median 8.60 ms
+    edit repaint           18.5 / 18.2 / 18.6                           median 18.50 ms
+    limits (native-plan 5.4, acceptance 5):
+      pass  warm first frame     134.00 <=   140.80  (base median + 10 %)
+      pass  scroll p99             5.57 <=     6.50  (6.5 ms)
+      pass  PSS, page loaded     134.00 <=   146.58  (base median + 5 %)
+      pass  edit repaint          18.50 <=    20.00  (20 ms)
+
+Every single run of ``new`` is inside the scroll and edit limits. The PSS of the same-time
+``base`` runs (133.0 MB) is 6.6 MB lower than in 7.4: PSS depends on what else shares
+the pages, so the A/B columns compare runs made together.
+
+7.5.4 Checks
+^^^^^^^^^^^^
+
+- ``native/x test``: margin-proto 5, margin-client 1, margin-doc 28 unit tests and 9
+  parity tests pass. ``nm -C`` finds 0 ``gpui::`` symbols in each of the four test
+  binaries (and 3,522 in margin-native).
+- ``native/x shots interact``: ``interaction: 0 failed``, 18 checks ``ok``, the same
+  lines as the baseline binary. ``native/x shots ask``: ``asking: 0 failed``, 22 checks.
+- ``native/x deps`` (``cargo tree -e normal -i gpui``): margin-native, margin-reader,
+  margin-shell, margin-shots.
+- gpui is built once: under ``--workspace`` and under ``--workspace --bin margin-native``
+  cargo reports the same artifact, ``build/gpui/c2b3362d29f75d6f``, fresh in both.
+- Cargo.lock holds 793 external packages before and after the split; only the six
+  workspace packages were added.
+- ``blocks``, ``edits`` and ``png`` of margin-native print the same bytes as the baseline
+  binary on test/fixtures/sample.html (and ``blocks`` on lesson.md); the PNG is identical.
+
 8. What fails and what is missing
 ---------------------------------
 
@@ -871,7 +1026,7 @@ renderer that can share the wgpu device) is the fallback toolkit.
     # which runs, with no display and scratch Margin directories:
     #   margin-shots ../test/fixtures/sample.html OUT --interact --edits tests/edits/sample.edits.json
 
-``--interact`` output (program output)::
+``native/x shots interact`` output (program output, margin-shots after the crate split)::
 
     ok   j j marks the second passage
     ok   k marks the first passage again
@@ -882,14 +1037,14 @@ renderer that can share the wgpu device) is the fallback toolkit.
     ok   the outline is 280 px wide: its longest entry asks 178 px, the limits are 280-768 px
     ok   the page beside the outline is under the scrim: 0 of 1660032 pixels differ from it by more than 12 of 255 (largest difference 5)
     ok   a click beside the outline closes it; the page stays (scroll 0 px, mark Some(0))
-    ok   j j Enter in the outline goes to the third heading (scroll 1018 px)
+    ok   j j Enter in the outline goes to the third heading (scroll 1038 px)
     ok   opened at 60 % of the page, the outline selects heading 6 of 11 and shows it
     ok   End selects the last heading and scrolls the list to it (11 of 11)
     ok   ctrl-f finds "layer" (query, count, index: layer 9 1)
-    ok   the match is highlighted on screen (selection-coloured pixels on its line: 3469; line at Some(1201.5) px, scroll 718 px)
+    ok   the match is highlighted on screen (selection-coloured pixels on its line: 3469; line at Some(1222.0) px, scroll 738 px)
     ok   enter then shift-enter comes back to the same match (index 1)
-    ok   h hides Claude's edits (accent pixels 4718 -> 0)
-    ok   h shows them again (accent pixels 4718)
+    ok   h hides Claude's edits (accent pixels 4882 -> 0)
+    ok   h shows them again (accent pixels 4882)
     ok   drag and ctrl-c copy the text: "This document describes the forward pass, the loss a"
     interaction: 0 failed
 
@@ -916,18 +1071,18 @@ the user's server, store and settings are never used::
     GPUI_HEADLESS=1 target/release/margin-shots ../test/fixtures/sample.html $S/out \
         --w 1280 --h 900 --ask
 
-Program output (light)::
+``native/x shots ask`` output (light; program output, margin-shots after the crate split)::
 
     ok   the window opens the document in Margin (0 ms; )
     ok   / opens the ask bar
-    ok   Enter asks; the note streams in after the marked passage ba2623h (346 ms: committed e34a6f20b50 note ba2623h)
+    ok   Enter asks; the note streams in after the marked passage ba2623h (332 ms: committed e833576d36a note ba2623h)
     ok   the window shows one edit more (0 -> 1)
     ok   Margin stores the note (1 edits stored)
     ok   a slow answer streams into the page, piece by piece
-    ok   Esc stops it (21 ms; the bar says "stopped")
+    ok   Esc stops it (23 ms; the bar says "stopped")
     ok   two answers are over (2)
     ok   the part written before Stop is kept as a note
-    ok   x removes the newest edit at the mark (removed e5240452ba4; 2 -> 1 shown)
+    ok   x removes the newest edit at the mark (removed e9f591010a7; 2 -> 1 shown)
     ok   Margin marks it removed
     ok   u brings it back, in its place
     ok   Margin has it again
@@ -936,11 +1091,11 @@ Program output (light)::
     ok   Left Enter brings the author's text back (the rewrite is kept, undone)
     ok   Esc closes the versions
     ok   a drawing is added
-    ok   the drawing's arrow is in Claude's colour (6546 px of it on screen)
+    ok   the drawing's arrow is in Claude's colour (6498 px of it on screen)
     ok   Margin stores the drawing as written
     ok   a reply without tags becomes a note
-    ok   the server stops; the window starts another and opens the document again (1041 ms), 5 -> 5 edits shown
-    PSS of the window after asking: 87.2 MB (+ SwapPss 0.0 MB)
+    ok   the server stops; the window starts another and opens the document again (1037 ms), 5 -> 5 edits shown
+    PSS of the window after asking: 84.4 MB (+ SwapPss 0.0 MB)
     asking: 0 failed
 
 With ``--dark`` on test/fixtures/dark.html, a dark page, all 22 checks pass (PSS 77.7 MB
