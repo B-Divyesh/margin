@@ -1766,7 +1766,7 @@ its code.
 | Tab | What it is |
 |-----|------------|
 | Code | A text area over a syntax-coloured layer (`web/lib/hl.js`, 48 lines). `Ctrl+S` saves; `Tab` and `Shift+Tab` indent as the file does; `Enter` keeps the indentation. **Open in editor** runs the `editor` command, e.g. `alacritty -e nvim +{line} {file}`. |
-| Terminal | `$SHELL` on a pseudo-terminal in the project (or scratch) directory. The terminal library is loaded on first use. Commands appear as chips: those the project declares (`Cargo.toml`, `package.json` scripts, `Makefile` targets, `go.mod`, pytest), those from the map, and the one that runs the scratch file. A chip shows the command itself, cut at 28 characters; the tooltip has all of it. |
+| Terminal | `$SHELL` on a pseudo-terminal in the project (or scratch) directory. The terminal library is loaded on first use. Commands appear as chips: those the project declares (`Cargo.toml`, `package.json` scripts, `Makefile` targets, `go.mod`, pytest), those from the map, and the one that runs the scratch file. A chip shows the command itself, cut at 28 characters; the tooltip has all of it. The terminal is set in Margin Mono at the editor's size (13 px) and waits for the face before it measures its cells. Its ground, text, cursor and selection are the tokens of the scheme the shell shows (canvas, ink, the accent at 25 %), and change with it; red, green, yellow, blue and magenta are the tokens `bad`, `ok`, `warn`, `syn-fn` and `accent`, and any colour a program asks for is made dark or light enough for 4.5:1 on the ground. |
 | Machine | Processor and memory load, and each GPU that reports load (`nvidia-smi`, AMD sysfs). With no such GPU, the host aliases of `~/.ssh/config` are offered as `ssh <host>` chips. Below: what the document was taken for (the popover of 7.1), and each plugin with its state. |
 
 Note: a chip, and a command Claude suggests in a note, is typed onto the prompt. It is never
@@ -2595,8 +2595,8 @@ counts at those models' prices; a larger model may think longer, which was not m
 | `space` | 2, 4, 8, 12, 16, 24, 32, 48, 64 px |
 | `size` (heights) | 20 key cap, 24 chip, 28 control, 32 dialog button, 36 input box, 40 bar, 44 row, 48 ask line |
 | `radius` | 4, 6, 8, 12 px |
-| `type` | 11/16 caps, 12/16 meta, 13/20 interface, 15/24 input, 16/24 title, 32/40 display; mono 11/16 keys, 13/20 code, 13/18 editor; serif 17/28 body |
-| `measure` | 34em line length for Markdown documents; plain text keeps 100 columns |
+| `type` | 11/16 caps, 12/16 meta, 13/20 interface, 14/20 labels in an explainer's picture, 15/24 input, 16/24 title, 32/40 display; mono 11/16 keys, 13/20 code, 13/18 editor and terminal; serif 17/28 body |
+| `measure` | 34em line length for Markdown documents; 40em for the reading text of the eye-tracking test; plain text keeps 100 columns |
 | `motion` | 120, 160, 240 ms, `cubic-bezier(.2,0,0,1)` |
 
 The interface's style sheets write no length of their own: program output of
@@ -2608,16 +2608,19 @@ The interface's style sheets write no length of their own: program output of
     web/doc.js                67      0
     web/versions.js           25      0
     web/draw.js               17      0
-    web/scene.js              14      3
-    web/gaze/screen.js        17      1
-    web/gaze/recui.js         43     41
-    total                    592     45
-    font sizes written as px  22     14
+    web/scene.js              14      0
+    web/gaze/screen.js        17      0
+    web/gaze/recui.js         43      0
+    total                    592      0
+    font sizes written as px  22      9
 
-What remains is inside the pictures of an explainer (`scene.js`: SVG text sizes, which scale
-with the picture), one width of the calibration screen, and the full-screen recording guide of
-the eye tracker (`gaze/recui.js`), which was not redrawn. `test/unit/tokens.test.js` keeps
-`app.css`, `doc.js` and `versions.js` at zero.
+The "after" column counts no stray length in any of the seven files; the 9 font sizes are those
+the tokens themselves write. The labels of an explainer's picture are set at `type.figure`
+(14/20) and the picture is at most `width.figure` (760 px) wide. The recording guide of the eye
+tracker (`gaze/recui.js`) sets its reading text in the body type (Margin Serif 17/28) at 40em,
+where it had the interface face at 720 px. The places a word is clicked are read from the page
+when it is clicked, so the guide's layout is not part of the recording format.
+`test/unit/tokens.test.js` keeps all seven files at zero.
 
 Faces. `design/fonts.py` takes the variable fonts, fixes the optical size at 17 and the width at
 100, keeps weights 400 to 700 and the characters of Latin-1, Latin Extended-A, Greek, general
@@ -2659,6 +2662,22 @@ runs after one warm-up, and the part spent waiting for the faces:
 has the faces and no preloads. Long words and addresses break at the edge of the column instead of running
 sideways (`overflow-wrap: anywhere` on paragraphs, list items and headings).
 
+The page sheet writes its line heights without a unit (`17px/1.6471`, which is 28 px), so an
+element set smaller in the text gets a line box of its own size. The label of an edit relies on
+this (section 2.7): it is set at .72em and floats at the start of the first line. With
+`17px/28px` the label inherited the 28 px and stood 30 px tall; the second line of a rewrite then
+began under the label's right edge. Program output of the test that checks it
+(`test/e2e/edits.test.js`, prd.md at 1280 x 800), on the sheet with px line heights:
+
+    AssertionError: prd.md (Markdown): the label is 30 px tall in a 28 px line
+
+A plain text or source file stays in Margin Mono at 100 columns, not in the serif at 34em.
+Margin keeps the author's line breaks in such a file (`white-space: pre-wrap`), and a 34em line
+of Margin Serif at 17 px holds 75.7 characters of prose on average (program output of a
+measurement over this README's paragraphs, 17,930 characters), so a file wrapped at 80 columns
+would break every line longer than about 76 characters once more. `measure.narrow` (30em) is
+not used yet.
+
 Mark. Two lines of the author's text in paper colour, and between them a longer line in the
 accent hung from a short rule in the left margin: Claude's note in a document.
 
@@ -2697,15 +2716,15 @@ All numbers are from one laptop (Intel i7-8550U, 8 GB, Linux). `scripts/measure.
 
 ### 9.1 Size and start-up (program output)
 
-    binary size:        2439976 bytes
-    web UI embedded:    1210813 bytes of source; text gzip-compressed inside the binary, fonts as they are
-    process start:      2.31 ms (median of 20 runs of --version)
-    server listening:   4.83 ms after exec (median of 5)
-    server idle memory: 5956 kB resident, 4 threads
+    binary size:        2440744 bytes
+    web UI embedded:    1213035 bytes of source; text gzip-compressed inside the binary, fonts as they are
+    process start:      2.12 ms (median of 20 runs of --version)
+    server listening:   2.67 ms after exec (median of 5)
+    server idle memory: 5688 kB resident, 4 threads
 
 The time to listening varied between 2.4 and 8.8 ms over four runs of the script on an earlier
 day. The three bundled faces (section 8.1) add 235,624 bytes: the same build of the commit before
-them (85afe49) is 2,191,576 bytes, so the binary grew by 248,400 bytes, 11.3 %.
+them (85afe49) is 2,191,576 bytes, so the binary grew by 249,168 bytes, 11.4 %.
 
 The `margin FILE` command returns in 18 ms when it has to start the server first (median of
 10 runs, 13 to 36 ms) and in 6 ms when a server runs (4 to 19 ms): program output of
@@ -2847,20 +2866,20 @@ model for a prompt of the same kind (the script's header gives the two measureme
                                           #   document triage, index, links, credential hiding, typed paths, editor
                                           #   excerpt, plugin commands, prompts, coach filter and ceilings, window
                                           #   class, browser arguments, profile, recording storage
-    node --test test/unit/                # 122 tests: design tokens, time filter, word differences, placement, scenes, marks, contrast, fuzzy match,
+    node --test test/unit/                # 123 tests: design tokens, time filter, word differences, placement, scenes, marks, contrast, fuzzy match,
                                           #   highlighter, coach policy, gaze (simulator, model, learning, scroll
                                           #   rules, recording and evaluator), focus vote
-    node --test --test-concurrency=1 test/e2e/     # 196 browser, launcher and protocol tests
+    node --test --test-concurrency=1 test/e2e/     # 197 browser, launcher and protocol tests
     MARGIN_E2E_LIVE=1 node --test test/e2e/live.test.js    # 4 tests against the real services
 
 | File | Tests | Subject |
 |------|-------|---------|
 | `test/e2e/core.test.js` | 13 | open, ask, the six kinds of edit, hiding by time, security headers |
-| `test/e2e/edits.test.js` | 21 | marks and labels, gloss as a button, original of a rewrite, notes on a rewritten list item, remove and undo, an edit still being written, ticks, next edit, a folded part of the page, palette and contrast on three pages, pages with a gradient or colours in oklch, reduced motion |
+| `test/e2e/edits.test.js` | 22 | marks and labels (a rewrite's label on one line in Markdown and plain text), gloss as a button, original of a rewrite, notes on a rewritten list item, remove and undo, an edit still being written, ticks, next edit, a folded part of the page, palette and contrast on three pages, pages with a gradient or colours in oklch, reduced motion |
 | `test/e2e/versions.test.js` | 6 | the menu of a passage by mouse and key, every version listed and shown, before and after with the changed words, a table, a narrow window, versions that come and go |
 | `test/e2e/voice.test.js` | 8 | audio on and off, hold Space to talk |
 | `test/e2e/draw.test.js` | 5 | pointer, caption placement, animated scenes |
-| `test/e2e/work.test.js` | 30 | triage, code links, moved code, drafts, undo, files changed on disk, what Claude is told, pane widths 409 and 280 px, keys, terminal, failed command, ask-line chips, machine, plugins and their commands, flow card, correcting kind and project, pane memory, lesson |
+| `test/e2e/work.test.js` | 30 | triage, code links, moved code, drafts, undo, files changed on disk, what Claude is told, pane widths 409 and 280 px, keys, terminal (its face and colours), failed command, ask-line chips, machine, plugins and their commands, flow card, correcting kind and project, pane memory, lesson |
 | `test/e2e/gaze.test.js` | 20 | three-step calibration, gaze focus, tile change, clicks, unsure state and top-up, scrolling, leaning while reading, typing and the question line, looking up with a compressed estimate, window resize, triple blink, the test recording and its evaluator, old stored calibration, camera path, the face model's smoothing |
 | `test/e2e/coach.test.js` | 20 | the page side of 7.10 with real clicks and keys: a lesson opens with its code; `open`, `propose` with Keep and Discard byte for byte, a proposal cut by Stop, a new file; Hint and its three buttons; `goto` while typing; walk keys; no request while typing, one after a pause, a reply after renewed typing dropped; budgets, back-off and away on the coach's clock; a failed command; Quiet, off, off in config.json; `<none/>`; the document follows the code; a coach note; the log in the Machine tab; the strip at 944 x 504. One more test calls the real service and is skipped unless `MARGIN_E2E_LIVE=1`; it has not been run. |
 | `test/unit/coach.test.js` | 20 | the policy against a scripted clock (the 34 checks of the design research and a count of them), attention, places, line difference, proposals |
@@ -2881,7 +2900,7 @@ the stand-in was started with and was sent; the examples of 7.8 and 7.9 are its 
 
 | Script | Prints |
 |--------|--------|
-| `node scripts/shots.mjs DIR [WxH ...]` | A picture of every state at each window size; per picture the bar height, the placement of the Workspace, and in capitals anything cut off or scrolling sideways. `SHOTS_DARK=1` for the dark scheme. |
+| `node scripts/shots.mjs DIR [WxH ...]` | A picture of every state at each window size; per picture the bar height, the placement of the Workspace, and in capitals anything cut off or scrolling sideways. `SHOTS_DARK=1` for the dark scheme; the reading, palette, keys and settings states then open a Markdown page (`lesson.md`), since a white HTML page sets the shell light. |
 | `node scripts/contrast.mjs` | The contrast ratio of every pair of colours the shell uses, in both schemes. |
 | `node scripts/opentime.mjs [RUNS] [BINARY ...]` | The time from the address to "ready" for three Markdown files, and the part spent waiting for the faces (section 8.1). |
 | `node scripts/pxcount.mjs [-v]` | Lengths in px in the style sheets that do not come from a token (section 8.1). |
