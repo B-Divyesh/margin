@@ -434,6 +434,21 @@ fn ask(cx: &mut HeadlessAppContext, win: WindowHandle<Reader>, rx: &mut Unbounde
     key(cx, win, rx, "enter");
     let rawed = wait_for(cx, win, rx, 20.0, &|r| r.turns.values().filter(|t| t.result.is_some()).count() == 5) && wait_for(cx, win, rx, 3.0, &|r| r.journal[from..].iter().any(|l| l.starts_with("committed ") && l.contains(" note ")));
     check(rawed, "a reply without tags becomes a note", &mut fails);
+
+    // 7. the server stops and the window starts another: it opens the document there again
+    // and its edits stay as they are
+    let shown = win.read_with(cx, |r, _| r.edits.0).unwrap_or(0);
+    let pid = crate::client::state_dir().and_then(|d| std::fs::read_to_string(d.join("server.json")).ok()).and_then(|r| serde_json::from_str::<serde_json::Value>(&r).ok()).and_then(|v| v["pid"].as_i64());
+    if let Some(pid) = pid {
+        unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+    }
+    let gone = wait_for(cx, win, rx, 10.0, &|r| r.offline.is_some());
+    let t = Instant::now();
+    let back = wait_for(cx, win, rx, 30.0, &|r| r.doc_id.is_some() && r.offline.is_none());
+    let ms = t.elapsed().as_secs_f64() * 1000.0;
+    wait_for(cx, win, rx, 1.0, &|_| false);
+    let now = win.read_with(cx, |r, _| r.edits.0).unwrap_or(0);
+    check(pid.is_some() && gone && back && now == shown, &format!("the server stops; the window starts another and opens the document again ({ms:.0} ms), {shown} -> {now} edits shown"), &mut fails);
     println!("journal of the window ({} lines):", journal(cx).len());
     for l in journal(cx).iter().filter(|l| !l.starts_with("delta ")) {
         println!("    {l}");

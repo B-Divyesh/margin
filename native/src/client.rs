@@ -78,11 +78,14 @@ impl Server {
             head.push_str(&format!("Content-Type: application/json\r\nContent-Length: {}\r\n", data.len()));
         }
         head.push_str("\r\n");
-        s.write_all(head.as_bytes()).and_then(|_| s.write_all(data.as_bytes())).map_err(|e| e.to_string())?;
+        // a failure to talk at all says "cannot reach": handle() keeps such a request for
+        // the next server
+        let lost = |e: String| format!("cannot reach Margin on port {}: {method} {path}: {e}", self.port);
+        s.write_all(head.as_bytes()).and_then(|_| s.write_all(data.as_bytes())).map_err(|e| lost(e.to_string()))?;
         let mut out = Vec::new();
-        s.read_to_end(&mut out).map_err(|e| format!("{method} {path}: {e}"))?;
+        s.read_to_end(&mut out).map_err(|e| lost(e.to_string()))?;
         let text = String::from_utf8_lossy(&out);
-        let (head, body) = text.split_once("\r\n\r\n").ok_or_else(|| format!("{method} {path}: no answer"))?;
+        let (head, body) = text.split_once("\r\n\r\n").ok_or_else(|| lost("no answer".into()))?;
         let status: u16 = head.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
         let v = serde_json::from_str(body).unwrap_or_else(|_| json!({ "error": body.trim() }));
         Ok((status, v))
@@ -191,15 +194,15 @@ fn send(out: &UnboundedSender<Ev>, n: Net) {
 }
 
 /// open() - find the server, open the document, subscribe to its events.
-fn open(path: &std::path::Path, spawn: bool, out: &UnboundedSender<Ev>) -> Result<Session, String> {
+/// Return: the session and the document's stored edits.
+fn open(path: &std::path::Path, spawn: bool, out: &UnboundedSender<Ev>) -> Result<(Session, Vec<Value>), String> {
     let server = attach(spawn)?;
     let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let r = server.call("POST", "/api/open", Some(&json!({ "path": real.to_string_lossy() })))?;
     let doc = r["doc"]["id"].as_str().ok_or("Margin did not name the document")?.to_string();
     let edits = r["edits"].as_array().cloned().unwrap_or_default();
     let stream_end = subscribe(&server, &doc, out.clone())?;
-    send(out, Net::Opened { doc: doc.clone(), port: server.port, edits });
-    Ok(Session { server, doc, stream_end })
+    Ok((Session { server, doc, stream_end }, edits))
 }
 
 /// subscribe() - read the document's event stream on a thread. Return: a channel that
@@ -265,14 +268,27 @@ fn run(path: PathBuf, spawn: bool, rx: Receiver<Req>, out: UnboundedSender<Ev>) 
         }
         if sess.is_none() && Instant::now() >= retry {
             match open(&path, spawn, &out) {
-                Ok(s) => {
-                    sess = Some(s);
-                    said_offline = false;
+                Ok((s, mut edits)) => {
+                    // what waited for the server goes first (a removal, a choice of version),
+                    // so that the list the window resynchronises with already has it
+                    let waited = !held.is_empty();
+                    let mut again = vec![];
                     for r in std::mem::take(&mut held) {
-                        if !handle(sess.as_ref().unwrap(), r, &out) {
-                            return;
+                        match handle(&s, r, &out) {
+                            Flow::Quit => return,
+                            Flow::Retry(r) => again.push(r),
+                            Flow::Go => {}
                         }
                     }
+                    held = again;
+                    if waited {
+                        if let Ok(v) = s.server.call("GET", &format!("/api/doc/{}/edits", s.doc), None) {
+                            edits = v["edits"].as_array().cloned().unwrap_or(edits);
+                        }
+                    }
+                    send(&out, Net::Opened { doc: s.doc.clone(), port: s.server.port, edits });
+                    sess = Some(s);
+                    said_offline = false;
                 }
                 Err(e) => {
                     if !said_offline {
@@ -290,11 +306,18 @@ fn run(path: PathBuf, spawn: bool, rx: Receiver<Req>, out: UnboundedSender<Ev>) 
         };
         match (&sess, r) {
             (_, Req::Quit) => return,
-            (Some(s), r) => {
-                if !handle(s, r, &out) {
-                    return;
+            (Some(s), r) => match handle(s, r, &out) {
+                Flow::Quit => return,
+                Flow::Retry(r) => {
+                    // the server is gone: find it again, then send this
+                    held.push(r);
+                    sess = None;
+                    send(&out, Net::Offline("the Margin server went away; looking for it again".into()));
+                    said_offline = true;
+                    retry = Instant::now() + Duration::from_secs(1);
                 }
-            }
+                Flow::Go => {}
+            },
             (None, Req::Ask { turn, .. }) => send(&out, Net::Asked { turn, answer: json!({ "error": "Margin's server is not reachable; the question was not sent" }) }),
             (None, Req::Stop) => {}
             (None, r) => held.push(r),
@@ -302,12 +325,42 @@ fn run(path: PathBuf, spawn: bool, rx: Receiver<Req>, out: UnboundedSender<Ev>) 
     }
 }
 
-/// handle() - one request. Return: false when the window is gone.
-fn handle(s: &Session, r: Req, out: &UnboundedSender<Ev>) -> bool {
+/// Flow - what run() does after a request.
+enum Flow {
+    Go,
+    Quit,
+    /// The server could not be reached: keep the request for the next one.
+    Retry(Req),
+}
+
+fn unreachable(e: &str) -> bool {
+    e.starts_with("cannot reach")
+}
+
+/// handle() - one request.
+fn handle(s: &Session, r: Req, out: &UnboundedSender<Ev>) -> Flow {
     let doc = &s.doc;
     let fail = |what: &str, e: String| send(out, Net::Failed(what.into(), e));
+    // what must reach Margin is kept when it cannot be sent now
+    let keep = |r: &Req| matches!(r, Req::Blocks(_) | Req::Save(_) | Req::Patch { .. });
+    if keep(&r) {
+        let res = match &r {
+            Req::Blocks(list) => s.server.call("POST", &format!("/api/doc/{doc}/blocks"), Some(&json!({ "blocks": list }))),
+            Req::Save(edit) => s.server.call("POST", &format!("/api/doc/{doc}/edits"), Some(edit)),
+            Req::Patch { id, fields } => s.server.call("PATCH", &format!("/api/doc/{doc}/edits/{}", path_segment(id)), Some(fields)),
+            _ => unreachable!(),
+        };
+        return match res {
+            Ok(_) => Flow::Go,
+            Err(e) if unreachable(&e) => Flow::Retry(r),
+            Err(e) => {
+                fail(match r { Req::Blocks(_) => "blocks", Req::Save(_) => "save", _ => "patch" }, e);
+                Flow::Go
+            }
+        };
+    }
     match r {
-        Req::Quit => return false,
+        Req::Quit => return Flow::Quit,
         Req::Ask { turn, body } => match s.server.call("POST", &format!("/api/doc/{doc}/ask"), Some(&body)) {
             Ok(v) => send(out, Net::Asked { turn, answer: v }),
             Err(e) => send(out, Net::Asked { turn, answer: json!({ "error": e }) }),
@@ -317,23 +370,9 @@ fn handle(s: &Session, r: Req, out: &UnboundedSender<Ev>) -> bool {
                 fail("stop", e);
             }
         }
-        Req::Blocks(list) => {
-            if let Err(e) = s.server.call("POST", &format!("/api/doc/{doc}/blocks"), Some(&json!({ "blocks": list }))) {
-                fail("blocks", e);
-            }
-        }
-        Req::Save(edit) => {
-            if let Err(e) = s.server.call("POST", &format!("/api/doc/{doc}/edits"), Some(&edit)) {
-                fail("save", e);
-            }
-        }
-        Req::Patch { id, fields } => {
-            if let Err(e) = s.server.call("PATCH", &format!("/api/doc/{doc}/edits/{}", crate::client::path_segment(&id)), Some(&fields)) {
-                fail("patch", e);
-            }
-        }
+        Req::Blocks(_) | Req::Save(_) | Req::Patch { .. } => {}
     }
-    true
+    Flow::Go
 }
 
 /// path_segment() - @s percent-encoded for one segment of a path.

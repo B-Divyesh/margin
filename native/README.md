@@ -706,14 +706,14 @@ Program output (light)::
 
     ok   the window opens the document in Margin (0 ms; )
     ok   / opens the ask bar
-    ok   Enter asks; the note streams in after the marked passage ba2623h (184 ms: committed ef14fa57f8e note ba2623h)
+    ok   Enter asks; the note streams in after the marked passage ba2623h (175 ms: committed e6f42affd30 note ba2623h)
     ok   the window shows one edit more (0 -> 1)
     ok   Margin stores the note (1 edits stored)
     ok   a slow answer streams into the page, piece by piece
-    ok   Esc stops it (19 ms; the bar says "stopped")
+    ok   Esc stops it (47 ms; the bar says "stopped")
     ok   two answers are over (2)
     ok   the part written before Stop is kept as a note
-    ok   x removes the newest edit at the mark (removed ecbe2b0a66c; 2 -> 1 shown)
+    ok   x removes the newest edit at the mark (removed e7e12c7e991; 2 -> 1 shown)
     ok   Margin marks it removed
     ok   u brings it back, in its place
     ok   Margin has it again
@@ -722,16 +722,22 @@ Program output (light)::
     ok   Left Enter brings the author's text back (the rewrite is kept, undone)
     ok   Esc closes the versions
     ok   a drawing is added
-    ok   the drawing's arrow is in Claude's colour (7821 px of it on screen)
+    ok   the drawing's arrow is in Claude's colour (7740 px of it on screen)
     ok   Margin stores the drawing as written
     ok   a reply without tags becomes a note
-    PSS of the window after asking: 77.5 MB (+ SwapPss 0.0 MB)
+    ok   the server stops; the window starts another and opens the document again (1026 ms), 5 -> 5 edits shown
+    PSS of the window after asking: 84.7 MB (+ SwapPss 0.0 MB)
     asking: 0 failed
 
-With ``--dark`` the same 21 checks pass (PSS 77.2 MB after asking). On
-test/fixtures/dark.html, a dark page, they pass too, and the drawing's accent is the dark
-one: 7728 pixels of rgb(201, 160, 247) and none of rgb(109, 40, 168) in the shot
-(counted in the PNG with Pillow).
+With ``--dark``, and on test/fixtures/dark.html, a dark page, the first 21 checks passed
+in a run before the last check was added (PSS 77.2 and 72.1 MB after asking). On the dark
+page the drawing's accent is the dark one: 7728 pixels of rgb(201, 160, 247) and none of
+rgb(109, 40, 168) in the shot (counted in the PNG with Pillow).
+
+The last check stops the server (SIGTERM). The window's event stream ends, the client
+looks again, finds no server, starts one, opens the document there and resynchronises its
+edits. A finished edit whose POST failed because the server was gone is kept and sent to
+the new server before the edits are compared, so none is lost.
 
 The server is ready before the window's first screen, so the document is open in Margin
 at the first check ("0 ms"). Margin stores a drawing as Claude wrote it, as the web
