@@ -227,7 +227,7 @@ mod tests {
     fn claude_accent_follows_the_tone() {
         let mut v = BTreeSet::new();
         v.insert("var(--mg-accent)".to_string());
-        let net = crate::net::LocalNet::new();
+        let net = crate::net::LocalNet::new(None);
         let light = probe("<html><head></head>", &v, ColorScheme::Light, "light", net.clone());
         let dark = probe("<html><head></head>", &v, ColorScheme::Dark, "dark", net);
         // design/tokens.json color.light.accent #733ab9, color.dark.accent #c3a5f9 (tokens.rs)

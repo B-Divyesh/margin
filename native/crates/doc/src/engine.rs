@@ -202,7 +202,8 @@ impl Engine {
             None => (Edits::default(), None),
         };
         edits.svg_values(&mut vals);
-        let net = LocalNet::new();
+        // the folder of the document: a file: URL reads only below it (net.rs)
+        let net = LocalNet::new(src.path.parent());
         let t = Instant::now();
         let scheme = if opts.dark { ColorScheme::Dark } else { ColorScheme::Light };
         let colors = svgfix::probe(&head, &vals, scheme, if opts.dark { "dark" } else { "light" }, net.clone());
