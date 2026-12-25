@@ -12,6 +12,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { startServer, startBrowser, Reader, FIXTURES, ROOT, sleep } from './harness.js';
+import { TOKENS } from '../../web/lib/tokens.js';
 
 let server, browser, r, proj, dir, onceFile, stateFile;
 const P = 'p[data-mg], li[data-mg]';
@@ -434,6 +435,24 @@ test('the terminal runs in the project; a chip shows the command itself; command
 	assert.match(chips[1].title, /^python -m pytest -q tests\/test_checkout_address_validation\.py\none test file\./);
 	assert.match(chips[2].title, /^python \S+\/data\/work\/\w+\/scratch\.py\nrun the scratch file\./, 'the scratch file lives outside the project; the tooltip has the command as it is typed');
 	assert.match(chips[0].font, /mono/i, 'a command is set in the monospace face');
+	// the terminal is set in the bundled mono face, measured after the face arrived, on the ground of the editor beside it
+	const look = await W(() => { const h = document.querySelector('.term-host'), rows = h.querySelector('.xterm-rows'), t = window.__margin.extensions.find(e => e.workspace).workspace.term.x;
+		return { family: getComputedStyle(rows).fontFamily, size: t.options.fontSize, loaded: document.fonts.check(`${t.options.fontSize}px "Margin Mono"`), cell: h.querySelector('.xterm-screen').getBoundingClientRect().width / t.cols,
+			face: (() => { const c = document.createElement('canvas').getContext('2d'); c.font = `${t.options.fontSize}px "Margin Mono"`; return c.measureText('W').width; })(),
+			scheme: document.documentElement.style.colorScheme, ground: getComputedStyle(h.querySelector('.xterm-scrollable-element')).backgroundColor, pad: getComputedStyle(h).backgroundColor, ink: t.options.theme.foreground, editor: getComputedStyle(document.querySelector('.ed-body')).backgroundColor }; });
+	assert.match(look.family, /^"Margin Mono"/, 'the terminal uses Margin Mono, the face of the editor');
+	assert.equal(look.size, TOKENS.type.editor[1]);
+	assert.equal(look.loaded, true, 'the face was loaded');
+	assert.ok(Math.abs(look.cell - look.face) < 0.5, `a cell is ${look.cell} px wide, a letter of Margin Mono ${look.face} px`);
+	const c = TOKENS.color[look.scheme === 'dark' ? 'dark' : 'light'], rgb = hex => `rgb(${[1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16)).join(', ')})`;
+	assert.deepEqual([look.ground, look.pad, look.ink], [rgb(c.canvas), rgb(c.canvas), c.ink], `the colours are the ${look.scheme || 'system'} tokens`);
+	assert.equal(look.editor, rgb(c.canvas), 'the same ground as the editor');
+	// the shell changes its scheme (another document, the desktop's scheme): the terminal follows
+	const flip = look.scheme === 'dark' ? 'light' : 'dark';
+	const after = await W(async s => { const root = document.documentElement.style, was = root.colorScheme; root.colorScheme = s; await new Promise(f => setTimeout(f, 50));
+		const h = document.querySelector('.term-host'), got = [getComputedStyle(h.querySelector('.xterm-scrollable-element')).backgroundColor, getComputedStyle(h).backgroundColor];
+		root.colorScheme = was; await new Promise(f => setTimeout(f, 50)); return got; }, flip);
+	assert.deepEqual(after, [rgb(TOKENS.color[flip].canvas), rgb(TOKENS.color[flip].canvas)], `in the ${flip} scheme the terminal is on the ${flip} canvas`);
 	await r.page.click('.term-cmds button');
 	await r.page.waitForFunction(() => /\$ python -m pytest -q$/.test(ws().term.text().trimEnd()), { timeout: 5000 });
 	await sleep(400);
