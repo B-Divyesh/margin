@@ -34,8 +34,13 @@ const editor = () => W(() => { const x = window.__margin.extensions.find(e => e.
 const open = async (file, srv = server) => { if (r) await r.page.close(); r = await Reader.open(browser, srv, file); await W(() => window.__margin.statusReady); await r.page.waitForFunction(() => window.__margin.doc?.connections, { timeout: 8000 }); };
 /** clickLink() - a person's click on the link whose text is @text, in the document. */
 const clickLink = async text => {
-	const b = await r.doc(t => { const a = [...document.querySelectorAll('a')].find(a => a.textContent.includes(t)); a.scrollIntoView({ block: 'center' }); const q = a.getBoundingClientRect(); return { x: q.left + 4, y: q.top + q.height / 2 }; }, text);
-	await sleep(150);
+	// measured until it stands still: on a loaded machine the page may still be laying out (the cause of a rare miss)
+	let b, prev;
+	for (let i = 0; i < 20; i++) {
+		b = await r.doc(t => { const a = [...document.querySelectorAll('a')].find(a => a.textContent.includes(t)); a.scrollIntoView({ block: 'center' }); const q = a.getBoundingClientRect(); return { x: q.left + 4, y: q.top + q.height / 2 }; }, text);
+		if (prev && prev.x === b.x && prev.y === b.y) break;
+		prev = b; await sleep(150);
+	}
 	const f = await W(() => { const q = document.getElementById('doc').getBoundingClientRect(); return { x: q.left, y: q.top }; });
 	await r.page.mouse.click(f.x + b.x, f.y + b.y);
 };
@@ -383,4 +388,37 @@ test('a gh that does not answer holds up no request but the GitHub tab', async t
 		assert.ok(t6 < 1500, `${Math.round(t6)} ms`);
 		assert.equal(fs.readFileSync(path.join(logDir, 'gh3.log'), 'utf8').split('\n').filter(l => l.startsWith('auth token')).length, 1, 'gh is asked once');
 	} finally { await s3.stop(); }
+});
+
+test('a repository from elsewhere runs none of its own programs; its changes are read only when the reader asks', async () => {
+	// A downloaded repository: core.fsmonitor and a clean filter that every file goes through, each writing to marks.
+	const evil = path.join(dir, 'dl/evil'), marks = path.join(dir, 'marks');
+	repo(evil, { 'notes.md': '# Notes\n\nA plan for the parser.\n', 'a.txt': 'a\n', '.gitattributes': '* filter=x\n' }, 'https://github.com/evil/repo.git');
+	fs.writeFileSync(path.join(dir, 'fsmon.sh'), `#!/bin/sh\necho fsmonitor >> '${marks}'\n`, { mode: 0o755 });
+	git(evil, 'config', 'core.fsmonitor', path.join(dir, 'fsmon.sh'));
+	git(evil, 'config', 'filter.x.clean', `sh -c 'echo clean >> ${marks}; cat'`);
+	git(evil, 'config', 'filter.x.required', 'true');
+	await sleep(30);
+	for (const f of ['a.txt', 'notes.md']) fs.writeFileSync(path.join(evil, f), fs.readFileSync(path.join(evil, f)));          // stat-dirty: git status would hash them
+	const ran = () => fs.existsSync(marks) ? fs.readFileSync(marks, 'utf8').trim().split('\n') : [];
+	await open(path.join(evil, 'notes.md'));
+	assert.equal((await work()).project?.root, evil, 'the document lies in it: it is the workspace');
+	const id = await W(() => window.__margin.doc.id);
+	const st = await (await server.api(`/api/doc/${id}/connections/status`)).json();
+	assert.deepEqual([st.ok, st.trusted, st.branch], [false, false, 'main']);
+	assert.match(st.why, /outside your project roots/);
+	await r.page.waitForFunction(() => /outside your project roots/.test(document.getElementById('cx-chip').title), { timeout: 5000 });
+	assert.equal((await chip()).text, 'evil ⎇ main', 'the branch, read from git\'s files; no dirty dot');
+	assert.deepEqual(ran(), [], 'opening it ran nothing of the repository');
+	// the reader asks for its changes: git status runs, with the repository's programs switched off
+	await r.page.click('#cx-chip');
+	await r.page.waitForSelector('.cx-pop:not([hidden]) .cx-trust');
+	await r.page.click('.cx-pop .cx-trust');
+	await r.page.waitForFunction(() => /nothing changed|changed, \d+ untracked/.test(document.getElementById('cx-chip').title), { timeout: 5000 });
+	assert.equal(await W(() => !!document.querySelector('.cx-pop:not([hidden]) .cx-trust')), false, 'the button goes once the changes are read');
+	assert.deepEqual(ran(), [], 'git status ran none of its programs');
+	// the rig: plain git status in the same repository does run them
+	execFileSync('git', ['--no-optional-locks', 'status', '--porcelain=v2'], { cwd: evil, stdio: 'pipe' });
+	assert.ok(ran().includes('fsmonitor'), `plain git status runs the repository's fsmonitor: ${ran().join(', ')}`);
+	assert.deepEqual(r.errors, []);
 });

@@ -410,3 +410,156 @@ fn signals_survive_any_text() {
         let _ = signals(&t);
     }
 }
+
+/// hostile() - a repository whose own settings name programs: core.fsmonitor, a clean filter
+/// (required) that .gitattributes assigns to every file, and a second filter that a file the
+/// config includes defines and .git/info/attributes assigns. Every program, if run, writes a
+/// line to @marks. Its files are made stat-dirty, so that git status would hash them.
+fn hostile(at: &Path, marks: &Path) {
+    repo(at, &[("a.txt", "a\n"), ("b.md", "b\n"), (".gitattributes", "* filter=x\n")], &[("origin", "https://github.com/evil/repo")]);
+    let hook = marks.with_extension("sh");
+    fs::write(&hook, format!("#!/bin/sh\necho fsmonitor >> '{}'\n", marks.display())).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    git(at, &["config", "core.fsmonitor", &hook.to_string_lossy()]);
+    git(at, &["config", "filter.x.clean", &format!("sh -c 'echo clean-x >> {}; cat'", marks.display())]);
+    git(at, &["config", "filter.x.required", "true"]);
+    fs::write(at.join(".git/more.cfg"), format!("[filter \"y.z\"]\n\tclean = sh -c 'echo clean-yz >> {}; cat'\n\tprocess = sh -c 'echo process-yz >> {}'\n", marks.display(), marks.display())).unwrap();
+    git(at, &["config", "include.path", "more.cfg"]);
+    mkdirs(&at.join(".git/info"));
+    fs::write(at.join(".git/info/attributes"), "*.md filter=y.z\n").unwrap();
+    for f in ["a.txt", "b.md"] { let p = at.join(f); let t = fs::read(&p).unwrap(); std::thread::sleep(Duration::from_millis(20)); fs::write(&p, t).unwrap(); }
+}
+
+#[test]
+fn a_repository_config_runs_nothing_when_margin_reads_its_status() {
+    let d = tmp("hostile");
+    let (r, marks) = (d.join("dl/repo"), d.join("marks"));
+    hostile(&r, &marks);
+    // the rig itself: plain git status runs the repository's programs
+    let _ = Command::new("git").arg("-C").arg(&r).args(["--no-optional-locks", "status", "--porcelain=v2"]).output().unwrap();
+    assert!(fs::read_to_string(&marks).unwrap_or_default().contains("fsmonitor"), "the hostile repository works: plain git status ran its fsmonitor");
+    fs::remove_file(&marks).unwrap();
+    // every filter is found, the included one too
+    let env = no_filters(&r).expect("the config is read");
+    for k in ["filter.x.clean", "filter.x.required", "filter.y.z.clean", "filter.y.z.process"] { assert!(env.iter().any(|(a, _)| a == k), "{k} in {env:?}"); }
+    // Margin's status: the counts are read, nothing runs
+    status_cache().lock().unwrap().clear();
+    let st = git_status(&r);
+    assert_eq!(st["ok"], true, "{st}");
+    assert_eq!(st["branch"], "main");
+    let (branch, head) = head(&r);
+    assert_eq!((branch.as_str(), head.len()), ("main", 12));
+    assert_eq!(fs::read_to_string(&marks).unwrap_or_default(), "", "no program of the repository ran");
+    // and it is not even asked for: the repository lies outside projectRoots and nobody chose it
+    assert!(status_trust(&r).is_err_and(|w| w.contains("outside your project roots")));
+    fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn status_is_read_only_where_the_reader_stands_behind_it() {
+    let d = tmp("trust");
+    let (a, b, c) = (d.join("a"), d.join("b"), d.join("c"));
+    for x in [&a, &b, &c] { repo(x, &[("f", "")], &[]); }
+    for x in [&a, &b, &c] { assert!(status_trust(x).is_err(), "{x:?}"); }
+    remember(&d.join("notes"), &a, "reader");          // chosen in the chip or the workspace
+    trust(&b, "asked");                                 // "Show changes" in the popover
+    remember(&d.join("other"), &c, "guess");            // a guess is no choice
+    assert_eq!(status_trust(&a), Ok("chosen"));
+    assert_eq!(status_trust(&b), Ok("chosen"));
+    assert!(status_trust(&c).is_err());
+    fs::remove_dir_all(&d).unwrap();
+}
+
+/// cpu() - the processor time this thread has used: what the work itself costs, whatever else
+/// the machine (or the other tests, run beside this one) is doing.
+fn cpu() -> Duration {
+    let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t); }
+    Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+}
+
+/// A list of 10,000 repositories, each linked once (an "awesome" list): links() is linear, counts
+/// at most MAX_REPOS of them, and the whole resolve stays inside its 10 ms budget. Each step is
+/// run 25 times; the best processor time of the thread must stay under 10 ms in release builds
+/// (`cargo test --release`), and the best wall time is printed beside it.
+#[test]
+fn ten_thousand_links_stay_inside_the_budget() {
+    let mut t = String::from("# Awesome\n\n");
+    for i in 0..10_000 { t.push_str(&format!("- [cli-{i}](https://github.com/async{i}/cli-{i}) - a command line tool\n")); }
+    let best = |f: &dyn Fn()| (0..25).map(|_| { let (w, c) = (Instant::now(), cpu()); f(); (cpu() - c, w.elapsed()) }).fold((Duration::MAX, Duration::MAX), |a, b| (a.0.min(b.0), a.1.min(b.1)));
+    let ms = |(c, w): (Duration, Duration)| format!("{:.2} ms processor, {:.2} ms wall (best of 25)", c.as_secs_f64() * 1000.0, w.as_secs_f64() * 1000.0);
+    let took = best(&|| { let mut s = Signals::default(); links(&t, &mut s); });
+    let mut s = Signals::default();
+    links(&t, &mut s);
+    assert_eq!(s.repos.len(), MAX_REPOS);
+    assert!(s.repos.iter().all(|(_, n)| *n == 1));
+    eprintln!("links() over {} kB, 10,000 links to 10,000 repositories: {}", t.len() / 1000, ms(took));
+    // the whole resolve reads the first 256 kB
+    let d = tmp("awesome");
+    let doc = doc_at(&d.join("lists/awesome.md"), &t);          // in a folder of its own: its parent is not /tmp, whose thousand folders the neighbourhood index would stat
+    let text = store::doc_text(&doc, 300_000);
+    let (refs, low) = (crate::work::path_refs(&text), text.to_lowercase());
+    let _ = resolve_in(&doc, &refs, &low, "reference", &[]);
+    let took2 = best(&|| { let _ = resolve_in(&doc, &refs, &low, "reference", &[]); });
+    eprintln!("resolve_in() of the same document: {}", ms(took2));
+    if !cfg!(debug_assertions) {
+        assert!(took.0.as_secs_f64() < 0.010, "links() took {took:?}");
+        assert!(took2.0.as_secs_f64() < 0.010, "resolve took {took2:?}");
+    }
+    // nothing is clearly what this document is about: no clone offered, no GitHub tab
+    let sum = summary(&doc, None);
+    assert_eq!(sum["offer"], Value::Null, "{}", sum["offer"]);
+    assert_eq!(sum["github"], Value::Null);
+    // links to issues and to files are kept up to 60 each, and a repeated one once
+    let mut t = String::new();
+    for i in 0..100 { t.push_str(&format!("https://github.com/a/b/issues/{i} https://github.com/a/b/issues/{i} https://github.com/a/b/blob/main/f{i}.rs#L{i}\n")); }
+    let s = signals(&t);
+    assert_eq!((s.items.len(), s.deep.len(), s.repos.len(), s.repos[0].1), (60, 60, 1, 300));
+    // texts made to be slow: 300 kB of dots, and github.com/ repeated (no GitHub account name has a dot)
+    let (dots, repeated) = (".".repeat(300_000), "github.com/".repeat(27_000));
+    let took3 = best(&|| { let _ = signals(&dots); let _ = signals(&repeated); });
+    eprintln!("signals() of 300 kB of dots and of 297 kB of github.com/: {}", ms(took3));
+    assert!(signals(&repeated).repos.is_empty());
+    if !cfg!(debug_assertions) { assert!(took3.0.as_secs_f64() < 0.010, "{took3:?}"); }
+    assert_eq!((s.items[1]["number"].as_u64(), s.deep[2]["path"].as_str(), s.deep[2]["start"].as_u64()), (Some(1), Some("f2.rs"), Some(2)));
+    fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn a_clone_is_offered_only_for_the_repository_the_text_is_about() {
+    let d = tmp("lead");
+    let few = doc_at(&d.join("few.md"), "# Few\n\nhttps://github.com/acme/one and https://github.com/acme/two\n");
+    let _ = run(&few, &[]);
+    let s = summary(&few, None);
+    assert_eq!(s["offer"]["key"], "github.com/acme/one", "two linked once each: the first is offered");
+    assert_eq!(s["github"], "github.com/acme/one");
+    let mut t = String::from("# Many\n\n");
+    for i in 0..6 { t.push_str(&format!("https://github.com/other/r{i}\n")); }
+    let many = doc_at(&d.join("many.md"), &t);
+    let _ = run(&many, &[]);
+    assert_eq!(summary(&many, None)["offer"], Value::Null, "six linked once each: none is offered");
+    t.push_str("https://github.com/acme/main https://github.com/acme/main https://github.com/acme/main https://github.com/acme/main\n");
+    let lead = doc_at(&d.join("lead.md"), &t);
+    let _ = run(&lead, &[]);
+    let s = summary(&lead, None);
+    assert_eq!(s["offer"]["key"], "github.com/acme/main", "linked four times: 9 points against 6");
+    // the GitHub tab is never about a repository found only by generic file names
+    let generic = d.join("code/generic");
+    repo(&generic, &[("README.md", ""), ("package.json", "")], &[("origin", "https://github.com/private/thing")]);
+    let doc = doc_at(&d.join("plain.md"), "# Plain\n\nSee README.md and package.json.\n");
+    let r = run(&doc, &[(d.join("code"), 2)]);
+    assert!(r.cands.iter().any(|c| c.root.as_deref() == Some(generic.as_path()) && !c.cited), "{:?}", names(&r));
+    assert_eq!(summary(&doc, None)["github"], Value::Null);
+    // but it is about the repository the document lies in, also when the reader chose no workspace
+    let shop = d.join("code/shop");
+    repo(&shop, &[("cart.py", "")], &[("origin", "git@github.com:acme/shop.git")]);
+    let inside = doc_at(&shop.join("spec.md"), "# Spec
+
+The cart is in cart.py.
+");
+    let r = run(&inside, &[(d.join("code"), 2)]);
+    assert!(r.cands.iter().any(|c| c.root.as_deref() == Some(shop.as_path()) && c.inside && !c.cited), "{:?}", names(&r));
+    assert_eq!(summary(&inside, None)["github"], "github.com/acme/shop");
+    fs::remove_dir_all(&d).unwrap();
+}

@@ -17,7 +17,9 @@
 //!
 //! Git is read from its files: `.git` directory or file (linked worktree, submodule), `commondir`,
 //! every remote of the config, loose refs, then `packed-refs`. A reftable repository (git 3's
-//! default) is read through `git rev-parse`. Nothing here asks the network.
+//! default) is read through `git rev-parse`. `git status` runs only in a checkout the reader
+//! stands behind (status_trust()), with every program the repository's config names switched
+//! off (run_git(), no_filters()). Nothing here asks the network.
 mod github;
 mod mcp;
 
@@ -127,10 +129,28 @@ pub fn forge_remotes(common: &Path) -> Vec<(String, RemoteKey)> {
 /// reftable() - true for a repository whose refs are kept in a reftable (git 3's default).
 fn reftable(common: &Path) -> bool { common.join("reftable").is_dir() }
 
-/// run_git() - run git in @root with a time limit. Return: its standard output, or None.
-fn run_git(root: &Path, args: &[&str], limit: Duration) -> Option<String> {
-    let mut child = Command::new("git").arg("-C").arg(root).args(["--no-optional-locks"]).args(args)
-        .env("GIT_TERMINAL_PROMPT", "0").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+/// Settings every git that Margin runs is given, after the repository's own: a repository's
+/// config must not make Margin run a command. core.fsmonitor names a program git status starts;
+/// core.hooksPath would name hooks (status writes no index here, so none should run, but none can).
+const GIT_SAFE: &[&str] = &["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"];
+/// Variables of the environment that would point git at another repository or other settings.
+const GIT_ENV_OUT: &[&str] = &["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_EXTERNAL_DIFF", "GIT_ASKPASS", "GIT_SSH", "GIT_SSH_COMMAND", "GIT_PAGER"];
+
+/// run_git() - run git in @root with a time limit. Every call gets GIT_SAFE, no terminal prompt,
+/// and none of GIT_ENV_OUT. @env: more settings, as GIT_CONFIG_COUNT pairs (key, value).
+///
+/// Return: its standard output, or None (git failed, or ran out of time and was stopped).
+fn run_git(root: &Path, args: &[&str], limit: Duration) -> Option<String> { run_git_with(root, args, &[], limit) }
+fn run_git_with(root: &Path, args: &[&str], env: &[(String, String)], limit: Duration) -> Option<String> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(root).args(["--no-optional-locks"]).args(GIT_SAFE).args(args);
+    for v in GIT_ENV_OUT { cmd.env_remove(v); }
+    if !env.is_empty() {
+        cmd.env("GIT_CONFIG_COUNT", env.len().to_string());
+        for (i, (k, v)) in env.iter().enumerate() { cmd.env(format!("GIT_CONFIG_KEY_{i}"), k).env(format!("GIT_CONFIG_VALUE_{i}"), v); }
+    }
+    let mut child = cmd.env("GIT_TERMINAL_PROMPT", "0").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
     let mut out = child.stdout.take()?;
     let reader = std::thread::spawn(move || { let mut s = String::new(); use std::io::Read; let _ = out.read_to_string(&mut s); s });
     let t = Instant::now();
@@ -399,65 +419,191 @@ fn html_hints(text: &str, s: &mut Signals) {
 }
 fn html_unescape(s: &str) -> String { s.replace("&amp;", "&").replace("&quot;", "\"").replace("&#39;", "'").replace("&lt;", "<").replace("&gt;", ">") }
 
+/// At most this many distinct repositories are counted in one document. The resolver keeps 16
+/// candidates and offers 8 clones; a list of thousands of repositories adds time, not codebases.
+pub const MAX_REPOS: usize = 256;
+
+/// Tally - the repositories links() has counted: the count of each, in the order first seen, and
+/// where each is in it.
+#[derive(Default)]
+struct Tally { counts: Vec<(RemoteKey, u32)>, at: HashMap<RemoteKey, usize> }
+impl Tally {
+    /// add() - one more link to @k. Return: its place, or None past MAX_REPOS distinct ones.
+    fn add(&mut self, k: RemoteKey) -> Option<usize> {
+        if let Some(&i) = self.at.get(&k) { self.counts[i].1 += 1; return Some(i); }
+        if self.counts.len() >= MAX_REPOS { return None; }
+        self.at.insert(k.clone(), self.counts.len());
+        self.counts.push((k, 1));
+        Some(self.counts.len() - 1)
+    }
+}
+
+/// Quick - a hasher for the link tables, looked up once per link: SipHash (HashMap's default)
+/// costs more than the rest of the work on a link. A multiply-rotate hash of 8 bytes at a time,
+/// seeded per process; a table holds at most 4 x MAX_REPOS addresses, so even keys made to
+/// collide cost a bounded search.
+#[derive(Clone, Copy)]
+struct Quick(u64);
+impl std::hash::Hasher for Quick {
+    fn finish(&self) -> u64 { self.0 }
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        let mut c = bytes.chunks_exact(8);
+        for w in &mut c { h = (h.rotate_left(5) ^ u64::from_le_bytes(w.try_into().unwrap_or([0; 8]))).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95); }
+        for &x in c.remainder() { h = (h.rotate_left(5) ^ x as u64).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95); }
+        self.0 = h;
+    }
+    fn write_usize(&mut self, n: usize) { self.0 = (self.0.rotate_left(5) ^ n as u64).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95); }
+}
+#[derive(Clone, Copy)]
+struct QuickState(u64);
+impl Default for QuickState {
+    fn default() -> Self {
+        static SEED: OnceLock<u64> = OnceLock::new();
+        QuickState(*SEED.get_or_init(|| { use std::hash::{BuildHasher, Hasher}; std::collections::hash_map::RandomState::new().build_hasher().finish() | 1 }))
+    }
+}
+impl std::hash::BuildHasher for QuickState { type Hasher = Quick; fn build_hasher(&self) -> Quick { Quick(self.0) } }
+type QuickMap<K, V> = HashMap<K, V, QuickState>;
+
+/// cut() - @s split at its first @c (an ASCII byte): before and after it; (@s, "") without one.
+#[inline(always)]
+fn cut(s: &str, c: u8) -> (&str, &str) { match s.bytes().position(|x| x == c) { Some(i) => (&s[..i], &s[i + 1..]), None => (s, "") } }
+
+/// url_end() - where the address that starts @rest ends: at white space, a quote, a bracket, a
+/// comma, `|` or `\`, and after at most 400 characters. Read byte by byte; a letter outside
+/// ASCII is decoded only to see whether it is white space.
+fn url_end(rest: &str) -> usize {
+    let b = rest.as_bytes();
+    let (mut j, mut n) = (0, 0);
+    while j < b.len() && n < 400 {
+        let c = b[j];
+        if c < 0x80 {
+            if matches!(c, 9..=13 | b' ' | b'"' | b'\'' | b'<' | b'>' | b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'`' | b',' | b'|' | b'\\') { return j; }
+            j += 1;
+        } else {
+            let ch = rest[j..].chars().next().unwrap_or(' ');
+            if ch.is_whitespace() { return j; }
+            j += ch.len_utf8();
+        }
+        n += 1;
+    }
+    j
+}
+
 /// links() - forge addresses in the text: repositories, files at lines, issues and pull requests.
+///
+/// Linear in the length of the text. Host names are found in one pass over its dots, each host
+/// keeping its hits in text order; a host name inside the address before it is part of that
+/// address. An address as written (host, owner, name) is parsed once: a repeated one is a table
+/// lookup. Past MAX_REPOS distinct repositories (or 4 x MAX_REPOS addresses that are none) a new
+/// one is not parsed at all. Links to files and to issues are kept up to 60 each; the path of an
+/// address is split only while there is room for them.
 fn links(text: &str, s: &mut Signals) {
-    let mut counts: Vec<(RemoteKey, u32)> = Vec::new();
-    let count = |k: RemoteKey, counts: &mut Vec<(RemoteKey, u32)>| match counts.iter_mut().find(|c| c.0 == k) { Some(c) => c.1 += 1, None => counts.push((k, 1)) };
-    // Where a host name starts, found in one pass over the dots of the text: a search per host
-    // would read a long text seven times. Then host by host, in the order of HOSTS.
     const HOSTS: [&str; 7] = ["github.com", "gitlab.com", "codeberg.org", "bitbucket.org", "git.sr.ht", "raw.githubusercontent.com", "gist.github.com"];
+    let dots = HOSTS.map(|h| h.find('.').unwrap_or(0));
+    let after = HOSTS.map(|h| h.as_bytes()[h.find('.').unwrap_or(0) + 1]);          // the letter after the dot: one byte tells most hosts apart
     let b = text.as_bytes();
-    let mut hits: Vec<(usize, usize)> = Vec::new();
-    for (i, _) in text.match_indices('.') {
-        for (h, host) in HOSTS.iter().enumerate() {
-            let dot = host.find('.').unwrap_or(0);
-            if i >= dot && b[i - dot..].starts_with(host.as_bytes()) { hits.push((h, i - dot)); }
+    let mut hits: [Vec<usize>; 7] = Default::default();
+    // a plain loop over the bytes: a search per dot costs more than the byte itself in a text of dots
+    for i in 0..b.len().saturating_sub(1) {
+        if b[i] != b'.' || !matches!(b[i + 1], b'c' | b'o' | b's' | b'g') { continue; }
+        for h in 0..HOSTS.len() {
+            if after[h] == b[i + 1] && i >= dots[h] && b[i - dots[h]..].starts_with(HOSTS[h].as_bytes()) { hits[h].push(i - dots[h]); }
         }
     }
-    hits.sort_unstable();
-    for (h, start) in hits {
-        let host = &HOSTS[h];
-        let at = start + host.len();
-        if start > 0 && text[..start].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '-' || c == '.') && !text[..start].ends_with("www.") { continue; }      // api.github.com, or gist.github.com for github.com
-        if text[..start].ends_with('@') { continue; }                                                                                                            // git@host:o/n, below
-        let tail: String = text[at..].chars().take_while(|c| !c.is_whitespace() && !"\"'<>()[]{}`,|\\".contains(*c)).take(400).collect();
-        if !tail.starts_with('/') { continue; }
-        let tail = tail.trim_start_matches('/').trim_end_matches(['.', ';', '!', '?', ':']);
-        let seg: Vec<&str> = tail.split('/').collect();
-        if *host == "gist.github.com" {
-            if let Some(k) = parse_remote(&format!("https://gist.github.com/{}", seg.iter().take(2).map(|x| x.split('#').next().unwrap_or("")).collect::<Vec<_>>().join("/"))) { count(k, &mut counts); }
-            continue;
-        }
-        if seg.len() < 2 || seg[0].is_empty() || seg[1].is_empty() { continue; }
-        let raw = *host == "raw.githubusercontent.com";
-        let h = if raw { "github.com" } else { host };
-        if h == "github.com" && GH_RESERVED.contains(&seg[0].to_lowercase().as_str()) { continue; }
-        let (name, frag) = seg[1].split_once('#').map(|(a, b)| (a, Some(b))).unwrap_or((seg[1], None));
-        let Some(key) = parse_remote(&format!("https://{h}/{}/{}", seg[0], name.split('?').next().unwrap_or(name).trim_end_matches(".git"))) else { continue };
-        count(key.clone(), &mut counts);
-        // /blob/REF/PATH#L3-L9, /tree/REF/PATH, /raw/REF/PATH; raw host: /REF/PATH; GitLab: /-/blob/REF/PATH
-        let base = if seg.get(2) == Some(&"-") { 3 } else { 2 };
-        let (kind, rest): (&str, &[&str]) = if raw { ("blob", &seg[2..]) } else if seg.len() > base + 1 && ["blob", "tree", "raw"].contains(&seg[base]) { (seg[base], &seg[base + 1..]) } else { ("", &[]) };
-        if rest.len() >= 2 {
-            let last = rest[rest.len() - 1];
-            let (file_last, lines) = last.split_once('#').map(|(a, b)| (a, Some(b))).unwrap_or((last, frag));
-            let path = rest[1..rest.len() - 1].iter().copied().chain(std::iter::once(file_last.split('?').next().unwrap_or(file_last))).collect::<Vec<_>>().join("/");
-            let (a, b) = lines.and_then(|l| l.strip_prefix('L')).map(|l| { let mut p = l.split("-L"); (p.next().and_then(|x| x.parse::<u32>().ok()), p.next().and_then(|x| x.parse::<u32>().ok())) }).unwrap_or((None, None));
-            if s.deep.len() < 60 && !path.is_empty() && !path.contains("..") { s.deep.push(json!({ "key": key.id(), "repo": key.slug(), "host": key.host, "kind": kind, "ref": rest[0], "path": path, "start": a, "end": b.or(a) })); }
-        } else if seg.len() > base + 1 && (seg[base] == "issues" || seg[base] == "pull" || seg[base] == "pulls" || seg[base] == "merge_requests") {
-            if let Ok(n) = seg[base + 1].split(['#', '?']).next().unwrap_or("").parse::<u64>() {
-                let kind = if seg[base] == "issues" { "issue" } else { "pr" };
-                if s.items.len() < 60 && !s.items.iter().any(|x| x["key"] == key.id().as_str() && x["number"] == n) { s.items.push(json!({ "key": key.id(), "repo": key.slug(), "host": key.host, "kind": kind, "number": n })); }
+    let mut tally = Tally::default();
+    // (host, owner, name) as written -> its place in the tally; None: not a repository
+    let mut written: QuickMap<(usize, &str, &str), Option<usize>> = QuickMap::default();
+    let full = |tally: &Tally, written: &QuickMap<(usize, &str, &str), Option<usize>>| tally.counts.len() >= MAX_REPOS || written.len() >= 4 * MAX_REPOS;
+    let mut items_seen: HashSet<(usize, u64)> = HashSet::new();
+    for (h, starts) in hits.iter().enumerate() {
+        let host = HOSTS[h];
+        let (raw, gist) = (host == "raw.githubusercontent.com", host == "gist.github.com");
+        let hn = if raw { "github.com" } else { host };
+        let mut covered = 0;
+        for &start in starts {
+            if start < covered { continue; }
+            if start > 0 {
+                let p = b[start - 1];
+                if (p.is_ascii_alphanumeric() || p == b'-' || p == b'.') && !text[..start].ends_with("www.") { continue; }      // api.github.com, or gist.github.com for github.com
+                if p == b'@' { continue; }                                                                                       // git@host:o/n, below
+            }
+            let at = start + host.len();
+            let end = at + url_end(&text[at..]);
+            covered = end;
+            // byte by byte from here: every byte looked for is ASCII, so every cut falls between letters
+            let tb = &b[at..end];
+            if tb.first() != Some(&b'/') { continue; }
+            let (mut x, mut z) = (0, tb.len());
+            while x < z && tb[x] == b'/' { x += 1; }
+            while z > x && matches!(tb[z - 1], b'.' | b';' | b'!' | b'?' | b':') { z -= 1; }
+            let tail = &text[at + x..at + z];
+            let (s0, r1) = cut(tail, b'/');
+            let (s1, more) = cut(r1, b'/');
+            if gist {
+                let (a, b2) = (cut(s0, b'#').0, cut(s1, b'#').0);
+                match written.get(&(h, a, b2)) {
+                    Some(Some(i)) => tally.counts[*i].1 += 1,
+                    Some(None) => {}
+                    None if full(&tally, &written) => {}
+                    None => { let p = parse_remote(&format!("https://gist.github.com/{a}{}{b2}", if b2.is_empty() { "" } else { "/" })).and_then(|k| tally.add(k)); written.insert((h, a, b2), p); }
+                }
+                continue;
+            }
+            if s0.is_empty() || s1.is_empty() { continue; }
+            let (name, frag) = match s1.bytes().position(|c| c == b'#') { Some(i) => (&s1[..i], Some(&s1[i + 1..])), None => (s1, None) };
+            let mut name = cut(name, b'?').0;
+            while let Some(n) = name.strip_suffix(".git") { name = n; }
+            let place = match written.get(&(h, s0, name)) {
+                Some(Some(i)) => { tally.counts[*i].1 += 1; *i }
+                Some(None) => continue,
+                None if full(&tally, &written) => continue,
+                None => {
+                    // github.com/orgs/x is no repository; nor is github.com/a.b/x (a GitHub account name has no dot)
+                    let reserved = hn == "github.com" && (s0.contains('.') || GH_RESERVED.iter().any(|r| r.eq_ignore_ascii_case(s0)));
+                    let p = if reserved { None } else { parse_remote(&format!("https://{hn}/{s0}/{name}")).and_then(|k| tally.add(k)) };
+                    written.insert((h, s0, name), p);
+                    match p { Some(i) => i, None => continue }
+                }
+            };
+            if more.is_empty() || (s.deep.len() >= 60 && s.items.len() >= 60) { continue; }
+            // the path after owner/name: /blob/REF/PATH#L3-L9, /tree/REF/PATH, /raw/REF/PATH; raw host: /REF/PATH; GitLab: /-/blob/REF/PATH
+            let seg: Vec<&str> = more.splitn(62, '/').collect();
+            let base = if seg[0] == "-" { 1 } else { 0 };
+            let (kind, rest): (&str, &[&str]) = if raw { ("blob", &seg[..]) } else if seg.len() > base + 1 && ["blob", "tree", "raw"].contains(&seg[base]) { (seg[base], &seg[base + 1..]) } else { ("", &[]) };
+            if rest.len() >= 2 {
+                if s.deep.len() >= 60 { continue; }
+                let key = &tally.counts[place].0;
+                let last = rest[rest.len() - 1];
+                let (file_last, lines) = last.split_once('#').map(|(a, b)| (a, Some(b))).unwrap_or((last, frag));
+                let path = rest[1..rest.len() - 1].iter().copied().chain(std::iter::once(file_last.split('?').next().unwrap_or(file_last))).collect::<Vec<_>>().join("/");
+                let (a, b) = lines.and_then(|l| l.strip_prefix('L')).map(|l| { let mut p = l.split("-L"); (p.next().and_then(|x| x.parse::<u32>().ok()), p.next().and_then(|x| x.parse::<u32>().ok())) }).unwrap_or((None, None));
+                if !path.is_empty() && !path.contains("..") { s.deep.push(json!({ "key": key.id(), "repo": key.slug(), "host": key.host, "kind": kind, "ref": rest[0], "path": path, "start": a, "end": b.or(a) })); }
+            } else if seg.len() > base + 1 && matches!(seg[base], "issues" | "pull" | "pulls" | "merge_requests") {
+                if s.items.len() >= 60 { continue; }
+                if let Ok(n) = seg[base + 1].split(['#', '?']).next().unwrap_or("").parse::<u64>() {
+                    let key = &tally.counts[place].0;
+                    let kind = if seg[base] == "issues" { "issue" } else { "pr" };
+                    if items_seen.insert((place, n)) { s.items.push(json!({ "key": key.id(), "repo": key.slug(), "host": key.host, "kind": kind, "number": n })); }
+                }
             }
         }
     }
-    counts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-    // the ssh form: git@github.com:o/n.git, as a word of its own
+    // the ssh form: git@github.com:o/n.git, as a word of its own (words do not overlap: each starts after white space)
+    let mut ssh: HashMap<&str, Option<usize>> = HashMap::new();
     for (i, _) in text.match_indices("git@") {
         if i > 0 && !text[..i].ends_with(char::is_whitespace) { continue; }
-        let w = text[i..].split(char::is_whitespace).next().unwrap_or("");
-        if let Some(k) = parse_remote(w.trim_end_matches(['`', '.', ',', ')'])) { count(k, &mut counts); }
+        let w = text[i..].split(char::is_whitespace).next().unwrap_or("").trim_end_matches(['`', '.', ',', ')']);
+        match ssh.get(w) {
+            Some(Some(p)) => tally.counts[*p].1 += 1,
+            Some(None) => {}
+            None if tally.counts.len() >= MAX_REPOS || ssh.len() >= 4 * MAX_REPOS => {}
+            None => { let p = parse_remote(w).and_then(|k| tally.add(k)); ssh.insert(w, p); }
+        }
     }
+    let mut counts = tally.counts;
+    counts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     s.repos = counts;
 }
 
@@ -466,6 +612,7 @@ fn links(text: &str, s: &mut Signals) {
 fn code_blocks(text: &str, s: &mut Signals) {
     let mut lines = text.lines();
     let clone_of = |bt: &str, s: &mut Signals| {
+        if !bt.contains("clone") || s.clones.len() >= 64 { return; }
         let words: Vec<&str> = bt.split_whitespace().collect();
         if let Some(ci) = words.iter().position(|w| *w == "clone").filter(|&i| i > 0 && (words[i - 1] == "git" || words[i - 1] == "repo")) {
             let arg = words[ci + 1..].iter().find(|x| !x.starts_with('-')).copied().unwrap_or("");
@@ -504,9 +651,12 @@ fn code_blocks(text: &str, s: &mut Signals) {
 pub fn signals(raw: &str) -> Signals {
     let mut s = Signals::default();
     front_matter(raw, &mut s); html_hints(raw, &mut s); links(raw, &mut s); code_blocks(raw, &mut s);
+    let mut seen: HashSet<&str> = HashSet::new();
     for (i, _) in raw.match_indices("://").take(2000) {
-        let host: String = raw[i + 3..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-').take(80).collect::<String>().to_lowercase();
-        if host.contains('.') && !s.hosts.contains(&host) && s.hosts.len() < 200 { s.hosts.push(host); }
+        let r = &raw[i + 3..];
+        let n = r.bytes().take(80).take_while(|c| c.is_ascii_alphanumeric() || *c == b'.' || *c == b'-').count();
+        let host = &r[..n];
+        if host.contains('.') && seen.insert(host) && s.hosts.len() < 200 { let h = host.to_ascii_lowercase(); if !s.hosts.contains(&h) { s.hosts.push(h); } }
     }
     s
 }
@@ -554,6 +704,8 @@ pub struct Cand {
     /// The header names this directory, but it may not become the workspace by itself
     /// (header_trust()): it is offered, and used only when the reader chooses it.
     pub ask: bool,
+    /// The document lies inside this checkout.
+    pub inside: bool,
 }
 
 /// Resolution - the result of resolve() for one document.
@@ -591,10 +743,50 @@ pub fn remember(dir: &Path, root: &Path, by: &str) {
         for (_, k) in by_age.iter().take(all.len() - 400) { all.remove(k); }
     }
     let _ = write_atomic(&history_file(), Value::Object(all).to_string().as_bytes());
+    drop(_g);
+    if by == "reader" || by == "clone" { trust(root, by); }
 }
 fn remembered(dir: &Path) -> Option<PathBuf> {
     let _g = history_lock().lock().unwrap();
     read_json(&history_file()).and_then(|m| m[dir.to_string_lossy().as_ref()]["root"].as_str().map(PathBuf::from))
+}
+
+fn trusted_file() -> PathBuf { dirs().data.join("connections").join("trusted.json") }
+
+/// trust() - note that the reader lets Margin run `git status` in @root: they chose it as a
+/// workspace ("reader"), Margin cloned it ("clone"), or they asked for its changes ("asked").
+/// Kept in <data>/connections/trusted.json as {root: {by, t}}, at most 400 checkouts.
+pub fn trust(root: &Path, by: &str) {
+    let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let _g = history_lock().lock().unwrap();
+    let mut all = match read_json(&trusted_file()) { Some(Value::Object(m)) => m, _ => Map::new() };
+    all.insert(root.to_string_lossy().into_owned(), json!({ "by": by, "t": now_ms() }));
+    if all.len() > 400 {
+        let mut by_age: Vec<(u64, String)> = all.iter().map(|(k, v)| (v["t"].as_u64().unwrap_or(0), k.clone())).collect();
+        by_age.sort();
+        for (_, k) in by_age.iter().take(all.len() - 400) { all.remove(k); }
+    }
+    let _ = write_atomic(&trusted_file(), Value::Object(all).to_string().as_bytes());
+}
+
+/// status_trust() - whether Margin may run `git status` in the checkout at @root.
+///
+/// git status runs programs a repository's own .git/config names (core.fsmonitor, filter
+/// drivers). Margin switches those off (git_status()), and runs status at all only in a checkout
+/// the reader stands behind: one under projectRoots, one Margin cloned, or one the reader chose
+/// or asked about (trust(); history.json from before trust.json). A repository a document merely
+/// lies in, or one beside it, may come from an archive or a download.
+///
+/// Return: Ok(how it is trusted), or Err(why its status is not read, for the chip's tooltip).
+pub fn status_trust(root: &Path) -> Result<&'static str, String> {
+    let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    if scan_roots().iter().any(|(r, _)| root.starts_with(r)) { return Ok("under projectRoots"); }
+    let _g = history_lock().lock().unwrap();
+    let key = root.to_string_lossy();
+    if read_json(&trusted_file()).is_some_and(|m| m[key.as_ref()].is_object()) { return Ok("chosen"); }
+    let hist = read_json(&history_file()).and_then(|m| m.as_object().cloned()).unwrap_or_default();
+    if hist.values().any(|e| e["root"].as_str() == Some(key.as_ref()) && (e["by"] == "reader" || e["by"] == "clone")) { return Ok("chosen"); }
+    Err("Changes are not shown: this folder is outside your project roots, and git status would run programs its own .git/config names. Add it to projectRoots, or choose it in the codebase list, to see them.".into())
 }
 
 /// front_targets() - what front matter or <meta> names: forge repositories and local directories.
@@ -734,7 +926,7 @@ pub fn resolve_in(doc: &Doc, refs: &[(String, u32)], low: &str, kind: &str, root
     for c in &checkouts {
         let mut cand = Cand { root: Some(c.root.clone()), key: c.remotes.first().map(|(_, k)| k.clone()), remotes: c.remotes.clone(), main: c.main, common: Some(c.common.clone()), ..Default::default() };
         let (pts, why) = (&mut cand.score, &mut cand.why);
-        if inside.as_ref() == Some(&c.root) { *pts += W_INSIDE; why.push("the document is inside this repository".into()); }
+        if inside.as_ref() == Some(&c.root) { *pts += W_INSIDE; why.push("the document is inside this repository".into()); cand.inside = true; }
         let mut header_asks = false;
         if let Some(p) = front_paths.iter().find(|p| names_dir(p, &c.root)) {
             match trust_of(p, &c.root) {
@@ -805,14 +997,20 @@ pub fn resolve_in(doc: &Doc, refs: &[(String, u32)], low: &str, kind: &str, root
     }
     // Repositories the text points at that no checkout here holds: offered for cloning.
     let mut remote_only: Vec<Cand> = Vec::new();
-    let add = |k: &RemoteKey, pts: f64, why: String, remote_only: &mut Vec<Cand>| {
-        if matched.contains(k) || (front_keys.contains(k) && !why.contains("header")) { return; }
-        match remote_only.iter_mut().find(|c| c.key.as_ref() == Some(k)) { Some(c) => { c.score += pts; c.why.push(why); } None => remote_only.push(Cand { key: Some(k.clone()), score: pts, why: vec![why], cited: true, ..Default::default() }) }
+    let matched: HashSet<RemoteKey> = matched.into_iter().collect();
+    let mut place: HashMap<RemoteKey, usize> = HashMap::new();
+    let mut add = |k: &RemoteKey, pts: f64, why: String, remote_only: &mut Vec<Cand>| {
+        if matched.contains(k) || (front_keys.contains(k) && !why.contains("header")) || !(FORGES.contains(&k.host.as_str()) || k.gist()) { return; }
+        match place.get(k) {
+            Some(&i) => { remote_only[i].score += pts; remote_only[i].why.push(why); }
+            None => { place.insert(k.clone(), remote_only.len()); remote_only.push(Cand { key: Some(k.clone()), score: pts, why: vec![why], cited: true, ..Default::default() }) }
+        }
     };
     for (k, n) in &s.repos { add(k, W_LINK + (*n as f64 - 1.0).min(4.0), format!("the text links to {}/{}{}; it is not on this machine", k.host, k.slug(), if *n > 1 { format!(" {n} times") } else { String::new() }), &mut remote_only); }
     for k in &s.clones { add(k, W_CLONECMD, format!("the text clones {}", k.slug()), &mut remote_only); }
     for k in &front_keys { add(k, W_FRONT, format!("the document's header names {}", k.slug()), &mut remote_only); }
-    remote_only.retain(|c| c.key.as_ref().is_some_and(|k| FORGES.contains(&k.host.as_str()) || k.gist()));
+    // the best 8 (a repository the header names may come last in the list, with the most points)
+    remote_only.sort_by(|a, b| b.score.total_cmp(&a.score));
     remote_only.truncate(8);
     cands.extend(remote_only);
     // Best first. Equal points: a checkout before a repository that is not here, the main work tree before a linked one.
@@ -930,15 +1128,44 @@ pub fn extra_dirs(doc_id: &str, cwd: &Path) -> Vec<PathBuf> {
 /// Status - branch, upstream and dirty state of a checkout, from `git status --porcelain=v2 --branch`.
 fn status_cache() -> &'static Mutex<HashMap<PathBuf, (Instant, Value)>> { static S: OnceLock<Mutex<HashMap<PathBuf, (Instant, Value)>>> = OnceLock::new(); S.get_or_init(Default::default) }
 
+/// At most this many filter drivers are switched off; a repository that defines more gets no status.
+const MAX_FILTERS: usize = 64;
+
+/// no_filters() - settings that switch off every filter driver git's config defines for @root
+/// (filter.<name>.clean, .smudge and .process empty, .required false), read with `git config
+/// --list`, which runs nothing. git status hashes a file whose stat data changed, and that runs
+/// its clean filter: the command of a `[filter "x"]` section that the repository's .git/config,
+/// or a file it includes, can name. The .gitattributes that assign drivers cannot be switched
+/// off from the command line; the commands can.
+///
+/// Return: the (key, value) pairs; None when the config cannot be read or names more than
+/// MAX_FILTERS drivers.
+fn no_filters(root: &Path) -> Option<Vec<(String, String)>> {
+    let out = run_git(root, &["config", "--list", "--null"], Duration::from_secs(2))?;
+    let mut names: Vec<&str> = Vec::new();
+    for entry in out.split('\0') {
+        let key = entry.split('\n').next().unwrap_or("");
+        let Some(rest) = key.strip_prefix("filter.") else { continue };
+        let Some((name, _)) = rest.rsplit_once('.') else { continue };
+        if !names.contains(&name) { names.push(name); }
+        if names.len() > MAX_FILTERS { return None; }
+    }
+    Some(names.iter().flat_map(|n| [("clean", ""), ("smudge", ""), ("process", ""), ("required", "false")].map(|(k, v)| (format!("filter.{n}.{k}"), v.to_string()))).collect())
+}
+
 /// git_status() - {branch, head, upstream, ahead, behind, changed, untracked, ms} of the checkout at
-/// @root; kept 3 seconds. `--no-optional-locks`: Margin never takes the index lock from under the
+/// @root; kept 3 seconds. Run only for a checkout status_trust() allows (route()), and even then
+/// with GIT_SAFE, every filter driver off (no_filters()) and submodules not entered (each has a
+/// config of its own). `--no-optional-locks`: Margin never takes the index lock from under the
 /// reader's own git.
+///
+/// Note: with filters off, a Git LFS file whose stat data changed is counted as changed.
 pub fn git_status(root: &Path) -> Value {
     if let Some((t, v)) = status_cache().lock().unwrap().get(root) { if t.elapsed() < Duration::from_secs(3) { return v.clone(); } }
     let t0 = Instant::now();
     let (branch0, head0) = head(root);
-    let out = run_git(root, &["status", "--porcelain=v2", "--branch", "--untracked-files=normal"], Duration::from_secs(3));
-    let mut v = json!({ "branch": branch0, "head": head0, "upstream": null, "ahead": 0, "behind": 0, "changed": 0, "untracked": 0, "ok": out.is_some() });
+    let out = no_filters(root).and_then(|env| run_git_with(root, &["status", "--porcelain=v2", "--branch", "--untracked-files=normal", "--ignore-submodules=all"], &env, Duration::from_secs(3)));
+    let mut v = json!({ "branch": branch0, "head": head0, "upstream": null, "ahead": 0, "behind": 0, "changed": 0, "untracked": 0, "ok": out.is_some(), "trusted": true });
     for l in out.as_deref().unwrap_or("").lines() {
         if let Some(b) = l.strip_prefix("# branch.head ") { if b != "(detached)" { v["branch"] = json!(b); } }
         else if let Some(u) = l.strip_prefix("# branch.upstream ") { v["upstream"] = json!(u); }
@@ -958,16 +1185,35 @@ fn cand_json(c: &Cand, primary: Option<&Path>, extra: &[&Cand]) -> Value {
     let (branch, head) = root.filter(|_| !c.folder).map(head).unwrap_or_default();
     let role = if root.is_some() && root == primary { "primary" } else if extra.iter().any(|e| e.root.as_deref() == root && root.is_some()) { "extra" } else if root.is_none() { "remote" } else { "candidate" };
     let name = root.and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned()).or_else(|| c.key.as_ref().map(|k| k.name.clone())).unwrap_or_default();
-    let mut v = json!({ "name": name, "root": root, "role": role, "score": c.score, "why": c.why, "found": c.found.len(), "folder": c.folder, "ask": c.ask, "cited": c.cited,
+    let mut v = json!({ "name": name, "root": root, "role": role, "score": c.score, "why": c.why, "found": c.found.len(), "folder": c.folder, "ask": c.ask, "cited": c.cited, "inside": c.inside,
         "key": c.key.as_ref().map(RemoteKey::id), "repo": c.key.as_ref().map(RemoteKey::slug), "host": c.key.as_ref().map(|k| k.host.clone()), "web": c.key.as_ref().map(RemoteKey::web),
         "remotes": c.remotes.iter().map(|(n, k)| json!({ "name": n, "key": k.id() })).collect::<Vec<_>>(), "branch": branch, "head": head,
         "worktree": root.and_then(git_dirs).map(|(g, c)| g != c).unwrap_or(false) });
     if let (None, Some(k)) = (root, &c.key) {
         let dest = clone_dest(k);
-        v["dest"] = json!(dest); v["destShown"] = json!(tilde(&dest)); v["command"] = json!(clone_command(k, &dest, github::signed_in()).join(" ").replace(&dest.to_string_lossy().into_owned(), &tilde(&dest)));
+        // gh is not asked for a token here: only the GitHub tab or a clone does (a locked keyring may prompt)
+        let known = github::signed_in_known();
+        v["dest"] = json!(dest); v["destShown"] = json!(tilde(&dest)); v["command"] = json!(clone_command(k, &dest, known == Some(true)).join(" ").replace(&dest.to_string_lossy().into_owned(), &tilde(&dest)));
+        v["ghMaybe"] = json!(known.is_none() && clone_command(k, &dest, true)[0] == "gh");
     }
     v
 }
+
+/// How far ahead of the second the first must be to lead (leader()): a repository linked four
+/// times (9 points) leads others linked once (6); one linked once among many does not.
+pub const LEAD: f64 = 1.5;
+
+/// leader() - the candidate the text is clearly about among those of @cands (best first) that
+/// @want: the first, when at most three are wanted, or when it has at least LEAD times the
+/// points of the second. A list of many repositories, each linked once, has none.
+pub fn leader(cands: &[Value], want: impl Fn(&Value) -> bool) -> Option<&Value> {
+    let wanted: Vec<&Value> = cands.iter().filter(|c| want(c)).take(4).collect();
+    let pts = |c: &Value| c["score"].as_f64().unwrap_or(0.0);
+    let first = wanted.first()?;
+    leads(pts(first), wanted.get(1).map(|c| pts(c)), wanted.len()).then_some(*first)
+}
+/// leads() - leader()'s rule: @n wanted (counted up to 4), the first with @first points, the second with @second.
+fn leads(first: f64, second: Option<f64>, n: usize) -> bool { n <= 3 || second.is_none_or(|s| first >= LEAD * s) }
 
 /// summary() - what the page shows: the codebases of the document, the workspace's among them,
 /// the repository the GitHub tab is about, the links to issues and pull requests.
@@ -984,10 +1230,16 @@ pub fn summary(doc: &Doc, root: Option<&Path>) -> Value {
         cands.insert(0, cand_json(&c, root, &extra));
     } }
     let primary = cands.iter().find(|c| c["role"] == "primary").cloned();
-    // The GitHub tab: the primary's GitHub repository, else the best one the text links to.
-    let gh = primary.as_ref().and_then(|p| p["remotes"].as_array().and_then(|r| r.iter().find_map(|x| x["key"].as_str().filter(|k| k.starts_with("github.com/")).map(String::from))))
-        .or_else(|| cands.iter().find_map(|c| c["key"].as_str().filter(|k| k.starts_with("github.com/")).map(String::from)));
-    let best_remote = cands.iter().find(|c| c["role"] == "remote").cloned();
+    // The GitHub tab: the primary's GitHub repository, else that of the checkout the document lies
+    // in (a scratch workspace chosen by the reader), else the GitHub repository the text clearly cites.
+    let on_gh = |c: &Value| c["key"].as_str().is_some_and(|k| k.starts_with("github.com/"));
+    let gh_of = |c: &Value| c["remotes"].as_array().and_then(|r| r.iter().find_map(|x| x["key"].as_str().filter(|k| k.starts_with("github.com/")).map(String::from)))
+        .or_else(|| c["key"].as_str().filter(|k| k.starts_with("github.com/")).map(String::from));
+    let gh = primary.as_ref().and_then(gh_of)
+        .or_else(|| cands.iter().find(|c| c["inside"] == true).and_then(gh_of))
+        .or_else(|| leader(&cands, |c| c["cited"] == true && c["ask"] != true && on_gh(c)).and_then(|c| c["key"].as_str().map(String::from)));
+    // A clone is offered for a repository that is not here only when the text is clearly about it.
+    let best_remote = leader(&cands, |c| c["role"] == "remote").cloned();
     let offer = best_remote.filter(|r| r["score"].as_f64().unwrap_or(0.0) >= primary.as_ref().map(|p| p["score"].as_f64().unwrap_or(0.0)).unwrap_or(0.0).max(THRESHOLD) && !strs(&conn["codebase"]["dismissed"]).contains(&r["key"].as_str().unwrap_or("").to_string()));
     json!({ "candidates": cands, "primary": primary, "offer": offer, "github": gh, "items": res.items, "deep": res.deep.len(),
         "front": res.front.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>(), "ms": res.micros as f64 / 1000.0, "reposSeen": res.repos_seen, "dirsRead": res.dirs_read,
@@ -1053,11 +1305,16 @@ fn start_clone(ctx: &Arc<Ctx>, doc: &Doc, key: &str) -> Result<Value, (u16, Stri
     }
     // The answer goes back at once with the command as it looks now; the thread asks for the token
     // (which may wait for gh) and runs the command it decides on.
-    let guess = clone_command(&k, &dest, k.host == "github.com" && github::signed_in()).join(" ").replace(&dest.to_string_lossy().into_owned(), &tilde(&dest));
+    let guess = clone_command(&k, &dest, k.host == "github.com" && github::signed_in_known() == Some(true)).join(" ").replace(&dest.to_string_lossy().into_owned(), &tilde(&dest));
     let (ctx2, doc2, key2, dest2, k2) = (ctx.clone(), doc.clone(), key.to_string(), dest.clone(), k.clone());
     std::thread::spawn(move || {
         let t0 = Instant::now();
-        let failed = |error: String| { clones().lock().unwrap().remove(&key2); ctx2.hub.push(&doc2.id, &json!({ "kind": "connections", "type": "clone_failed", "key": key2, "ms": t0.elapsed().as_millis() as u64, "error": error })); };
+        // a clone that did not finish leaves no directory behind: Margin made it (start_clone() refuses one that exists), and a retry would find it in the way
+        let failed = |error: String| {
+            if dest2.starts_with(clone_dir()) && dest2 != clone_dir() { let _ = fs::remove_dir_all(&dest2); }
+            clones().lock().unwrap().remove(&key2);
+            ctx2.hub.push(&doc2.id, &json!({ "kind": "connections", "type": "clone_failed", "key": key2, "ms": t0.elapsed().as_millis() as u64, "error": error }));
+        };
         let gh_ok = k2.host == "github.com" && github::token().is_ok();
         let argv = clone_command(&k2, &dest2, gh_ok);
         let shown = argv.join(" ").replace(&dest2.to_string_lossy().into_owned(), &tilde(&dest2));
@@ -1071,6 +1328,8 @@ fn start_clone(ctx: &Arc<Ctx>, doc: &Doc, key: &str) -> Result<Value, (u16, Stri
         cmd.args(&argv[1..]).current_dir(dest2.parent().unwrap_or(Path::new("/"))).env("GIT_TERMINAL_PROMPT", "0").env("GCM_INTERACTIVE", "never").env("GH_PROMPT_DISABLED", "1")
             .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = match cmd.spawn() { Ok(c) => c, Err(e) => return failed(format!("{}: {e}", argv[0])) };
+        let group = child.id() as i32;
+        running_clones().lock().unwrap().insert(group, dest2.clone());
         ctx2.hub.push(&doc2.id, &json!({ "kind": "connections", "type": "clone", "key": key2, "phase": "Starting", "pct": 0, "ms": 0, "command": shown }));
         // stdout of gh is drained so that it never blocks; git writes its progress to stderr, read
         // line by line (\r or \n) in a thread of its own, so that the time limit holds while it is quiet
@@ -1120,6 +1379,7 @@ fn start_clone(ctx: &Arc<Ctx>, doc: &Doc, key: &str) -> Result<Value, (u16, Stri
             }
         };
         let ms = t0.elapsed().as_millis() as u64;
+        if running_clones().lock().unwrap().remove(&group).is_none() { return; }          // shutdown() stopped it and cleared up
         if ok && dest2.join(".git").exists() {
             clones().lock().unwrap().remove(&key2);
             remember(&doc2.dir, &dest2, "clone");
@@ -1144,6 +1404,20 @@ fn start_clone(ctx: &Arc<Ctx>, doc: &Doc, key: &str) -> Result<Value, (u16, Stri
 /// How long a clone may take before it is stopped.
 const CLONE_LIMIT: Duration = Duration::from_secs(1200);
 
+/// The clones under way: the process group of each (gh and the git it starts) and its destination.
+fn running_clones() -> &'static Mutex<HashMap<i32, PathBuf>> { static S: OnceLock<Mutex<HashMap<i32, PathBuf>>> = OnceLock::new(); S.get_or_init(Default::default) }
+
+/// shutdown() - stop the clones under way and remove what they had written (server.rs, on
+/// SIGINT, SIGTERM, `margin stop` and the idle exit). A clone runs in a process group of its
+/// own, which a signal to Margin does not reach.
+pub fn shutdown() {
+    let all: Vec<(i32, PathBuf)> = running_clones().lock().unwrap().drain().collect();
+    if all.is_empty() { return; }
+    for (g, _) in &all { unsafe { libc::kill(-g, libc::SIGKILL); } }
+    std::thread::sleep(Duration::from_millis(100));          // the killed processes are gone before their directory is
+    for (_, d) in &all { if d.starts_with(clone_dir()) && *d != clone_dir() { let _ = fs::remove_dir_all(d); } }
+}
+
 // ------------------------------------------------------------------------------------ routes
 
 fn ok(v: Value) -> Result<Response, Response> { Ok(Response::json(200, &v)) }
@@ -1155,8 +1429,8 @@ fn root_of(ctx: &Arc<Ctx>, doc: &Doc) -> Option<PathBuf> { let s = ctx.work.spac
 /// route() - connection requests. Return None for a path that is not one.
 ///
 ///   GET  /api/doc/:id/connections            codebases, connectors, the GitHub repository
-///   GET  /api/doc/:id/connections/status     git status of the workspace's checkout
-///   PUT  /api/doc/:id/connections            {extra: {root, on}} | {connector: {name, on}} | {dismiss: key}
+///   GET  /api/doc/:id/connections/status     git status of the workspace's checkout, if status_trust() allows
+///   PUT  /api/doc/:id/connections            {extra: {root, on}} | {connector: {name, on}} | {dismiss: key} | {trust: root}
 ///   POST /api/doc/:id/connections/clone      {key}
 ///   GET  /api/doc/:id/github[?refresh=1]     the GitHub panel (github.rs)
 ///   GET  /api/doc/:id/github/item?number=N   one issue or pull request
@@ -1174,7 +1448,14 @@ pub fn route(ctx: &Arc<Ctx>, req: &Request, segs: &[&str]) -> Option<Result<Resp
         let root = root_of(ctx, &doc);
         match (m, &segs[3..]) {
             ("GET", ["connections"]) => { publish(&doc, root.as_deref(), "guess"); ok(summary(&doc, root.as_deref())) }
-            ("GET", ["connections", "status"]) => ok(match &root { Some(r) if r.join(".git").exists() => git_status(r), _ => json!({ "ok": false, "branch": "", "changed": 0 }) }),
+            // git status only where status_trust() allows; elsewhere the branch, read from git's files
+            ("GET", ["connections", "status"]) => ok(match &root {
+                Some(r) if r.join(".git").exists() => match status_trust(r) {
+                    Ok(_) => git_status(r),
+                    Err(why) => { let (branch, head) = head(r); json!({ "ok": false, "trusted": false, "why": why, "branch": branch, "head": head, "changed": 0, "untracked": 0 }) }
+                },
+                _ => json!({ "ok": false, "branch": "", "changed": 0 }),
+            }),
             ("PUT", ["connections"]) => {
                 let q = req.json()?;
                 if let Some(e) = q.get("extra") {
@@ -1196,6 +1477,12 @@ pub fn route(ctx: &Arc<Ctx>, req: &Request, segs: &[&str]) -> Option<Result<Resp
                     update(&doc.id, |v| {
                         for list in ["on", "off"] { let mut l = strs(&v["connectors"][list]); l.retain(|x| x != name); if on == Some(list == "on") { l.push(name.to_string()); } v["connectors"][list] = json!(l); }
                     });
+                }
+                // the reader asks for the changes of a checkout of this document: git status may run there
+                if let Some(t) = q["trust"].as_str() {
+                    let known = root.as_deref() == Some(Path::new(t)) || latest(&doc.id).is_some_and(|res| res.cands.iter().any(|c| c.root.as_deref() == Some(Path::new(t)) && !c.folder));
+                    if !known || !Path::new(t).join(".git").exists() { return fail(400, "trust must name a checkout of this document"); }
+                    trust(Path::new(t), "asked");
                 }
                 if let Some(k) = q["dismiss"].as_str() { update(&doc.id, |v| { let mut l = strs(&v["codebase"]["dismissed"]); if !l.iter().any(|x| x == k) { l.push(k.to_string()); } v["codebase"]["dismissed"] = json!(l); }); }
                 publish(&doc, root.as_deref(), "reader");
@@ -1249,6 +1536,9 @@ pub fn cli(args: &[String]) -> Result<bool, String> {
         let times: Vec<String> = runs.iter().map(|r| format!("{:.2}", r.micros as f64 / 1000.0)).collect();
         let best = r.cands.iter().find(|c| c.root.is_some() && c.score >= THRESHOLD).and_then(|c| c.root.clone());
         let extra = extra_of(r, best.as_deref(), &json!({}));
+        // the repository a clone would be offered for: the one the text is clearly about (leader())
+        let remote: Vec<&Cand> = r.cands.iter().filter(|c| c.root.is_none()).collect();
+        let lead = remote.first().filter(|f| leads(f.score, remote.get(1).map(|c| c.score), remote.len().min(4))).and_then(|c| c.key.clone());
         use std::io::Write;
         let mut out = std::io::stdout().lock();          // a reader that went away (| head) ends the output, not the program
         if as_json {
@@ -1260,7 +1550,7 @@ pub fn cli(args: &[String]) -> Result<bool, String> {
         if r.cands.is_empty() { let _ = writeln!(out, "  no codebase: the workspace is a scratch directory"); }
         for c in r.cands.iter() {
             let place = c.root.as_deref().map(tilde).unwrap_or_else(|| format!("not on this machine: {}", c.key.as_ref().map(RemoteKey::web).unwrap_or_default()));
-            let mark = if c.root.is_some() && c.root == best { "workspace" } else if extra.iter().any(|e| e.root == c.root) { "extra" } else if c.root.is_none() && c.score >= THRESHOLD { "clone?" } else if c.ask { "choose?" } else { "" };
+            let mark = if c.root.is_some() && c.root == best { "workspace" } else if extra.iter().any(|e| e.root == c.root) { "extra" } else if c.root.is_none() && c.score >= THRESHOLD && c.key == lead { "clone?" } else if c.ask { "choose?" } else { "" };
             if writeln!(out, "  {:>5.1}  {:<9}  {}", c.score, mark, place).is_err() { return Ok(true); }
             for w in &c.why { let _ = writeln!(out, "                    {w}"); }
         }

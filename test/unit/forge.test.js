@@ -59,6 +59,14 @@ test('the chip says name, branch and whether anything changed', () => {
 	assert.equal(ask.text, 'plain?', 'a directory only the header names waits for the reader');
 	assert.match(ask.title, /used only when you choose it/);
 	assert.equal(chipText(null, null, null, { repo: 'acme/tool' }, { name: 'plain' }).text, 'clone acme/tool?', 'a clone offer comes first');
+	// the parts the chip shortens: the branch first, the dot never
+	assert.deepEqual(d.parts, { name: 'shop', branch: ' ⎇ main', dot: ' ●' });
+	assert.equal(Object.values(d.parts).join(''), d.text, 'the parts make the text');
+	// a checkout outside the project roots: the branch, no dirty dot, and why
+	const u = chipText(p, { ok: false, trusted: false, branch: 'main', why: 'Changes are not shown: this folder is outside your project roots.' });
+	assert.equal(u.text, 'shop ⎇ main');
+	assert.match(u.title, /Changes are not shown: this folder is outside your project roots/);
+	assert.doesNotMatch(u.title, /nothing changed/);
 });
 
 test('an issue tells Claude its head, text and last comments, and no more', () => {

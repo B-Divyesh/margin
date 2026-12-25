@@ -47,7 +47,10 @@ export function init(app) {
 		const ask = !p && !c?.offer ? (c?.candidates || []).find(k => k.ask) : null;
 		const t = chipText(p, C.st, C.clone, c?.offer, ask);
 		chip.hidden = !t.text;
-		chip.textContent = t.text; chip.title = t.title;
+		// name, branch and dot in spans of their own: a bar short of room shortens the branch, then drops it (connections.css, app.js fitBar() sq0)
+		if (t.parts) { chip.textContent = ''; chip.append(el('span', 'cx-n', t.parts.name), el('span', 'cx-b', t.parts.branch), el('span', 'cx-d', t.parts.dot)); }
+		else chip.textContent = t.text;
+		chip.title = t.title;
 		chip.dataset.dirty = t.dirty ? '1' : ''; chip.dataset.offer = !p && (c?.offer || ask) && !C.clone ? '1' : '';
 	}
 	function hidePop() { if (pop.hidden) return; pop.hidden = true; chip.setAttribute('aria-expanded', 'false'); }
@@ -63,7 +66,7 @@ export function init(app) {
 		pop.style.top = Math.min(a.bottom + 6, Math.max(8, innerHeight - pop.offsetHeight - 8)) + 'px';
 		pop.querySelector('button:not(.cx-close)')?.focus();
 	}
-	document.addEventListener('mousedown', e => { if (!pop.hidden && !pop.contains(e.target) && e.target !== chip) hidePop(); });
+	document.addEventListener('mousedown', e => { if (!pop.hidden && !pop.contains(e.target) && !chip.contains(e.target)) hidePop(); });          // the chip's own click toggles it
 	document.addEventListener('keydown', e => { if (e.key === 'Escape' && !pop.hidden) { hidePop(); chip.focus(); } });
 	addEventListener('resize', hidePop);
 
@@ -88,6 +91,10 @@ export function init(app) {
 			li.append(el('div', 'cx-where', k.root || k.web || ''));
 			if (k.why?.length) { const why = el('ul', 'cx-why'); for (const r of k.why) why.append(el('li', '', r)); li.append(why); }
 			const acts = el('div', 'cx-acts');
+			if (k.role === 'primary' && C.st?.trusted === false) {
+				acts.append(btn('chip cx-trust', 'Show its changes', 'Lets Margin run git status here, with the programs its .git/config names switched off. Kept for this folder.', () => trustRoot(k.root)));
+				acts.append(el('span', 'cx-mute', 'Changes are not read: outside your project roots.'));
+			}
 			if (k.root && k.role !== 'primary') {
 				acts.append(btn('chip cx-use', 'Root the workspace here', `Editor, terminal and Claude start in ${k.root}`, () => rootAt(k.root)));
 				if (!k.folder) {
@@ -103,7 +110,7 @@ export function init(app) {
 					const bar = el('div', 'cx-progress'); bar.append(el('span', 'cx-progress-fill')); bar.firstChild.style.width = (run.pct || 0) + '%';
 					acts.append(bar, el('span', 'cx-mute cx-phase', `${run.phase || 'Starting'} ${run.pct != null ? run.pct + '%' : ''}`));
 				} else {
-					acts.append(btn('primary cx-clone', `Clone into ${k.destShown || c.cloneDir}`, `Runs: ${k.command}`, () => cloneRepo(k)));
+					acts.append(btn('primary cx-clone', `Clone into ${k.destShown || c.cloneDir}`, `Runs: ${k.command}${k.ghMaybe ? '\n(gh repo clone instead, if gh is signed in: it is asked when you click)' : ''}`, () => cloneRepo(k)));
 					if (c.offer?.key === k.key) acts.append(btn('chip cx-dismiss', 'Not now', 'Stop offering this repository for this document', () => put({ dismiss: k.key }).then(got)));
 					if (k.command) { const cmd = el('code', 'cx-cmd', k.command); acts.append(cmd); }
 				}
@@ -134,7 +141,7 @@ export function init(app) {
 	async function status() {
 		const p = C.conn?.primary; if (!C.id || !p?.root || p.folder || document.hidden) return;
 		const id = C.id, st = await app.getJson(`/api/doc/${id}/connections/status`).catch(() => null);
-		if (id === C.id && st) { C.st = st; drawChip(); }
+		if (id === C.id && st) { const was = C.st?.trusted; C.st = st; drawChip(); if (!pop.hidden && was !== st.trusted) showPop(); }
 	}
 	function watchStatus() { clearInterval(C.stTimer); C.stTimer = setInterval(() => { if (document.hasFocus()) status(); }, STATUS_MS); }
 	addEventListener('focus', () => status());
@@ -146,6 +153,11 @@ export function init(app) {
 		if (W?.correct) await W.correct({ project: root });
 		else { try { const w = await app.getJson(`/api/doc/${C.id}/work`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ project: root }) }); app.doc.work = w; } catch (e) { app.toast(`Not changed: ${e.message}`, 5000); } }
 		await load(); C.st = null; status();
+	}
+	/** trustRoot() - the reader asks for the changes of the workspace's checkout: git status may run there from now on. */
+	async function trustRoot(root) {
+		try { got(await put({ trust: root })); C.st = null; await status(); if (!pop.hidden) showPop(); }
+		catch (e) { app.toast(`Not changed: ${e.message}`, 5000); }
 	}
 	async function cloneRepo(k) {
 		try {
@@ -222,8 +234,9 @@ export function init(app) {
 			b.title = (p.ci?.checks || []).map(c => `${c.name}: ${String(c.state || '').toLowerCase()}`).join('\n') || (p.branchOnGitHub === false ? 'This branch is not on GitHub.' : 'No checks reported for this branch.');
 			line.append(b);
 		}
-		if (p.counts?.prs != null) line.append(el('span', 'cx-mute', `${p.counts.prs} open pull requests · ${p.counts.issues} open issues`));
-		else if (p.counts?.issuesAndPrs != null) line.append(el('span', 'cx-mute', `${p.counts.issuesAndPrs} open issues and pull requests`));
+		const n = (k, one, many) => `${k} ${k === 1 ? one : many}`;
+		if (p.counts?.prs != null) line.append(el('span', 'cx-mute', `${n(p.counts.prs, 'open pull request', 'open pull requests')} · ${n(p.counts.issues, 'open issue', 'open issues')}`));
+		else if (p.counts?.issuesAndPrs != null) line.append(el('span', 'cx-mute', n(p.counts.issuesAndPrs, 'open issue or pull request', 'open issues and pull requests')));
 		gh.append(line);
 		const age = p.offline ? `Offline: ${p.age != null ? `the answer of ${p.age < 90 ? p.age + ' s' : ago(Date.now() - p.age * 1000)} ago` : 'nothing saved yet'}${p.error ? ` (${p.error})` : ''}` : p.age ? `Fetched ${p.age < 90 ? p.age + ' s' : ago(Date.now() - p.age * 1000)} ago.` : p.ms != null ? `Fetched in ${p.ms} ms.` : '';
 		if (age) gh.append(el('p', p.offline ? 'cx-note cx-warn' : 'cx-mute cx-age', age));

@@ -476,23 +476,25 @@ $('recent-unit').addEventListener('change', e => setFilter({ unit: e.target.valu
  *
  *   wide   the three choices for Claude's edits stand in the bar (1100 px and wider);
  *          otherwise they are one button with a popover
+ *   sq0    the chips beside the title shorten (the codebase chip drops its branch)
  *   sq1    tighter spacing            sq2   "Eyes: paused" reads "Eyes" (the dashed outline says paused)
  *   sq3    the shortest Edits face, no kind chip        sq4   the title may shrink to nothing
  *
  * The title gives way first, but only down to about fourteen characters: below that the next
- * form is tried, and only the last one lets the title go under its six.
+ * form is tried, and only the last one lets the title go under its six. The wide form is kept
+ * with sq0, then sq0 and sq1, before it is given up.
  */
 function fitBar() {
 	if (pop.matches(':popover-open')) return;                              // changing its form would close it; fitted again when it closes
 	const t = $('doc-title'), id = $('doc-id');
 	const room = () => bar.scrollWidth <= bar.clientWidth && id.scrollWidth <= id.clientWidth;
 	const good = () => room() && (t.scrollWidth <= t.clientWidth || t.clientWidth >= 110);
-	bar.classList.remove('sq1', 'sq2', 'sq3', 'sq4');
+	bar.classList.remove('sq0', 'sq1', 'sq2', 'sq3', 'sq4');
 	const wide = innerWidth >= 1100;
 	bar.classList.toggle('wide', wide); pop.toggleAttribute('popover', !wide);
 	if (wide && good()) return;
-	if (wide) { bar.classList.remove('wide'); pop.setAttribute('popover', ''); }
-	for (const c of ['sq1', 'sq2', 'sq3']) { if (good()) return; bar.classList.add(c); }
+	if (wide) { for (const c of ['sq0', 'sq1']) { bar.classList.add(c); if (good()) return; } bar.classList.remove('wide', 'sq0', 'sq1'); pop.setAttribute('popover', ''); }
+	for (const c of ['sq0', 'sq1', 'sq2', 'sq3']) { if (good()) return; bar.classList.add(c); }
 	if (!room()) bar.classList.add('sq4');
 }
 // Not a ResizeObserver on the bar: fitting changes what is in the bar, never its size, and must not call itself.

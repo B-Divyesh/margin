@@ -485,6 +485,7 @@ fn shutdown(ctx: &Ctx, record: &Path) -> ! {
     if ONCE.swap(true, Ordering::SeqCst) { loop { std::thread::park(); } }       // a signal and the idle check at the same moment
     for s in ctx.sessions.lock().unwrap().values() { s.close(); }
     ctx.work.shutdown();
+    crate::connections::shutdown();
     if read_json(record).is_some_and(|v| v["pid"] == std::process::id()) { let _ = fs::remove_file(record); }
     std::process::exit(0);
 }

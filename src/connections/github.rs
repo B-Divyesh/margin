@@ -65,7 +65,7 @@ fn known(t: &Tok) -> Option<Result<(String, &'static str), String>> {
 
 /// token() - the GitHub token, asked for once per run. A failure is remembered (MISSING_FOR,
 /// SILENT_FOR). The lookup runs with the lock released: a request that only asks whether a token
-/// is known (signed_in()) never waits for gh; one that needs the token waits for the lookup
+/// is known (signed_in_known()) never waits for gh; one that needs the token waits for the lookup
 /// another request started, never runs a second one.
 /// Return: (token, where it came from: "env" or "gh").
 pub fn token() -> Result<(String, &'static str), String> {
@@ -93,14 +93,12 @@ pub fn token() -> Result<(String, &'static str), String> {
 fn forget_token() { *tok().0.lock().unwrap() = Tok::Unknown; }
 /// retry_token() - a failure is forgotten: the next call asks gh again (Refresh in the tab).
 pub fn retry_token() { let mut t = tok().0.lock().unwrap(); if matches!(*t, Tok::Missing(..)) { *t = Tok::Unknown; } }
-/// signed_in() - whether a token is known now. Never waits, not even for the lock: an unknown
-/// state is looked up in the background, and reads as false meanwhile.
-pub fn signed_in() -> bool {
-    let Ok(t) = tok().0.try_lock() else { return false };
-    match known(&t) {
-        Some(r) => r.is_ok(),
-        None => { if !matches!(*t, Tok::Pending) { drop(t); std::thread::spawn(|| { let _ = token(); }); } false }
-    }
+/// signed_in_known() - whether a token is known now: Some(true) signed in, Some(false) known to
+/// be missing, None not looked up yet (or being looked up). Never waits, not even for the lock,
+/// and never starts a lookup: opening a document must not run gh, whose keyring may prompt.
+pub fn signed_in_known() -> Option<bool> {
+    let Ok(t) = tok().0.try_lock() else { return None };
+    known(&t).map(|r| r.is_ok())
 }
 
 /// redact_token() - text that may hold the token (an error from a child), with it hidden.
@@ -325,11 +323,14 @@ pub fn panel(k: &RemoteKey, branch: &str, local: Option<&Path>, refresh: bool, i
         }
         Err(e) => {
             let e = redact_token(&e);
-            if cache["panel"].is_object() {
+            let mut p = if cache["panel"].is_object() {
                 let mut p = cache["panel"].clone(); p["age"] = json!(age(&cache)); p["offline"] = json!(true); p["error"] = json!(e);
                 if let Err(a) = &auth { p["auth"] = json!({ "signedIn": false, "note": a }); }
                 p
-            } else { json!({ "repo": k.slug(), "url": k.web(), "offline": true, "error": e, "auth": match &auth { Ok((_, f)) => json!({ "signedIn": true, "source": f }), Err(a) => json!({ "signedIn": false, "note": a }) }, "issues": [], "prs": [], "linked": [] }) }
+            } else { json!({ "repo": k.slug(), "url": k.web(), "offline": true, "error": e, "auth": match &auth { Ok((_, f)) => json!({ "signedIn": true, "source": f }), Err(a) => json!({ "signedIn": false, "note": a }) }, "issues": [], "prs": [], "linked": [] }) };
+            // offline, the checkout's own README is still there (read from disk, no request)
+            if local.is_some() && !p["readme"].is_object() { p["readme"] = readme(k, local, None, &mut cache); }
+            p
         }
     }
 }
