@@ -184,8 +184,11 @@ export class DocView {
 		this.refreshFilter();
 		// The faces of the page and of Claude's boxes load after the first layout and change the height of the
 		// text: wait for them (at most 800 ms), so that the reading place is put back on the final layout.
+		// (The server preloads the faces of a Markdown or text page, so that they are usually there before the first layout.)
 		void d.body?.offsetHeight;
+		const t0 = performance.now();
 		await Promise.race([d.fonts?.ready, new Promise(r => setTimeout(r, 800))]);
+		this.fontWait = performance.now() - t0;                              // ms, read by scripts/opentime.mjs
 		this.measureHang();
 		this.hooks.onReady?.();
 	}

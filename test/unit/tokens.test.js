@@ -7,15 +7,23 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { execFileSync } from 'node:child_process';
-import { css, js, pairs } from '../../scripts/tokens.mjs';
+import { css, js, page, pairs } from '../../scripts/tokens.mjs';
 import { TOKENS } from '../../web/lib/tokens.js';
 import { PALETTE } from '../../web/lib/mark.js';
 
 const read = f => fs.readFileSync(new URL(`../../${f}`, import.meta.url), 'utf8');
 
-test('web/tokens.css and web/lib/tokens.js are what scripts/tokens.mjs writes from design/tokens.json', () => {
+test('web/tokens.css, web/lib/tokens.js and src/page.css are what scripts/tokens.mjs writes from design/tokens.json', () => {
 	assert.equal(read('web/tokens.css'), css(), 'run node scripts/tokens.mjs');
 	assert.equal(read('web/lib/tokens.js'), js(), 'run node scripts/tokens.mjs');
+	assert.equal(read('src/page.css'), page(), 'run node scripts/tokens.mjs');
+	assert.match(read('src/store.rs'), /include_str!\("page\.css"\)/, 'the server sets Markdown and text pages with the generated sheet');
+});
+
+test('the page colours of a Markdown document are the shell\'s token colours', () => {
+	const root = /:root\{([^}]*)\}/.exec(page())[1];
+	for (const [v, t] of [['bg', 'canvas'], ['ink', 'ink'], ['mute', 'ink2'], ['rule', 'rule'], ['code', 'chrome'], ['link', 'link']])
+		assert.ok(root.includes(`--${v}:light-dark(${TOKENS.color.light[t]},${TOKENS.color.dark[t]})`), `--${v} is ${t}`);
 });
 
 test('every pair of token colours meets its floor in the light and the dark scheme', () => {

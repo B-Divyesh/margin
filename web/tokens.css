@@ -119,6 +119,7 @@
 	--syn-str:light-dark(#0a6b3d,#7fd3a0);
 	--syn-num:light-dark(#9a4a00,#f0b070);
 	--syn-fn:light-dark(#0b4fa8,#8ab8ff);
+	--link:light-dark(#0b4fa8,#8ab8ff);
 	--scrim:light-dark(rgb(0 0 0 / .3),rgb(0 0 0 / .55));
 	--shade-1:light-dark(rgb(0 0 0 / .06),rgb(0 0 0 / .4));
 	--shade-2:light-dark(rgb(0 0 0 / .12),rgb(0 0 0 / .5));

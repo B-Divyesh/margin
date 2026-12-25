@@ -23,5 +23,5 @@ test('every pair of colours the shell uses meets its floor in both schemes', () 
 test('a colour that is too faint is reported', () => {
 	const css = fs.readFileSync(new URL('../../web/tokens.css', import.meta.url), 'utf8').replace(/--ink2:light-dark\(#[0-9a-f]+,/, '--ink2:light-dark(#999999,');
 	const low = check(css).filter(r => !r.ok).map(r => `${r.fg}/${r.bg}/${r.scheme}`);
-	assert.deepEqual(low, ['ink2/chrome/light', 'ink2/raised/light', 'ink2/hover/light']);
+	assert.deepEqual(low, ['ink2/chrome/light', 'ink2/raised/light', 'ink2/hover/light', 'ink2/canvas/light']);
 });

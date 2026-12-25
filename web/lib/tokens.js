@@ -206,6 +206,7 @@ export const TOKENS = {
 			"syn-str": "#0a6b3d",
 			"syn-num": "#9a4a00",
 			"syn-fn": "#0b4fa8",
+			"link": "#0b4fa8",
 			"scrim": "rgb(0 0 0 / .3)",
 			"shade-1": "rgb(0 0 0 / .06)",
 			"shade-2": "rgb(0 0 0 / .12)"
@@ -238,6 +239,7 @@ export const TOKENS = {
 			"syn-str": "#7fd3a0",
 			"syn-num": "#f0b070",
 			"syn-fn": "#8ab8ff",
+			"link": "#8ab8ff",
 			"scrim": "rgb(0 0 0 / .55)",
 			"shade-1": "rgb(0 0 0 / .4)",
 			"shade-2": "rgb(0 0 0 / .5)"

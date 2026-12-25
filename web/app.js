@@ -517,12 +517,6 @@ const shownPath = p => tilde(p, home);
 const lsPath = prefix => getJson('/api/ls?path=' + encodeURIComponent(prefix)).then(r => { home = r.home || home; return r; });
 
 /**
- * A plain text or source file keeps its lines: one fixed-width face, tabs four wide. (The server
- * wraps each run of lines in a paragraph with white-space: pre-wrap; this sets the face.)
- */
-const TEXT_STYLE = 'body{font:400 14px/24px "Margin Mono","JetBrains Mono",ui-monospace,monospace;tab-size:4;max-width:none}main,article{max-width:100ch}p{margin:0 0 24px}';
-
-/**
  * openDoc() - open the document at @path (any form the server takes: ~, $HOME, file://, quoted).
  *
  * Return: true if it opened. A failure is reported where the path was typed: in the palette,
@@ -537,7 +531,6 @@ export async function openDoc(path) {
 	app.doc = res.doc; app.turns.clear(); app.openError = null; app.opening = true; place.at = null;
 	$('welcome').hidden = true; startPick.clear();
 	await view.load(res.doc, res.edits);
-	if (res.doc.type === 'text') { const st = view.dom.createElement('style'); st.textContent = TEXT_STYLE; view.dom.head.appendChild(st); }
 	document.body.classList.remove('no-doc');
 	document.title = res.doc.title + ' · Margin';
 	$('doc-title').textContent = res.doc.title; $('doc-title').title = shownPath(res.doc.path);
