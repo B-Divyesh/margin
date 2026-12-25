@@ -303,6 +303,10 @@ test('windows of other programs are listed, and the one the reader chooses is ph
 		assert.equal(await r.ev(() => document.getElementById('toast').textContent), 'No picture was sent: the window "Blender [untitled.blend]" is on a workspace that is not shown; nothing was sent');
 		// the keyboard chooses too: on a row the arrow keys move the choice; the page does not take them to scroll the document
 		fs.writeFileSync(mode, '');
+		// The answer just written is brought into view by a smooth scroll (DocView.reveal(), up to 200 ms). A scroll set
+		// while that runs is moved on by it (Chrome adds the glide's next step, or carries the glide to its end), so the
+		// reader's place is taken once the page has come to rest, as a person waits before reading on.
+		await r.settle();
 		const top = await r.doc(() => { scrollTo(0, 200); return scrollY; });
 		await choose('Blender [untitled.blend] (blender, workspace 5)');      // the chosen row again: it takes the focus
 		await r.page.keyboard.press('ArrowUp');

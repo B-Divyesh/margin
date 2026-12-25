@@ -22,8 +22,9 @@ import { highlight } from './lib/hl.js';
 import { freeMargin } from './lib/place.js';
 import { cleanHtml, cleanSvg } from './doc.js';
 import { initCoach } from './coach.js';
+import { TOKENS } from './lib/tokens.js';
 
-const LH = 18;                              // editor line height, px
+const LH = TOKENS.type.editor[2];           // editor line height, px
 const DWELL_MS = 700;                       // focus must rest this long before the editor follows
 const DRAFT_MS = 500;                       // typing rests this long before the draft is written
 const STAT_MS = 2000;                       // how often the file on screen is compared with the disk
@@ -498,10 +499,13 @@ export async function init(app) {
 	}
 	async function startTerm() {
 		if (!document.getElementById('xterm-css')) { const l = el('link'); l.id = 'xterm-css'; l.rel = 'stylesheet'; l.href = '/vendor/xterm.css'; document.head.appendChild(l); }
-		const [{ Terminal }, { FitAddon }] = await Promise.all([import('/vendor/xterm.mjs'), import('/vendor/xterm-fit.mjs')]);
-		const dark = matchMedia('(prefers-color-scheme: dark)').matches;
-		const x = new Terminal({ fontSize: 13, fontFamily: getComputedStyle(document.documentElement).getPropertyValue('--mono') || 'monospace', cursorBlink: false, scrollback: 3000, theme: dark ? { background: '#16151a' } : { background: '#ffffff', foreground: '#1b1b1f', cursor: '#1b1b1f', selectionBackground: '#d9c6ec' } });
-		host.style.background = dark ? '#16151a' : '#ffffff';       // the box's padding in the terminal's colour, not the pane's
+		const [, size] = TOKENS.type.editor, face = `${size}px ${TOKENS.font.mono}`;
+		// xterm measures its cell once, when it opens: the face has to be there by then, or the cells are the
+		// fallback's and the text is set in one face on the grid of another.
+		const [{ Terminal }, { FitAddon }] = await Promise.all([import('/vendor/xterm.mjs'), import('/vendor/xterm-fit.mjs'), document.fonts.load(face).catch(() => {}), document.fonts.load(`700 ${face}`).catch(() => {})]);
+		// minimumContrastRatio: a program's own colours (ls, git, a test runner) are made dark or light enough for the ground.
+		const x = new Terminal({ fontSize: size, fontFamily: TOKENS.font.mono, cursorBlink: false, scrollback: 3000, minimumContrastRatio: 4.5, theme: termTheme() });
+		host.style.background = x.options.theme.background;              // the box's padding in the terminal's colour, not the pane's
 		const fit = new FitAddon(); x.loadAddon(fit); x.open(host); fit.fit();
 		// Keys that move between the parts of the window pass through: Alt+Left, Alt+Right, F6, Ctrl+Shift+letter
 		// (Ctrl+Shift+C copies the selection on the way). Every other key, readline's included, goes to the shell.
@@ -523,6 +527,20 @@ export async function init(app) {
 		app.refreshExtras?.();
 		return W.term;
 	}
+	/**
+	 * termTheme() - the terminal's colours: the tokens of the scheme the shell shows. The shell takes its scheme
+	 * from the page it frames (followScheme() in app.js), or else from the system; the editor beside the terminal
+	 * is on the same ground. Return: an xterm theme.
+	 */
+	function termTheme() {
+		const scheme = document.documentElement.style.colorScheme || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+		const c = TOKENS.color[scheme === 'dark' ? 'dark' : 'light'];
+		return { background: c.canvas, foreground: c.ink, cursor: c.ink, cursorAccent: c.canvas, selectionBackground: `${c.accent}40`,       // the editor's selection: the accent at 25 %
+			red: c.bad, green: c.ok, yellow: c.warn, blue: c['syn-fn'], magenta: c.accent, brightBlack: c.ink3 };
+	}
+	const retheme = () => { if (!W.term) return; const t = termTheme(); if (t.background !== W.term.x.options.theme.background) { W.term.x.options.theme = t; host.style.background = t.background; } };
+	new MutationObserver(retheme).observe(document.documentElement, { attributes: true, attributeFilter: ['style'] });
+	matchMedia('(prefers-color-scheme: dark)').addEventListener('change', retheme);
 	function termData(ev) {
 		if (!W.term) return;
 		if (W.termNext < 0) { W.termQueue.push(ev); return; }          // the terminal is still opening

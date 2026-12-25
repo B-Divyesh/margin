@@ -5,7 +5,7 @@ set -eu
 cd "$(dirname "$0")/.."
 BIN=target/release/margin
 echo "binary size:        $(stat -c %s "$BIN") bytes"
-echo "web UI embedded:    $(find web -type f -not -path 'web/vendor/mediapipe/*' | xargs cat | wc -c) bytes of source, gzip-compressed inside the binary"
+echo "web UI embedded:    $(find web -type f -not -path 'web/vendor/mediapipe/*' | xargs cat | wc -c) bytes of source; text gzip-compressed inside the binary, fonts as they are"
 echo "dynamic libraries:  $(ldd "$BIN" | grep -c '=>') ($(ldd "$BIN" | awk '/=>/ {print $1}' | tr '\n' ' '))"
 python3 - "$BIN" <<'PY'
 import subprocess, sys, time, os, tempfile, statistics, re

@@ -33,6 +33,19 @@ export function chord(e) {
 	return (e.ctrlKey ? 'Ctrl+' : '') + (e.altKey ? 'Alt+' : '') + (e.shiftKey && named ? 'Shift+' : '') + k;
 }
 
+/**
+ * capsInto() - write @text ("Space, PageDown", "hold Space", "Ctrl+K") into @el as key caps: each key a <kbd>,
+ * the commas and words between them as text, so that the element's text is @text unchanged.
+ */
+function capsInto(el, text) {
+	text.split(', ').forEach((part, i) => {
+		if (i) el.append(', ');
+		const m = /^(hold )(.+)$/.exec(part);
+		if (m) el.append(m[1]);
+		const k = document.createElement('kbd'); k.textContent = m ? m[2] : part; el.append(k);
+	});
+}
+
 export class Keys {
 	constructor(table) {
 		this.table = table; this.map = new Map(); this.sheetEl = null;
@@ -94,7 +107,7 @@ export class Keys {
 		for (const k of this.table) {
 			if (k.sheet === false) continue;
 			const row = document.createElement('div'), dt = document.createElement('dt'), dd = document.createElement('dd');
-			dt.textContent = k.shown || k.keys.join(', '); dd.textContent = k.label; row.append(dt, dd); dl.appendChild(row);
+			capsInto(dt, k.shown || k.keys.join(', ')); dd.textContent = k.label; row.append(dt, dd); dl.appendChild(row);
 		}
 		const p = document.createElement('p'); p.textContent = 'Any key closes this list.';
 		el.append(dl, p); document.body.appendChild(el);

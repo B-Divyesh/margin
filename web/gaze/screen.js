@@ -8,16 +8,16 @@ import { CalSession } from './calib.js';
 import { toScreen } from './geometry.js';
 
 const STYLE = `
-#calib .msg p{margin:8px 0 0}
-#calib .msg ol{margin:10px 0 0;padding-left:1.6em;text-align:left}
-#calib .msg li{margin:0 0 4px}
-#calib .msg .small{font-size:13px;color:var(--muted,#666)}
-#calib .top{position:absolute;top:14%;left:0;right:0;text-align:center;font-size:17px;line-height:1.5;padding:0 24px}
-#calib .top button{margin-left:12px}
-#calib .move{position:absolute;left:50%;top:50%;transform:translate(-50%,34px);text-align:center;width:300px}
-#calib .prompt{font-size:24px;font-weight:600;min-height:34px}
-#calib .bars{display:grid;grid-template-columns:auto 1fr;gap:5px 8px;align-items:center;margin-top:10px;font-size:12px;text-align:right;color:var(--muted,#666)}
-#calib .bar{height:6px;border-radius:3px;background:var(--rule,#ddd);overflow:hidden}
+#calib .msg p{margin:var(--s-2) 0 0}
+#calib .msg ol{margin:var(--s-3) 0 0;padding-left:var(--s-6);text-align:left}
+#calib .msg li{margin:0 0 var(--s-2)}
+#calib .msg .small{font:var(--t-meta);color:var(--ink2)}
+#calib .top{position:absolute;top:14%;left:0;right:0;text-align:center;font:var(--t-input);padding:0 var(--s-6)}
+#calib .top button{margin-left:var(--s-3)}
+#calib .move{position:absolute;left:50%;top:50%;transform:translate(-50%,var(--s-8));text-align:center;width:var(--w-cue)}
+#calib .prompt{font:var(--t-h2);min-height:var(--s-8)}
+#calib .bars{display:grid;grid-template-columns:auto 1fr;gap:var(--s-1) var(--s-2);align-items:center;margin-top:var(--s-3);font:var(--t-meta);text-align:right;color:var(--ink2)}
+#calib .bar{height:var(--s-1);border-radius:var(--s-0_5);background:var(--hover);overflow:hidden}
 #calib .bar i{display:block;height:100%;width:0;background:var(--accent);transition:width .15s linear}
 `;
 const PROMPT = { in: 'Lean in', back: 'Lean back', left: '← Slide left', right: 'Slide right →', turnL: '↶ Turn your head left', turnR: 'Turn your head right ↷', up: '↑ Chin up', down: '↓ Chin down' };

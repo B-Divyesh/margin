@@ -1,0 +1,3 @@
+A plain text file of two paragraphs, for the tests of how Margin sets plain text.
+
+The checkout flow loses buyers at the address step because the form validates only on submit, and every error comes at once.

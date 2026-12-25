@@ -1,15 +1,17 @@
 /**
  * versions.js - the versions of one passage: a menu on the passage, and before and after side by side.
  *
- *   right click on a passage ─▶ menu:  Compare before and after                 v
+ *   right click on a passage ─▶ menu, beside the passage:
+ *                                      VERSIONS
  *                                      ○ Author’s text
  *                                      ○ Claude · 10:47   “make it simpler”
  *                                      ● Claude · 10:52   “and shorter”         a click shows that version
+ *                                      Compare before and after                 v
  *                                      Ask about this · Ask for another version · Copy · Remove
  *
  *   compare ─▶ a card in the place of the passage, in the document's own style:
- *              ┌ ‹  Change 2 of 2 · “and shorter” · 3 words out, 1 in  ›                 Close ┐
- *              │ BEFORE [Claude · 10:47 v] [Show this]  │ AFTER [Claude · 10:52 v]  shown now  │
+ *              ┌ ‹ ›  Change 2 of 2 · 3 words out, 1 in · “and shorter”                    Close ┐
+ *              │ BEFORE [Claude · 10:47 v]   Show this  │ AFTER [Claude · 10:52 v]      ● Shown  │
  *              │ the passage, words taken out struck    │ the passage, new words underlined    │
  *              └────────────────────────────────────────┴──────────────────────────────────────┘
  *
@@ -19,27 +21,33 @@
  */
 import { TOKEN, diff } from '/lib/diff.js';
 import { stamp } from '/lib/mark.js';
+import { TOKENS } from '/lib/tokens.js';
 
 /** The card stands in the document, so its style goes into the document (DocView, extraStyle). */
 export const VERSION_STYLE = `
-.mg-cmp{container-type:inline-size;margin:12px 0 16px;border:1px solid var(--mg-accent);border-radius:5px;background:none;color:inherit;font-size:1em;clear:both;list-style:none;text-align:start;max-width:none;overflow:hidden}
+.mg-cmp{container-type:inline-size;margin:var(--mg-s4) 0 var(--mg-s6);border:1px solid var(--mg-rule);border-left:var(--mg-line) solid var(--mg-accent);border-radius:0 var(--mg-r8) var(--mg-r8) 0;background:none;color:inherit;font-size:1em;clear:both;list-style:none;text-align:start;max-width:none;overflow:hidden}
+:root[data-mg-hang] .mg-cmp{margin-left:calc(-1 * var(--mg-hang))}
 .mg-cmp-hide{display:none !important}
-.mg-cmp-bar,.mg-cmp-who{display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px;font:13px/1.35 system-ui,sans-serif;color:var(--mg-ink);background:var(--mg-bg)}
-.mg-cmp-bar{padding:6px 8px;border-bottom:1px solid var(--mg-rule)}
-.mg-cmp-t{flex:1 1 12ch;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mg-cmp-bar,.mg-cmp-who{display:flex;flex-wrap:wrap;align-items:center;gap:var(--mg-s1) var(--mg-s2);font:var(--mg-t-ui);color:var(--mg-ink)}
+.mg-cmp-bar{min-height:var(--mg-h-bar);padding:var(--mg-s1) var(--mg-s2);border-bottom:1px solid var(--mg-rule);background:var(--mg-bg)}
+.mg-cmp-t{flex:1 1 12ch;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:0 var(--mg-s1)}
 .mg-cmp-cols{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
 .mg-cmp-side{min-width:0}.mg-cmp-side+.mg-cmp-side{border-inline-start:1px solid var(--mg-rule)}
-.mg-cmp-who{padding:5px 10px;background:none}
-.mg-cmp-who>b{font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:var(--mg-accent)}
-.mg-cmp-text{padding:2px 12px 10px;overflow-x:auto}
+.mg-cmp-who{min-height:var(--mg-h-bar);padding:var(--mg-s2) var(--mg-s4) 0;background:none}
+.mg-cmp-who>b{font:var(--mg-t-cap);letter-spacing:.06em;text-transform:uppercase;color:var(--mg-dim)}
+.mg-cmp-who>:last-child{margin-left:auto}
+.mg-cmp-text{padding:var(--mg-s1) var(--mg-s4) var(--mg-s4);overflow-x:auto}
 .mg-cmp-text>*{max-width:none;margin-block:.3em}.mg-cmp-text>:is(ul,ol){padding-inline-start:1.4em}
-.mg-cmp .mg-btn,.mg-cmp select{box-sizing:border-box;min-height:26px;font:13px/1 system-ui,sans-serif}
-.mg-cmp select{max-width:24ch;color:var(--mg-ink);background:var(--mg-bg);border:1px solid var(--mg-rule);border-radius:4px;padding:2px 4px}
-.mg-cmp select:focus-visible{outline:2px solid var(--mg-accent);outline-offset:1px}
+.mg-cmp .mg-btn,.mg-cmp select{box-sizing:border-box;height:var(--mg-h-md);min-height:var(--mg-h-md);font:var(--mg-t-ui);line-height:1}
+.mg-cmp [data-k="prev"],.mg-cmp [data-k="next"]{width:var(--mg-h-md);padding:0;justify-content:center;font-size:var(--mg-s4)}
+.mg-cmp [data-k="prev"]{margin-right:calc(-1 * var(--mg-s1))}
+.mg-cmp [data-k="close"]{border-color:transparent}
+.mg-cmp select{height:var(--mg-h-sm);min-height:var(--mg-h-sm);max-width:24ch;color:var(--mg-ink);background:var(--mg-bg);border:1px solid var(--mg-rule);border-radius:var(--mg-r4);padding:0 var(--mg-s1)}
+.mg-cmp select:focus-visible{outline:var(--mg-focus) solid var(--mg-accent);outline-offset:1px}
 .mg-cmp .mg-btn:disabled{opacity:.4;cursor:default}
-.mg-cmp-now{font-size:12px;line-height:26px;color:var(--mg-ink)}
-.mg-del{text-decoration:line-through;text-decoration-thickness:1px;background:color-mix(in srgb,#d0342c 17%,transparent);border-radius:2px}
-.mg-ins{text-decoration:underline;text-decoration-thickness:2px;text-underline-offset:.18em;text-decoration-color:#2a8a4a;background:color-mix(in srgb,#2a8a4a 17%,transparent);border-radius:2px}
+.mg-cmp-now{font:var(--mg-t-strong);line-height:var(--mg-h-sm);color:var(--mg-ok)}
+.mg-del{text-decoration:line-through;text-decoration-thickness:1px;background:var(--mg-del);border-radius:var(--mg-s0_5)}
+.mg-ins{text-decoration:none;background:var(--mg-ins);border-radius:var(--mg-s0_5)}
 @media (max-width:600px){.mg-orig-btn{display:none}}
 @container (max-width:560px){.mg-cmp-cols{grid-template-columns:minmax(0,1fr)}.mg-cmp-side+.mg-cmp-side{border-inline-start:0;border-top:1px solid var(--mg-rule)}}
 `;
@@ -68,6 +76,8 @@ function paint(list, kept, cls) {
 	}
 	return count;
 }
+
+const GAP = TOKENS.space['6'], EDGE = TOKENS.space['1'];      // px: from the passage to a menu beside it; from a menu to the edge of the window
 
 export function initVersions(app) {
 	const view = () => app.view;
@@ -115,7 +125,7 @@ export function initVersions(app) {
 
 		const bar = el('div', 'mg-cmp-bar'), neighbours = V.after === V.before + 1, title = el('span', 'mg-cmp-t', neighbours ? `Change ${V.after} of ${all.length - 1}` : 'Two versions');
 		title.textContent += ` · ${sum}${neighbours && asked(pair[1]) ? ' · ' + asked(pair[1]) : ''}`; title.title = title.textContent; title.setAttribute('aria-live', 'polite');
-		bar.append(button('prev', '‹', 'The change before (Left)', () => step(-1), V.after <= 1 && neighbours), title, button('next', '›', 'The next change (Right)', () => step(1), V.after >= all.length - 1 && neighbours), button('close', 'Close', 'Back to the document (Esc)', () => { close(); app.focusDoc(); }));
+		bar.append(button('prev', '‹', 'The change before (Left)', () => step(-1), V.after <= 1 && neighbours), button('next', '›', 'The next change (Right)', () => step(1), V.after >= all.length - 1 && neighbours), title, button('close', 'Close', 'Back to the document (Esc)', () => { close(); app.focusDoc(); }));
 
 		const cols = el('div', 'mg-cmp-cols');
 		['before', 'after'].forEach((side, i) => {
@@ -123,7 +133,7 @@ export function initVersions(app) {
 			all.forEach((v, k) => { const o = el('option', '', who(v)); o.value = k; o.title = asked(v); pick.append(o); });
 			pick.value = V[side]; pick.dataset.k = side; pick.setAttribute('aria-label', side === 'before' ? 'Version on the left' : 'Version on the right');
 			pick.addEventListener('change', () => { V[side] = +pick.value; draw(); });
-			head.append(el('b', '', side), pick, pair[i].now ? el('span', 'mg-cmp-now', '✓ shown in the document') : button('use-' + side, 'Show this version', 'Make this the version the document shows', () => show(V.block, pair[i])));
+			head.append(el('b', '', side), pick, pair[i].now ? el('span', 'mg-cmp-now', '● Shown') : button('use-' + side, 'Show this', 'Make this the version the document shows', () => show(V.block, pair[i])));
 			box.append(head, texts[i]); cols.append(box);
 		});
 		card.append(bar, cols);
@@ -150,7 +160,8 @@ export function initVersions(app) {
 	 * menu() - what can be done with one passage.
 	 * @x, @y:  where, in the window.
 	 * @edit:   the edit under the pointer, if any.
-	 * @byKey:  opened with the menu key: the first line takes the keyboard.
+	 * @byKey:  opened with the menu key: the version shown now takes the keyboard (else the first line),
+	 *          so that Enter pressed at once changes nothing.
 	 */
 	function menu({ block, x, y, edit, byKey }) {
 		shut();
@@ -165,8 +176,9 @@ export function initVersions(app) {
 		};
 		const rule = () => m.append(document.createElement('hr'));
 		if (all.length > 1) {
-			item('Compare before and after', () => { open(block); app.focusDoc(); }, { key: 'v' });
+			const cap = document.createElement('span'); cap.className = 'cap'; cap.textContent = 'Versions'; cap.setAttribute('aria-hidden', 'true'); m.append(cap);
 			for (const v of all) item(who(v), () => { show(block, v); view().reveal(block); view().flashBlock(block); app.focusDoc(); }, { role: 'menuitemradio', on: v.now, more: asked(v) });
+			item('Compare before and after', () => { open(block); app.focusDoc(); }, { key: 'v' });
 			rule();
 		}
 		const prompt = text => { const a = document.getElementById('ask-input'); if (text && !a.value.trim()) a.value = text; a.focus(); a.setSelectionRange(a.value.length, a.value.length); a.dispatchEvent(new Event('input', { bubbles: true })); };
@@ -175,10 +187,18 @@ export function initVersions(app) {
 		item('Copy the text', () => { navigator.clipboard?.writeText(view().visibleText(block)); app.focusDoc(); });
 		if (edit) { rule(); item('Remove this edit', () => { app.removeEdit(edit); app.focusDoc(); }, { key: 'x' }); }
 		document.body.append(m); V.menu = m;
-		const r = m.getBoundingClientRect();
-		m.style.left = Math.max(4, Math.min(x, innerWidth - r.width - 4)) + 'px';
-		m.style.top = Math.max(4, y + r.height + 4 > innerHeight ? Math.max(4, y - r.height) : y) + 'px';
-		const first = m.querySelector('button'); if (byKey) first.focus(); else { m.tabIndex = -1; m.focus({ preventScroll: true }); }
+		// Beside the passage, in the margin to its right, when the margin has room: the menu then covers none of the text
+		// it acts on. Otherwise under the pointer, kept inside the window.
+		const r = m.getBoundingClientRect(), f = document.getElementById('doc').getBoundingClientRect(), p = view().rectOf(block);
+		const side = p && f.left + p.right + GAP, room = p && Math.min(innerWidth, f.right) - side - EDGE;
+		if (p && room >= r.width) {
+			m.style.left = side + 'px';
+			m.style.top = Math.max(EDGE, Math.min(f.top + Math.max(p.top, 0), innerHeight - r.height - EDGE)) + 'px';
+		} else {
+			m.style.left = Math.max(EDGE, Math.min(x, innerWidth - r.width - EDGE)) + 'px';
+			m.style.top = Math.max(EDGE, y + r.height + EDGE > innerHeight ? Math.max(EDGE, y - r.height) : y + EDGE) + 'px';
+		}
+		const first = m.querySelector('[aria-checked="true"]') || m.querySelector('button'); if (byKey) first.focus(); else { m.tabIndex = -1; m.focus({ preventScroll: true }); }
 	}
 	addEventListener('keydown', e => {
 		if (!V.menu) return;

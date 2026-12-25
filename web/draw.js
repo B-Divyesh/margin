@@ -10,13 +10,13 @@ import { trajectory, flightMs } from '/lib/scene.js';
 
 export const POINTER_STYLE = `
 #mg-layer{position:fixed;inset:0;pointer-events:none;z-index:30}
-#mg-pointer{position:absolute;left:0;top:0;width:22px;height:22px;margin:-3px 0 0 -3px;opacity:0;transition:opacity .25s;color:var(--mg-accent);filter:drop-shadow(0 2px 3px rgb(0 0 0 / .3))}
+#mg-pointer{position:absolute;left:0;top:0;width:var(--mg-h-sm);height:var(--mg-h-sm);margin:calc(-1 * var(--mg-s0_5)) 0 0 calc(-1 * var(--mg-s0_5));opacity:0;transition:opacity .24s;color:var(--mg-accent);filter:drop-shadow(0 var(--mg-s0_5) var(--mg-s1) var(--mg-shade))}
 #mg-pointer.on{opacity:1}
-#mg-spot{position:absolute;box-sizing:border-box;border:2px solid var(--mg-accent);border-radius:5px;opacity:0;transition:opacity .25s,left .2s,top .2s,width .2s,height .2s;box-shadow:0 0 0 4px color-mix(in srgb,var(--mg-accent) 18%,transparent)}
+#mg-spot{position:absolute;box-sizing:border-box;border:var(--mg-line) solid var(--mg-accent);border-radius:var(--mg-r6);opacity:0;transition:opacity .24s,left .2s,top .2s,width .2s,height .2s;box-shadow:0 0 0 var(--mg-s1) color-mix(in srgb,var(--mg-accent) 18%,transparent)}
 #mg-spot.on{opacity:1}
-#mg-callout{position:absolute;max-width:min(40ch,60vw);padding:8px 12px;background:var(--mg-bg);color:var(--mg-ink);border:1px solid var(--mg-rule);border-left:3px solid var(--mg-accent);border-radius:0 6px 6px 0;font-size:.95em;line-height:1.4;opacity:0;transition:opacity .25s,left .25s,top .25s;box-shadow:0 6px 20px rgb(0 0 0 / .22);pointer-events:auto}
+#mg-callout{position:absolute;max-width:min(40ch,60vw);padding:var(--mg-s2) var(--mg-s3);background:var(--mg-bg);color:var(--mg-ink);border:1px solid var(--mg-rule);border-left:var(--mg-line) solid var(--mg-accent);border-radius:0 var(--mg-r8) var(--mg-r8) 0;font-size:.95em;line-height:1.45;opacity:0;transition:opacity .24s,left .24s,top .24s;box-shadow:0 1px var(--mg-s0_5) var(--mg-shade),0 var(--mg-s2) var(--mg-s6) var(--mg-shade);pointer-events:auto}
 #mg-callout.on{opacity:1}
-#mg-callout .k{display:block;margin-top:5px;font-size:.78em;opacity:.7}
+#mg-callout .k{display:block;margin-top:var(--mg-s1);font:var(--mg-t-meta);color:var(--mg-dim)}
 @media (prefers-reduced-motion:reduce){#mg-pointer,#mg-spot,#mg-callout{transition:none}}
 `;
 

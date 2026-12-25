@@ -19,14 +19,14 @@ it does, how it is built, how to run it, and what was measured.
 ## Map
 
       ┌──────────────────────── browser window (--app) ────────────────────────┐
-      │ bar: Margin  title  kind  Edits [Show all|Hide last N unit|Hide all]    │
-      │                                      Audio  Eyes  Settings  Workspace  │
+      │ bar: ▌= title  kind  [Show all|Hide last N unit|Hide all]  N edits      │
+      │                                   Audio  Eyes  Settings │ Workspace    │
       │ ┌───────────── document (iframe, scripts off) ──────────┐ ┌─ side ────┐ │
       │ │ original text                                         │ │ code      │ │
       │ │ ▌note written by Claude, second colour                │ │ terminal  │ │
       │ │ original text   ◀ pointer + caption                   │ │ machine   │ │
       │ └────────────────────────────────────────────────────────┘ └───────────┘ │
-      │ ask line: [passage in focus]  type, or hold Space and talk  Deeper  Ask │
+      │ ask line: [passage in focus]  Ask about this passage   / Deeper  Ask    │
       └───────────────┬──────────────────────────────────────────────────────────┘
                       │ HTTP + server-sent events, 127.0.0.1 only, token cookie
       ┌───────────────┴───────────────┐
@@ -357,42 +357,65 @@ The document is never modified on disk. Edits are stored in
 
 ### 2.1 The bar
 
-The bar is one row at every window width from 600 px up. Nothing in it wraps and nothing is
-cut off; what gives way is decided by what fits.
+The bar is one row, 40 px high, at every window width from 600 px up. Nothing in it wraps and
+nothing is cut off; what gives way is decided by what fits. Every control in it is 28 px high
+with a 6 px radius and no outline at rest; groups stand 12 px apart, controls in a group 4 px.
 
-    Margin  title  [kind]   EDITS [Show all][Hide last 30 min][Hide all] 3 edits     Audio Eyes Settings Workspace
-    Margin  title  [kind]   [Edits: shown 3]                                         Audio Eyes Settings Workspace
-    Margin  titl…  [Edits: 2 of 3]                                                   Audio Eyes Settings Workspace
+    ▌= title  [kind]   [Show all|Hide last 30 min|Hide all] 3 edits     Audio  Eyes  ⚙ │ Workspace
+    ▌= title  [kind]   [Edits: shown 3]                                 Audio  Eyes  ⚙ │ Workspace
+    ▌= titl…  [Edits: 2 of 3]                                           Audio  Eyes  ⚙ │ Workspace
 
-| Window width | Edits control | Kind chip |
-|--------------|---------------|-----------|
-| 1100 px or more, and it fits | three positions in the bar (section 3) | shown |
-| narrower | one button that opens the same three positions below it | shown while it fits |
-| under 760 px | the button, with a shorter face | not shown |
+`▌=` is the mark (section 8.1). **Audio**, **Eyes** and **Workspace** carry a 16 px icon before
+the word; **Settings** is the icon alone, named by its tooltip. A 1 px rule stands before
+**Workspace**, which opens the second pane and is always last.
+
+| Window width | Edits control | Kind chip | Icons |
+|--------------|---------------|-----------|-------|
+| 1100 px or more, and it fits | three positions in the bar (section 3) | shown | shown |
+| narrower | one button that opens the same three positions below it | shown while it fits | words only once the bar is short of room |
+| under 760 px | the button, with a shorter face | not shown | words only |
 
 The title is cut with "…" before any control is; its tooltip is the path. **Calibrate** is in
-the bar only while eye tracking is on. With no document open the bar holds **Margin** and
-**Settings** only. The tooltip of every control ends with its key in parentheses.
+the bar only while eye tracking is on. With no document open the bar holds the mark with the
+word **Margin**, and **Settings**. The tooltip of every control ends with its key in parentheses.
 
-A pressed toggle is ink on a neutral ground. The accent colour is kept for what Claude wrote,
-the focus marker, the keyboard focus ring and **Ask**. The shell takes the light or the dark
-scheme from the brightness of the document's own background, so a white page is not framed in
-black. The window title is "<document> · Margin".
+A pressed toggle is ink on the neutral pressed ground, with a hairline inside its edge; its
+weight does not change, so nothing beside it moves. The accent colour is kept for what Claude
+wrote, the focus marker, the keyboard focus ring and **Ask**. The shell takes the light or the
+dark scheme from the brightness of the document's own background, so a white page is not
+framed in black. The window title is "<document> · Margin".
+
+A dialog taller than the window scrolls inside itself; its actions (**Done**, **Cancel**) stay
+at its foot on the chrome ground. A control reached by Tab is scrolled clear of them with its
+focus ring whole (WCAG 2.2, 2.4.11 Focus Not Obscured): the dialog's bottom scroll padding is
+the footer's height plus the ring, 32 + 2 × 16 + 1 + 4 = 69 px. Program output of
+`node scripts/dlgfocus.mjs` in a quarter tile (944x504), the settings dialog, focus ring
+included; light and dark give the same numbers:
+
+    control       without the padding            with it
+                  top–bottom  scrolled           top–bottom  scrolled   footer top 422
+    set-capture   405–445         0   under      382–422        23
+    rec-start     460–492        13   under      203–235       270
+    rec-video     240–264       277              247–271       270
+
+At 1280x800 the dialog scrolls by 15 px and no stop is under the footer either way.
 
 Program output of `node scripts/shots.mjs` at the four tile sizes of a 1920x1080 screen
-(1900x1020, 944x1020, 944x504, 624x1020), 73 pictures: the bar is 34 px high in every picture,
-no page scrolls sideways, no control is cut off. Program output of `node scripts/contrast.mjs`,
-28 pairs of colours in two schemes: lowest contrast of text 5.43:1 (floor 4.5), of a control's
-outline 3.43:1 (floor 3).
+(1900x1020, 944x1020, 944x504, 624x1020), 85 pictures: the bar is 40 px high in every
+picture, no page scrolls sideways, no control is cut off. Program output of
+`node scripts/contrast.mjs`, the 24 pairs of `design/tokens.json` in both schemes (48 checks): lowest
+contrast of text 5.64:1 (floor 4.5), of a control's outline or a mark 3.10:1 (floor 3).
 
 ### 2.2 The ask line
 
-The ask line is a row under the document, as wide as the document, separated by a rule. It
-does not cover the text. It holds the passage in focus (quoted, not shown under 420 px of
-width), the chips for what goes with the question (section 7.6), the ask box, **Deeper** and
-**Ask**; while Claude answers, **Ask** is **Stop**. Status and errors appear in the same row.
-The row never wraps. Where it is short, the quoted passage is shortened first, then the chips;
-the ask box keeps room for 12 characters.
+The ask line is a row under the document, separated by a rule. It does not cover the text. Its
+box is 36 px high, at most 960 px wide and centred, on the raised ground with an 8 px radius;
+the edge turns to the accent while the box has the keyboard. It holds the passage in focus
+(quoted, not shown under 420 px of width), the chips for what goes with the question (section
+7.6), the ask box, the key cap `/` while the box does not have the keyboard, **Deeper** and
+**Ask**; while Claude answers, **Ask** is **Stop**. Status and errors appear in the same row. The
+row never wraps. Where it is short, the quoted passage is shortened first, then the chips; the
+ask box keeps room for 12 characters.
 
 `Enter` asks and returns the keys to the document. `Up` in the empty box recalls earlier
 questions. `Esc` in the box leaves the box and nothing else; the next `Esc` stops the pointer,
@@ -575,6 +598,25 @@ The key table of the interface calls three functions.
 
 ### 2.9 Colours
 
+**Key points**
+
+- Every colour is a token of `design/tokens.json`, with a light and a dark value (section 8.1).
+- The dark scheme is chosen, not inverted: near-black grounds, an accent lightened for dark.
+- Claude's palette in the document is taken from the same tokens, by the page's brightness.
+
+The shell's colours, light and dark (program output of `node scripts/tokens.mjs`, abridged):
+
+| Token | Light | Dark | Used for |
+|-------|-------|------|----------|
+| `canvas` | #fdfdfb | #111113 | window ground, start screen |
+| `chrome` | #f6f6f3 | #171719 | bar, ask line, pane headers |
+| `raised` | #ffffff | #202023 | menus, palette, dialogs, the ask box |
+| `rule` | #dfdeda | #2d2d31 | 1 px rules and edges |
+| `ink` | #1e1d1a | #e7e6e3 | text |
+| `ink2` | #5c5b56 | #b6b4b0 | secondary text, placeholders |
+| `accent` | #733ab9 | #c3a5f9 | Claude's marks, focus ring, **Ask** |
+| `note` | #f7f4fe | #201b2a | ground of Claude's boxes |
+
 Claude's palette is chosen from the page as it is painted, not from the colour scheme the page
 declares: a page that is dark by its own style sheet declares nothing.
 
@@ -615,29 +657,31 @@ Program output of `node scripts/contrast-edits.mjs` (text needs 4.5, a rule or a
     #111111  test/fixtures/dark.html             0.0056  dark
 
     #111111: c = 17/255 = 0.0667; linear = ((c + 0.055)/1.055)^2.4 = 0.00561; L = (0.2126 + 0.7152 + 0.0722) x 0.00561 = 0.0056
-    #4f1f80 on #f7f1fc: L = 0.0420 and 0.8971; ratio = (0.8971 + 0.05)/(0.0420 + 0.05) = 10.29
+    #1e1d1a on #f7f4fe: L = 0.0123 and 0.9163; ratio = (0.9163 + 0.05)/(0.0123 + 0.05) = 15.51
 
     tone   pair                                        colours               ratio  needs
-    light  text of a note, a rewrite, an open gloss    #4f1f80 on #f7f1fc    10.29  4.5
-    light  label "Claude · 10:47"                      #6d28a8 on #f7f1fc     7.52  4.5
-    light  code inside a note                          #4f1f80 on #efe4f8     9.31  4.5
-    light  "original", pressed                         #f7f1fc on #6d28a8     7.52  4.5
-    light  labels inside an explainer (80 %)           #4f1f80 on #f7f1fc     6.09  4.5
-    light  step counter of an explainer (75 %)         #4f1f80 on #f7f1fc     5.31  4.5
-    light  hint under a pointer caption (70 %)         #4f1f80 on #f7f1fc     4.64  4.5
-    light  rule, underline, tick on the page           #6d28a8 on #ffffff     8.34  3
-    light  rule against Claude's ground                #6d28a8 on #f7f1fc     7.52  3
-    light  marker of the passage in focus (90 %)       #5f6b7a on #ffffff     4.37  3
-    dark   text of a note, a rewrite, an open gloss    #dcc6fb on #261c36    10.38  4.5
-    dark   label "Claude · 10:47"                      #c9a0f7 on #261c36     7.57  4.5
-    dark   code inside a note                          #dcc6fb on #1b1326    11.57  4.5
-    dark   "original", pressed                         #261c36 on #c9a0f7     7.57  4.5
-    dark   labels inside an explainer (80 %)           #dcc6fb on #261c36     7.13  4.5
-    dark   step counter of an explainer (75 %)         #dcc6fb on #261c36     6.44  4.5
-    dark   hint under a pointer caption (70 %)         #dcc6fb on #261c36     5.79  4.5
-    dark   rule, underline, tick on the page           #c9a0f7 on #121212     8.79  3
-    dark   rule against Claude's ground                #c9a0f7 on #261c36     7.57  3
-    dark   marker of the passage in focus (90 %)       #9aa7b5 on #121212     6.39  3
+    light  text of a note and a rewrite                #1e1d1a on #f7f4fe    15.51  4.5
+    light  meaning in an open gloss                    #5b3291 on #f7f4fe     8.37  4.5
+    light  label "Claude · 10:47"                      #733ab9 on #f7f4fe     6.37  4.5
+    light  code inside a note                          #1e1d1a on #efe9fa    14.21  4.5
+    light  "original", pressed                         #f7f4fe on #733ab9     6.37  4.5
+    light  labels inside an explainer (80 %)           #1e1d1a on #f7f4fe     8.38  4.5
+    light  step counter of an explainer (75 %)         #1e1d1a on #f7f4fe     7.07  4.5
+    light  muted: ×, BEFORE / AFTER, a caption's keys  #5c5b56 on #f7f4fe     6.26  4.5
+    light  rule, underline, tick on the page           #733ab9 on #ffffff     6.92  3
+    light  rule against Claude's ground                #733ab9 on #f7f4fe     6.37  3
+    light  marker of the passage in focus (90 %)       #82807b on #ffffff     3.33  3
+    dark   text of a note and a rewrite                #e7e6e3 on #201b2a    13.44  4.5
+    dark   meaning in an open gloss                    #d5c2fb on #201b2a    10.34  4.5
+    dark   label "Claude · 10:47"                      #c3a5f9 on #201b2a     8.05  4.5
+    dark   code inside a note                          #e7e6e3 on #191520    14.39  4.5
+    dark   "original", pressed                         #201b2a on #c3a5f9     8.05  4.5
+    dark   labels inside an explainer (80 %)           #e7e6e3 on #201b2a     9.01  4.5
+    dark   step counter of an explainer (75 %)         #e7e6e3 on #201b2a     8.07  4.5
+    dark   muted: ×, BEFORE / AFTER, a caption's keys  #b6b4b0 on #201b2a     8.11  4.5
+    dark   rule, underline, tick on the page           #c3a5f9 on #121212     8.98  3
+    dark   rule against Claude's ground                #c3a5f9 on #201b2a     8.05  3
+    dark   marker of the passage in focus (90 %)       #81807c on #121212     4.06  3
 
 `test/e2e/edits.test.js` measures the same in a browser: on a white page, on a page that is dark
 by its own style sheet and on a page with no colours in the dark scheme, the contrast of every
@@ -654,36 +698,40 @@ the colour of its text: light text means a dark page.
 - A right click on a block lists its versions; a click on one shows it in the document.
 - `compare` renders two versions of the block side by side and marks the words that differ.
 
-    right click on a block
-    ┌─────────────────────────────────────────┐
-    │   Compare before and after            v │
-    │ ○ Author's text                         │
-    │ ○ Claude · 10:47  "make it simpler"     │
-    │ ● Claude · 10:52  "and shorter"         │   ● the version the document shows
-    │ ─────────────────────────────────────── │
-    │   Ask about this                      / │
-    │   Ask for another version               │
-    │   Copy the text                         │
-    │ ─────────────────────────────────────── │
-    │   Remove this edit                    x │
-    └─────────────────────────────────────────┘
+    right click on a block: the menu opens beside the block, in the margin, where there is room
+    ┌──────────────────────────────────────────┐
+    │ VERSIONS                                 │
+    │  ○ Author's text                         │
+    │  ○ Claude · 10:47  "make it simpler"     │
+    │  ● Claude · 10:52  "and shorter"         │   ● the version the document shows
+    │   Compare before and after             v │
+    │ ──────────────────────────────────────── │
+    │   Ask about this                       / │
+    │   Ask for another version                │
+    │   Copy the text                          │
+    │ ──────────────────────────────────────── │
+    │   Remove this edit                     x │
+    └──────────────────────────────────────────┘
 
-The menu key opens the same menu on the block that holds the keyboard. A selection, a link, a
-picture and a field keep the browser's menu; so does any place with `Shift` held.
+The menu is 288 px wide with 28 px rows. It stands 24 px right of the block when the margin
+holds it, else under the pointer. The menu key opens the same menu on the block that holds the
+keyboard, with the version the document shows under the keyboard, so that `Enter` pressed at
+once changes nothing; `Home` goes to the author's text. A selection, a link, a picture and a
+field keep the browser's menu; so does any place with `Shift` held.
 
-The comparison stands in the place of the block:
+The comparison stands in the place of the block, as a card with a 2 px accent rule:
 
-    ┌ ‹  Change 2 of 2 · 3 out, 1 in · "and shorter"                 ›  [Close] ┐
-    │ BEFORE [Claude · 10:47 v] [Show this version] │ AFTER [Claude · 10:52 v]  │
-    │ the block, the words taken out struck         │ the block, the new words  │
-    │ through on a red ground                       │ underlined on a green one │
-    └───────────────────────────────────────────────┴───────────────────────────┘
+    ┌ ‹ ›  Change 2 of 2 · 3 out, 1 in · "and shorter"                         Close ┐
+    │ BEFORE [Claude · 10:47 v]   Show this │ AFTER [Claude · 10:52 v]     ● Shown │
+    │ the block, the words taken out struck │ the block, the new words on a green  │
+    │ through on a red ground               │ ground                               │
+    └───────────────────────────────────────┴──────────────────────────────────────┘
 
 | Control | Effect |
 |---------|--------|
 | `‹` `›`, `Left` `Right` | The change before, the next change: each version against the one before it. |
 | The two lists | Put any version on either side. |
-| `Show this version` | Make that version the one the document shows. |
+| `Show this` | Make that version the one the document shows; the side that shows says **● Shown**. |
 | `Close`, `Esc`, `v` | Back to the document. |
 
 Both sides use the document's own style, so a table is compared as a table and a formula as a
@@ -1733,7 +1781,7 @@ its code.
 | Tab | What it is |
 |-----|------------|
 | Code | A text area over a syntax-coloured layer (`web/lib/hl.js`, 48 lines). `Ctrl+S` saves; `Tab` and `Shift+Tab` indent as the file does; `Enter` keeps the indentation. **Open in editor** runs the `editor` command, e.g. `alacritty -e nvim +{line} {file}`. |
-| Terminal | `$SHELL` on a pseudo-terminal in the project (or scratch) directory. The terminal library is loaded on first use. Commands appear as chips: those the project declares (`Cargo.toml`, `package.json` scripts, `Makefile` targets, `go.mod`, pytest), those from the map, and the one that runs the scratch file. A chip shows the command itself, cut at 28 characters; the tooltip has all of it. |
+| Terminal | `$SHELL` on a pseudo-terminal in the project (or scratch) directory. The terminal library is loaded on first use. Commands appear as chips: those the project declares (`Cargo.toml`, `package.json` scripts, `Makefile` targets, `go.mod`, pytest), those from the map, and the one that runs the scratch file. A chip shows the command itself, cut at 28 characters; the tooltip has all of it. The terminal is set in Margin Mono at the editor's size (13 px) and waits for the face before it measures its cells. Its ground, text, cursor and selection are the tokens of the scheme the shell shows (canvas, ink, the accent at 25 %), and change with it; red, green, yellow, blue and magenta are the tokens `bad`, `ok`, `warn`, `syn-fn` and `accent`, and any colour a program asks for is made dark or light enough for 4.5:1 on the ground. |
 | Machine | Processor and memory load, and each GPU that reports load (`nvidia-smi`, AMD sysfs). With no such GPU, the host aliases of `~/.ssh/config` are offered as `ssh <host>` chips. Below: what the document was taken for (the popover of 7.1), and each plugin with its state. |
 
 Note: a chip, and a command Claude suggests in a note, is typed onto the prompt. It is never
@@ -2546,19 +2594,152 @@ counts at those models' prices; a larger model may think longer, which was not m
   | `screen.w`, `screen.h` | size of that monitor in logical pixels: its mode divided by its scale (3840 / 2 = 1920); exchanged when the monitor is turned by a quarter |
   | `screen.mmW`, `screen.mmH` | size of that monitor in millimetres as the monitor states it; `null` when it states none |
 
+### 8.1 Visual design
+
+**Key points**
+
+- One file, `design/tokens.json`, holds every measure and colour; `scripts/tokens.mjs` writes
+  `web/tokens.css`, `web/lib/tokens.js` and `src/page.css` (the style sheet of a Markdown or
+  text page) from it, and a unit test fails when they differ.
+- Three faces, bundled and subset: Margin Sans (IBM Plex Sans), Margin Mono (JetBrains Mono),
+  Margin Serif (Source Serif 4). An HTML document keeps its own faces.
+- The mark is drawn on whole pixels at 16, 22, 24 and 32 px; `design/logo.py` draws it.
+
+| Token group | Values |
+|-------------|--------|
+| `space` | 2, 4, 8, 12, 16, 24, 32, 48, 64 px |
+| `size` (heights) | 20 key cap, 24 chip, 28 control, 32 dialog button, 36 input box, 40 bar, 44 row, 48 ask line |
+| `radius` | 4, 6, 8, 12 px |
+| `type` | 11/16 caps, 12/16 meta, 13/20 interface, 14/20 labels in an explainer's picture, 15/24 input, 16/24 title, 32/40 display; mono 11/16 keys, 13/20 code, 13/18 editor and terminal; serif 17/28 body |
+| `measure` | 34em line length for Markdown documents; 40em for the reading text of the eye-tracking test; plain text keeps 100 columns |
+| `motion` | 120, 160, 240 ms, `cubic-bezier(.2,0,0,1)` |
+
+The interface's style sheets write no length of their own: program output of
+`node scripts/pxcount.mjs`, lengths in px that do not come from a token, before (commit
+85afe49) and after:
+
+    file                  before  after
+    web/app.css              409      0
+    web/doc.js                67      0
+    web/versions.js           25      0
+    web/draw.js               17      0
+    web/scene.js              14      0
+    web/gaze/screen.js        17      0
+    web/gaze/recui.js         43      0
+    total                    592      0
+    font sizes written as px  22      9
+
+The "after" column counts no stray length in any of the seven files; the 9 font sizes are those
+the tokens themselves write. The labels of an explainer's picture are set at `type.figure`
+(14/20) and the picture is at most `width.figure` (760 px) wide. The recording guide of the eye
+tracker (`gaze/recui.js`) sets its reading text in the body type (Margin Serif 17/28) at 40em,
+where it had the interface face at 720 px. The places a word is clicked are read from the page
+when it is clicked, so the guide's layout is not part of the recording format.
+`test/unit/tokens.test.js` keeps all seven files at zero.
+
+Faces. `design/fonts.py` takes the variable fonts, fixes the optical size at 17 and the width at
+100, keeps weights 400 to 700 and the characters of Latin-1, Latin Extended-A, Greek, general
+punctuation, super- and subscripts, arrows, mathematical operators, box drawing and geometric
+shapes, and writes woff2. A subset is a Modified Version under the SIL Open Font License 1.1, and the
+Reserved Font Names "Source" and "Plex" may not name it, so the faces are called Margin Serif,
+Margin Sans and Margin Mono. The named instances of a variable face are renamed too
+("MarginSans-SemiBold"); `fonts.py` stops if any name record outside the notices (copyright,
+trademark, maker, designer, description, addresses, licence) still names the upstream family.
+The licence and the copyright lines are in `web/fonts/OFL.txt`.
+
+Program output of `design/fonts.py` (fontTools 4.69.1):
+
+    file                        bytes
+    margin-serif.woff2          71616   Source Serif 4 4.004, roman
+    margin-serif-italic.woff2   69780   Source Serif 4 4.004, italic
+    margin-sans.woff2           67088   IBM Plex Sans 3.201
+    margin-mono.woff2           27140   JetBrains Mono 2.211, without its ligatures
+    total                      235624
+
+The faces are served from `/fonts/`; the woff2 files are stored as they are, since they are
+already compressed. Margin Mono leaves out the `calt` feature, where JetBrains Mono keeps its
+programming ligatures: code reads as typed (`!=`, `->`, `=>` stay two characters) in the
+document, in Claude's notes and in the editor alike, and the face is 723 glyphs instead of 862.
+
+A Markdown or text page asks for the faces it uses in its head (`<link rel="preload">`, in
+`src/store.rs` page()), so they arrive while the page is parsed and the first layout is set in
+them. Without the preloads the page was laid out twice: once in the fallback faces, once more
+when the faces came, and the reader's place waited for the second (`DocView.load()`). Program
+output of `node scripts/opentime.mjs 4 MAIN BEFORE NOW`: the address to "ready", median of 4
+runs after one warm-up, and the part spent waiting for the faces:
+
+    file                  85afe49   without preloads   with preloads   of it waiting for faces
+    generated, 1.10 MB     993 ms        1775 ms           1013 ms              62 ms
+    README.md, 205 kB      469 ms         666 ms            511 ms              16 ms
+    prd.md, 0.6 kB         398 ms         389 ms            364 ms               2 ms
+
+85afe49 is the commit before the bundled faces; "without preloads" is a build of 67dcea0, which
+has the faces and no preloads. Long words and addresses break at the edge of the column instead of running
+sideways (`overflow-wrap: anywhere` on paragraphs, list items and headings).
+
+The page sheet writes its line heights without a unit (`17px/1.6471`, which is 28 px), so an
+element set smaller in the text gets a line box of its own size. The label of an edit relies on
+this (section 2.7): it is set at .72em and floats at the start of the first line. With
+`17px/28px` the label inherited the 28 px and stood 30 px tall; the second line of a rewrite then
+began under the label's right edge. Program output of the test that checks it
+(`test/e2e/edits.test.js`, prd.md at 1280 x 800), on the sheet with px line heights:
+
+    AssertionError: prd.md (Markdown): the label is 30 px tall in a 28 px line
+
+A plain text or source file stays in Margin Mono at 100 columns, not in the serif at 34em.
+Margin keeps the author's line breaks in such a file (`white-space: pre-wrap`), and a 34em line
+of Margin Serif at 17 px holds 75.7 characters of prose on average (program output of a
+measurement over this README's paragraphs, 17,930 characters), so a file wrapped at 80 columns
+would break every line longer than about 76 characters once more. `measure.narrow` (30em) is
+not used yet.
+
+Mark. Two lines of the author's text in paper colour, and between them a longer line in the
+accent hung from a short rule in the left margin: Claude's note in a document.
+
+| File | Use |
+|------|-----|
+| `design/logo/mark-small.svg` | 16 px and the favicon: square line ends, every edge on a whole pixel |
+| `design/logo/mark-22.svg`, `mark-24.svg`, `mark-32.svg` | 22 and 24 px on grids of their own (one unit a pixel, 3-pixel strokes); 32 px |
+| `design/logo/mark.svg` | 48 px and up, `share/margin.svg`: round line ends |
+| `design/logo/mark-mono.svg` | one colour (`currentColor`), no tile: the bar |
+| `design/logo/lockup.svg`, `lockup-dark.svg` | mark and the word "margin" as outlines |
+| `share/icons/hicolor/<n>x<n>/apps/margin.png` | n = 16, 22, 24, 32, 48, 64, 128, 256, 512; installed by `scripts/install.sh` |
+| `web/icon.svg` | the window's icon (favicon) |
+
+The tile has an edge of white at 16 % inside it, one pixel wide up to 32 px, so that it stands
+out on a dark panel and on the dark start screen; on a light ground it is a faint rim. Program
+output of `python3 design/iconcheck.py`: opaque pixels whose colour is a blend of two of the
+mark's colours, that is an edge between pixels. The blends at 16 to 32 px are the inside of the
+rounded corners.
+
+     16 px   12 of  236 opaque pixels are blends ( 5.1 %)
+     22 px   16 of  452 opaque pixels are blends ( 3.5 %)
+     24 px   16 of  536 opaque pixels are blends ( 3.0 %)
+     32 px   28 of  968 opaque pixels are blends ( 2.9 %)
+     48 px  212 of 2156 opaque pixels are blends ( 9.8 %)
+
+The same check of the icons before (commit 67dcea0), which had no edge and drew 22 and 24 px from
+the 64-unit grid: 0, 104, 90, 0 and 80 blends at 16, 22, 24, 32 and 48 px. The edge costs the
+blends of its rounded inner corners; 22 and 24 px lost 88 and 74.
+
+The companion overlay of the Nudge work (pointer, caption cards, drawn strokes, confirm pill,
+listening indicator) is specified in `design/companion.md`, with the same tokens.
+
 ## 9. Measurements
 
 All numbers are from one laptop (Intel i7-8550U, 8 GB, Linux). `scripts/measure.sh` prints 9.1.
 
 ### 9.1 Size and start-up (program output)
 
-    binary size:        2285560 bytes
-    web UI embedded:    942109 bytes of source, gzip-compressed inside the binary
-    process start:      2.11 ms (median of 20 runs of --version)
-    server listening:   8.00 ms after exec (median of 5)
-    server idle memory: 6108 kB resident, 4 threads
+    binary size:        2440872 bytes
+    web UI embedded:    1213458 bytes of source; text gzip-compressed inside the binary, fonts as they are
+    process start:      2.23 ms (median of 20 runs of --version)
+    server listening:   2.53 ms after exec (median of 5)
+    server idle memory: 5764 kB resident, 4 threads
 
-The time to listening varied between 2.4 and 8.8 ms over four runs of the script on this day.
+The time to listening varied between 2.4 and 8.8 ms over four runs of the script on an earlier
+day. The three bundled faces (section 8.1) add 235,624 bytes: the same build of the commit before
+them (85afe49) is 2,191,576 bytes, so the binary grew by 249,296 bytes, 11.4 %.
 
 The `margin FILE` command returns in 18 ms when it has to start the server first (median of
 10 runs, 13 to 36 ms) and in 6 ms when a server runs (4 to 19 ms): program output of
@@ -2700,25 +2881,25 @@ model for a prompt of the same kind (the script's header gives the two measureme
                                           #   document triage, index, links, credential hiding, typed paths, editor
                                           #   excerpt, plugin commands, prompts, coach filter and ceilings, window
                                           #   class, browser arguments, profile, recording storage
-    node --test test/unit/                # 116 tests: time filter, word differences, placement, scenes, marks, contrast, fuzzy match,
+    node --test test/unit/                # 123 tests: design tokens, time filter, word differences, placement, scenes, marks, contrast, fuzzy match,
                                           #   highlighter, coach policy, gaze (simulator, model, learning, scroll
                                           #   rules, recording and evaluator), focus vote
-    node --test --test-concurrency=1 test/e2e/     # 196 browser, launcher and protocol tests
+    node --test --test-concurrency=1 test/e2e/     # 197 browser, launcher and protocol tests
     MARGIN_E2E_LIVE=1 node --test test/e2e/live.test.js    # 4 tests against the real services
 
 | File | Tests | Subject |
 |------|-------|---------|
 | `test/e2e/core.test.js` | 13 | open, ask, the six kinds of edit, hiding by time, security headers |
-| `test/e2e/edits.test.js` | 21 | marks and labels, gloss as a button, original of a rewrite, notes on a rewritten list item, remove and undo, an edit still being written, ticks, next edit, a folded part of the page, palette and contrast on three pages, pages with a gradient or colours in oklch, reduced motion |
+| `test/e2e/edits.test.js` | 22 | marks and labels (a rewrite's label on one line in Markdown and plain text), gloss as a button, original of a rewrite, notes on a rewritten list item, remove and undo, an edit still being written, ticks, next edit, a folded part of the page, palette and contrast on three pages, pages with a gradient or colours in oklch, reduced motion |
 | `test/e2e/versions.test.js` | 6 | the menu of a passage by mouse and key, every version listed and shown, before and after with the changed words, a table, a narrow window, versions that come and go |
 | `test/e2e/voice.test.js` | 8 | audio on and off, hold Space to talk |
 | `test/e2e/draw.test.js` | 5 | pointer, caption placement, animated scenes |
-| `test/e2e/work.test.js` | 30 | triage, code links, moved code, drafts, undo, files changed on disk, what Claude is told, pane widths 409 and 280 px, keys, terminal, failed command, ask-line chips, machine, plugins and their commands, flow card, correcting kind and project, pane memory, lesson |
+| `test/e2e/work.test.js` | 30 | triage, code links, moved code, drafts, undo, files changed on disk, what Claude is told, pane widths 409 and 280 px, keys, terminal (its face and colours), failed command, ask-line chips, machine, plugins and their commands, flow card, correcting kind and project, pane memory, lesson |
 | `test/e2e/gaze.test.js` | 20 | three-step calibration, gaze focus, tile change, clicks, unsure state and top-up, scrolling, leaning while reading, typing and the question line, looking up with a compressed estimate, window resize, triple blink, the test recording and its evaluator, old stored calibration, camera path, the face model's smoothing |
 | `test/e2e/coach.test.js` | 20 | the page side of 7.10 with real clicks and keys: a lesson opens with its code; `open`, `propose` with Keep and Discard byte for byte, a proposal cut by Stop, a new file; Hint and its three buttons; `goto` while typing; walk keys; no request while typing, one after a pause, a reply after renewed typing dropped; budgets, back-off and away on the coach's clock; a failed command; Quiet, off, off in config.json; `<none/>`; the document follows the code; a coach note; the log in the Machine tab; the strip at 944 x 504. One more test calls the real service and is skipped unless `MARGIN_E2E_LIVE=1`; it has not been run. |
 | `test/unit/coach.test.js` | 20 | the policy against a scripted clock (the 34 checks of the design research and a count of them), attention, places, line difference, proposals |
 | `test/e2e/coachapi.test.js` | 21 | no browser: workspace tags, the path check, coach turns, ceilings, stopping, settings files, the log, the passage lookup, `--setting-sources`. Two more tests in the file call the real service and are skipped unless `MARGIN_E2E_LIVE=1`; they have not been run. |
-| `test/e2e/ux.test.js` | 30 | the bar at tile sizes, ask line, keys and the `?` sheet, line editing, palettes, start screen, typed paths and refusals, Workspace placement, reading position, colour scheme |
+| `test/e2e/ux.test.js` | 30 | the bar at tile sizes, ask line, keys and the `?` sheet, line editing, palettes, settings (at 944 x 504 its buttons stay in view and every Tab stop, both ways, is clear of them), start screen, typed paths and refusals, Workspace placement, reading position, colour scheme |
 | `test/e2e/launch.test.js` | 15 | the `margin` command: own profile and arguments, already open, several files, the page limit, shared profile, a server of an earlier version, an update under a running server, status, stop; the install script in a home of its own |
 | `test/e2e/shell.test.js` | 7 | camera and microphone allowed in advance for one address, lifetime of the server, web links, one window of another program |
 
@@ -2734,8 +2915,12 @@ the stand-in was started with and was sent; the examples of 7.8 and 7.9 are its 
 
 | Script | Prints |
 |--------|--------|
-| `node scripts/shots.mjs DIR [WxH ...]` | A picture of every state at each window size; per picture the bar height, the placement of the Workspace, and in capitals anything cut off or scrolling sideways. `SHOTS_DARK=1` for the dark scheme. |
+| `node scripts/shots.mjs DIR [WxH ...]` | A picture of every state at each window size; per picture the bar height, the placement of the Workspace, and in capitals anything cut off or scrolling sideways. `SHOTS_DARK=1` for the dark scheme; the reading, palette, keys and settings states then open a Markdown page (`lesson.md`), since a white HTML page sets the shell light. |
 | `node scripts/contrast.mjs` | The contrast ratio of every pair of colours the shell uses, in both schemes. |
+| `node scripts/opentime.mjs [RUNS] [BINARY ...]` | The time from the address to "ready" for three Markdown files, and the part spent waiting for the faces (section 8.1). |
+| `node scripts/dlgfocus.mjs [--unpadded] [DIR]` | Each Tab stop of the settings dialog at 944x504 and 1280x800, light and dark, against the top of its footer (section 2.1). |
+| `node scripts/pxcount.mjs [-v]` | Lengths in px in the style sheets that do not come from a token (section 8.1). |
+| `python3 design/iconcheck.py` | The blended pixels of the small icons (section 8.1). |
 | `node scripts/keys.mjs` | The key table of section 2.3. |
 | `node scripts/coach.mjs` | The coach's numbers and places: the two program-output tables of section 7.10. |
 

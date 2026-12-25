@@ -12,6 +12,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { startServer, startBrowser, Reader, FIXTURES, ROOT, sleep } from './harness.js';
+import { TOKENS } from '../../web/lib/tokens.js';
 
 let server, browser, r, proj, dir, onceFile, stateFile;
 const P = 'p[data-mg], li[data-mg]';
@@ -434,6 +435,24 @@ test('the terminal runs in the project; a chip shows the command itself; command
 	assert.match(chips[1].title, /^python -m pytest -q tests\/test_checkout_address_validation\.py\none test file\./);
 	assert.match(chips[2].title, /^python \S+\/data\/work\/\w+\/scratch\.py\nrun the scratch file\./, 'the scratch file lives outside the project; the tooltip has the command as it is typed');
 	assert.match(chips[0].font, /mono/i, 'a command is set in the monospace face');
+	// the terminal is set in the bundled mono face, measured after the face arrived, on the ground of the editor beside it
+	const look = await W(() => { const h = document.querySelector('.term-host'), rows = h.querySelector('.xterm-rows'), t = window.__margin.extensions.find(e => e.workspace).workspace.term.x;
+		return { family: getComputedStyle(rows).fontFamily, size: t.options.fontSize, loaded: document.fonts.check(`${t.options.fontSize}px "Margin Mono"`), cell: h.querySelector('.xterm-screen').getBoundingClientRect().width / t.cols,
+			face: (() => { const c = document.createElement('canvas').getContext('2d'); c.font = `${t.options.fontSize}px "Margin Mono"`; return c.measureText('W').width; })(),
+			scheme: document.documentElement.style.colorScheme, ground: getComputedStyle(h.querySelector('.xterm-scrollable-element')).backgroundColor, pad: getComputedStyle(h).backgroundColor, ink: t.options.theme.foreground, editor: getComputedStyle(document.querySelector('.ed-body')).backgroundColor }; });
+	assert.match(look.family, /^"Margin Mono"/, 'the terminal uses Margin Mono, the face of the editor');
+	assert.equal(look.size, TOKENS.type.editor[1]);
+	assert.equal(look.loaded, true, 'the face was loaded');
+	assert.ok(Math.abs(look.cell - look.face) < 0.5, `a cell is ${look.cell} px wide, a letter of Margin Mono ${look.face} px`);
+	const c = TOKENS.color[look.scheme === 'dark' ? 'dark' : 'light'], rgb = hex => `rgb(${[1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16)).join(', ')})`;
+	assert.deepEqual([look.ground, look.pad, look.ink], [rgb(c.canvas), rgb(c.canvas), c.ink], `the colours are the ${look.scheme || 'system'} tokens`);
+	assert.equal(look.editor, rgb(c.canvas), 'the same ground as the editor');
+	// the shell changes its scheme (another document, the desktop's scheme): the terminal follows
+	const flip = look.scheme === 'dark' ? 'light' : 'dark';
+	const after = await W(async s => { const root = document.documentElement.style, was = root.colorScheme; root.colorScheme = s; await new Promise(f => setTimeout(f, 50));
+		const h = document.querySelector('.term-host'), got = [getComputedStyle(h.querySelector('.xterm-scrollable-element')).backgroundColor, getComputedStyle(h).backgroundColor];
+		root.colorScheme = was; await new Promise(f => setTimeout(f, 50)); return got; }, flip);
+	assert.deepEqual(after, [rgb(TOKENS.color[flip].canvas), rgb(TOKENS.color[flip].canvas)], `in the ${flip} scheme the terminal is on the ${flip} canvas`);
 	await r.page.click('.term-cmds button');
 	await r.page.waitForFunction(() => /\$ python -m pytest -q$/.test(ws().term.text().trimEnd()), { timeout: 5000 });
 	await sleep(400);
@@ -607,7 +626,7 @@ test('the Code header keeps two rows of fixed height whatever they hold; the str
 	await tab(1);
 	const rows = () => W(() => ['.ed-head', '.ed-row2', '.ed-strip', '.ed-body'].map(s => { const q = document.querySelector(s).getBoundingClientRect(); return [Math.round(q.top), Math.round(q.height)]; }));
 	const [head, row2, strip0, body0] = await rows();
-	assert.deepEqual([head[1], row2[1], strip0[1]], [30, 28, 23], 'row 1 is 30 px, row 2 is 28 px, the empty strip one line');
+	assert.deepEqual([head[1], row2[1], strip0[1]], [32, 28, 25], 'row 1 is 32 px, row 2 is 28 px, the empty strip one line');
 	assert.equal(await W(() => document.querySelector('.ed-strip').getAttribute('aria-live')), 'polite');
 	// fill both rows: a reason, alternatives, the unsaved mark and Discard, a status
 	const cart = await blockWith('The total is computed by'), other = await blockWith('Validate each address field');
@@ -637,7 +656,7 @@ test('the Code header keeps two rows of fixed height whatever they hold; the str
 	assert.equal(await W(() => document.querySelectorAll('.ed-note').length), 30);
 	await W(() => ws().strip.clear('coach'));
 	assert.equal(await W(() => document.querySelectorAll('.ed-note').length), 0);
-	assert.equal((await rows())[2][1], 23);
+	assert.equal((await rows())[2][1], 25);
 	await discard();
 });
 
@@ -657,9 +676,9 @@ test('at the pane sizes the three dock layouts give, and in the narrowest pane b
 			page: document.documentElement.scrollWidth <= innerWidth && pane.bottom <= innerHeight + 0.5, rows: ['.ed-head', '.ed-row2'].map(s => Math.round(document.querySelector(s).getBoundingClientRect().height)) };
 	});
 	// The tiles of the reader's screen, and the layout each gives the pane (app.js layout()): beside the document it has
-	// 44 % of the width less the divider; under it and in its place, the whole width. The last case is the narrowest pane
+	// 44 % of the width less the 1 px divider; under it and in its place, the whole width. The last case is the narrowest pane
 	// there is: a window of 1100 px, the least that stands side by side, with the divider moved as far right as it goes.
-	const CASES = [[1900, 1020, 'right', 830], [944, 1020, 'bottom', 944], [944, 504, 'one', 944], [624, 1020, 'bottom', 624], [1100, 800, 'right', 280, 'narrow']];
+	const CASES = [[1900, 1020, 'right', 835], [944, 1020, 'bottom', 944], [944, 504, 'one', 944], [624, 1020, 'bottom', 624], [1100, 800, 'right', 280, 'narrow']];
 	const toDoc = async dock => { if (dock === 'one') await key('Alt', 'ArrowLeft'); }, toPane = async dock => { if (dock === 'one') await key('Alt', 'ArrowRight'); };      // one at a time: the one to be clicked comes to the front first
 	for (const [w, h, dock, pane, narrow] of CASES) {
 		const at = `${w}x${h}${narrow ? ', divider at the right' : ''}`;
@@ -689,7 +708,7 @@ test('at the pane sizes the three dock layouts give, and in the narrowest pane b
 		assert.deepEqual([tabs.scrolls, tabs.free >= 4], [false, true], `${at}: ${tabs.free} px between the last tab and the edge of the pane`);
 		if (narrow) assert.ok(!tabs.short.includes('Code') && tabs.least >= 30, `${at}: shortened ${tabs.short}, narrowest ${tabs.least} px`);
 		else assert.deepEqual(tabs.short, [], `${at}: every tab is whole`);
-		assert.deepEqual([f.out, f.save, f.page, f.rows], [[], true, true, [30, 28]], `Code tab at ${at}: ${f.out.join('; ')}`);
+		assert.deepEqual([f.out, f.save, f.page, f.rows], [[], true, true, [32, 28]], `Code tab at ${at}: ${f.out.join('; ')}`);
 		if (pane < 700) assert.equal(await W(() => document.querySelector('.ed-body').scrollWidth > document.querySelector('.ed-body').clientWidth), true, `${at}: the long line (about 800 px) scrolls inside the code, not the pane`);
 		await shot(`code-${w}x${h}-${pane}`);
 		await W(() => ws().strip.remove('fit')); await discard();
@@ -718,9 +737,9 @@ test('the ask line shows what goes to Claude with a question; an x leaves a part
 	await clickBlock(await blockWith('Validate each address field')); await sleep(900); await clickBlock(await blockWith('The total is computed by'));
 	await r.page.waitForFunction(() => /defines validate_address/.test(document.querySelector('.ed-why').textContent) && document.querySelectorAll('#ask-extras .ask-x').length === 4, { timeout: 5000 });
 	const ex = await extras();
-	assert.match(ex[0], /^\+ address\.py 1-2$/); assert.match(ex[1], /^\+ terminal \d+ lines$/); assert.deepEqual(ex.slice(2), ['screen (off)', '+ blender']);
+	assert.match(ex[0], /^\+ address\.py 1-[23]$/); assert.match(ex[1], /^\+ terminal \d+ lines$/); assert.deepEqual(ex.slice(2), ['screen (off)', '+ blender']);
 	assert.equal(await W(() => document.getElementById('focus-chip').nextElementSibling.id), 'ask-extras', 'the chips follow the passage chip in the ask line');
-	assert.match(await W(() => document.querySelector('#ask-extras .ask-x[data-key="editor"] .lab').title), /^Goes to Claude with your question: lines 1 to 2 of shop\/address\.py as the editor shows them$/);
+	assert.match(await W(() => document.querySelector('#ask-extras .ask-x[data-key="editor"] .lab').title), /^Goes to Claude with your question: lines 1 to [23] of shop\/address\.py as the editor shows them$/);
 	// a question: everything the chips name is in it, and nothing else
 	let n = turns().length;
 	await askBox('why is that');
@@ -860,12 +879,14 @@ test('"Try this code" in a project: the code block in focus goes to a scratch fi
 });
 
 test('the flow card has one place at the top of the margin, can be put away as a tab and brought back; with no margin it is a tab over the document', async () => {
+	const arrived = () => W(() => Promise.all(document.getElementById('flow-card').getAnimations().map(a => a.finished)));
 	const id = await docId(), card = () => W(() => { const c = document.getElementById('flow-card'), q = c.getBoundingClientRect(); return { x: Math.round(q.x), y: Math.round(q.y), w: Math.round(q.width), h: Math.round(q.height), hidden: c.hidden, tab: c.classList.contains('tab'), over: c.classList.contains('over'), title: c.querySelector('.flow-title')?.textContent, steps: [...c.querySelectorAll('.flow-step')].filter(b => b.getClientRects().length).map(b => `${b.querySelector('.n').textContent} ${b.querySelector('.l').textContent}`) }; });
 	await W(id => localStorage.removeItem('margin.flow.' + id), id);
 	await r.doc(() => window.scrollTo(0, 0)); await r.settle();
 	await r.page.click('#side-toggle');                                  // close the pane: the document has the window
 	await r.page.waitForFunction(() => !window.__margin.sideOpen && !document.getElementById('flow-card').hidden && !document.getElementById('flow-card').classList.contains('tab'), { timeout: 3000 });
-	await sleep(300);
+	// The card was beside the narrower document while the pane was open, and slides to its new place (.35 s): measure where it stops.
+	await sleep(50); await arrived();
 	const blocks = await r.doc(() => [...document.querySelectorAll('p[data-mg], li[data-mg], h2[data-mg]')].map(e => { const q = e.getBoundingClientRect(); return { id: e.dataset.mg, left: q.left, right: q.right, bottom: q.bottom }; }).filter(b => b.bottom > 0));
 	const frame = await prect('#doc'), col = { left: frame.x + Math.min(...blocks.map(b => b.left)), right: frame.x + Math.max(...blocks.map(b => b.right)) };
 	let c = await card();
@@ -877,13 +898,14 @@ test('the flow card has one place at the top of the margin, can be put away as a
 	const p0 = [c.x, c.y];
 	for (const rel of [0.2, 0.8, 0.5]) {
 		await r.ev((rel, bid) => { const a = window.__margin; a.gaze = { x: 300, y: rel * document.getElementById('doc').clientHeight, t: Date.now(), sigma: 40, inDoc: true }; a.view.setFocus(bid, 'gaze'); a.extensions.find(e => e.workspace).onScroll(); }, rel, blocks[Math.floor(rel * (blocks.length - 1))].id);
-		await r.doc(y => window.scrollTo(0, y), rel * 300); await sleep(350);
+		await r.doc(y => window.scrollTo(0, y), rel * 300); await sleep(350); await arrived();
 		c = await card(); assert.deepEqual([c.x, c.y], p0, `eyes at ${rel * 100} % of the window: the card has not moved`);
 	}
 	await r.ev(() => { window.__margin.gaze = null; });
-	// the passage in focus picks the step, with the pane closed too
+	// the passage in focus picks the step, with the pane closed too: this one names shop/address.py first, step 1.
+	// (The passage the eyes were on above may have marked another step: wait for this one's.)
 	await clickBlock(await blockWith('The total is computed by'));
-	await r.page.waitForFunction(() => !!document.querySelector('#flow-card .flow-step.on'), { timeout: 4000 });
+	await r.page.waitForFunction(() => document.querySelector('#flow-card .flow-step.on')?.dataset.i === '0', { timeout: 4000 });
 	// put away: a small tab in the same corner that says where the reader is; the choice is kept for the document
 	await r.page.click('#flow-card .flow-x');
 	c = await card();
@@ -891,7 +913,7 @@ test('the flow card has one place at the top of the margin, can be put away as a
 	assert.ok(c.h <= 32 && (c.x >= col.right || c.x + c.w <= col.left), 'one line high, beside the text');
 	assert.equal(await stored(`flow.${id}`), '"tab"');
 	await shot('flow-tab-1500');
-	await r.page.click('#flow-card .flow-title');
+	await r.page.click('#flow-card .flow-title'); await arrived();
 	c = await card(); assert.deepEqual([c.tab, c.steps.length, [c.x, c.y]], [false, 2, p0], 'a click brings it back to its place');
 	await r.page.click('#focus-chip').catch(() => {});                 // the keyboard is not in a text box
 	await W(() => document.activeElement.blur());

@@ -129,7 +129,7 @@ test('a lesson that names a folder of files opens with the editor beside it, on 
 	const s = await strip();
 	assert.deepEqual([s.coach, s.state, s.hint, s.acts, s.busy], ['calm', 'calm', null, false, false]);
 	assert.match(await ev(() => document.querySelector('.ed-hintbtn').title), /\(Alt\+H\)$/);
-	assert.equal(Math.round((await rect('.ed-strip')).h), 23, 'the empty strip is one line');
+	assert.equal(Math.round((await rect('.ed-strip')).h), 25, 'the empty strip is one line');
 	await shot('lesson-open');
 });
 
@@ -279,7 +279,7 @@ test('Hint asks the coach for one line: it sits under the code with a dot at its
 	const hint = await rect('.ed-hint'), body = await rect('.ed-body'), line = await caretLine(), stripBox = await rect('.ed-strip');
 	assert.ok(apart(hint, body), 'the hint is not over the text area');
 	assert.ok(apart(hint, line) && apart(stripBox, line), 'nor over the line the caret is on');
-	assert.ok(Math.round(stripBox.h) <= 46, `the strip is two lines (${stripBox.h} px)`);
+	assert.ok(Math.round(stripBox.h) <= 49, `the strip is two lines of 24 px and its rule (${stripBox.h} px)`);
 	assert.deepEqual([sent().length - n0, /<coach event="(\w+)"/.exec(sent().at(-1))[1]], [1, 'asked']);
 	assert.equal(await ev(() => document.getElementById('toast').classList.contains('on')), false, 'no toast');
 	await shot('hint');
@@ -765,7 +765,7 @@ test('at 944 x 504, one part at a time: the pane does not open by itself, and th
 		await until(() => window.__margin.sideOpen && window.__margin.extensions.find(e => e.workspace).workspace.file, 'the pane, asked for');
 		await until(() => window.__margin.coach.C.loaded, 'the coach\'s state');
 		const pane = await rect('#side');
-		assert.equal(Math.round((await rect('.ed-strip')).h), 23, 'one line without a hint');
+		assert.equal(Math.round((await rect('.ed-strip')).h), 25, 'one line without a hint');
 		await lineClick(12); await type('  # MOCK_HINT');
 		await key('Alt', 'h');
 		await until(() => !document.querySelector('.ed-hint').hidden, 'the hint', 6000);

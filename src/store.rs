@@ -124,17 +124,28 @@ pub fn recent_docs(limit: usize) -> Vec<Value> {
     out.into_iter().take(limit).map(|(_, v)| v).collect()
 }
 
-const PAGE_CSS: &str = r#":root{color-scheme:light dark;--bg:light-dark(#fff,#121212);--ink:light-dark(#1b1b1b,#e2e2e2);--mute:light-dark(#5a5a5a,#a3a3a3);--rule:light-dark(#d4d4d4,#3a3a3a);--code:light-dark(#f3f3ef,#1d1d1d);--link:light-dark(#004b6b,#7cc4e4)}
-body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.6 Georgia,"Source Serif 4",serif}
-main{max-width:74ch;margin:0 auto;padding:32px 24px 96px}
-h1,h2{font-family:"Helvetica Neue",Arial,sans-serif;line-height:1.15}h1{border-bottom:3px double var(--ink);padding-bottom:12px}
-h2{border-bottom:1px solid var(--ink);padding-bottom:6px;margin-top:48px}h3,h4,pre,code{font-family:ui-monospace,Menlo,Consolas,monospace}
-pre{background:var(--code);border-left:3px solid var(--rule);padding:12px 16px;overflow-x:auto;font-size:13.5px}code{font-size:.9em}
-a{color:var(--link)}table{border-collapse:collapse}th,td{border:1px solid var(--rule);padding:5px 10px;text-align:left}
-blockquote{border-left:3px solid var(--rule);margin-left:0;padding-left:16px;color:var(--mute)}img{max-width:100%}"#;
+/// The style sheet of a Markdown or plain-text page: generated from design/tokens.json by scripts/tokens.mjs.
+const PAGE_CSS: &str = include_str!("page.css");
 
-fn page(title: &str, body: &str) -> Vec<u8> {
-    format!("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>{}</title><style>{}</style></head><body><main>{}</main></body></html>", html_escape(title), PAGE_CSS, body).into_bytes()
+/// page() - a Markdown (@plain false) or plain-text (@plain true) body as a whole page.
+///
+/// The faces the page uses are preloaded: they arrive while the page is parsed, so the first layout is
+/// set in them and is not done again when they come. A 1.1 MB file opened in 1,775 ms without the
+/// preloads and in 1,013 ms with them (scripts/opentime.mjs, median of 4).
+/// A face the page does not use is not asked for: the browser warns about a preload left unused.
+fn page(title: &str, body: &str, plain: bool) -> Vec<u8> {
+    let has = |tags: &[&str]| tags.iter().any(|t| body.contains(t));
+    let faces: [(&str, bool); 4] = [
+        ("margin-serif", !plain),
+        ("margin-serif-italic", !plain && has(&["<em>", "<i>", "<cite>", "<dfn>", "<var>"])),
+        ("margin-sans", !plain && has(&["<h1", "<h2", "<th"])),
+        ("margin-mono", plain || has(&["<code", "<pre", "<h3", "<h4", "<kbd", "<samp"])),
+    ];
+    let mut head = String::new();
+    for (f, _) in faces.iter().filter(|(_, used)| *used) {
+        head.push_str(&format!("<link rel=\"preload\" href=\"/fonts/{f}.woff2\" as=\"font\" type=\"font/woff2\" crossorigin>"));
+    }
+    format!("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>{}</title>{head}<style>{}</style></head><body{}><main>{}</main></body></html>", html_escape(title), PAGE_CSS, if plain { " class=\"plain\"" } else { "" }, body).into_bytes()
 }
 
 /// markdown() - CommonMark with tables, strikethrough, task lists and footnotes, as HTML.
@@ -154,14 +165,14 @@ pub fn render_doc(doc: &Doc) -> std::io::Result<Vec<u8>> {
     let bytes = fs::read(&doc.path)?;
     if doc.kind == "html" { return Ok(bytes); }
     let src = String::from_utf8_lossy(&bytes);
-    if doc.kind == "md" { return Ok(page(&doc.title, &markdown(&src))); }
+    if doc.kind == "md" { return Ok(page(&doc.title, &markdown(&src), false)); }
     let mut body = String::new();
     for para in src.split("\n\n").map(str::trim_end).filter(|p| !p.trim().is_empty()) {
         body.push_str("<p style=\"white-space:pre-wrap\">");
         body.push_str(&html_escape(para.trim_start_matches('\n')));
         body.push_str("</p>\n");
     }
-    Ok(page(&doc.title, &body))
+    Ok(page(&doc.title, &body, true))
 }
 
 /// strip_html() - text of an HTML string: tags dropped, script/style/svg/nav content dropped,

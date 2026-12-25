@@ -13,6 +13,7 @@
  * same pairs in a browser on three real pages.
  */
 import { PALETTE, rgba, contrast, over, luminance, toneOf } from '../web/lib/mark.js';
+import { TOKENS } from '../web/lib/tokens.js';
 
 const PAGE = { light: '#ffffff', dark: '#121212' };
 const rgb = hex => rgba(hex).slice(0, 3);
@@ -20,14 +21,15 @@ const rgb = hex => rgba(hex).slice(0, 3);
 const seen = (fg, bg, a = 1) => over([...rgb(fg), a], rgb(bg));
 
 /** pairs() - [what, foreground, opacity, background, ratio needed] for one tone. */
-const pairs = (p, page) => [
-	['text of a note, a rewrite, an open gloss', p.ink, 1, p.bg, 4.5],
+const pairs = (p, page, t) => [
+	['text of a note and a rewrite', p.ink, 1, p.bg, 4.5],
+	['meaning in an open gloss', p.say, 1, p.bg, 4.5],
 	['label "Claude · 10:47"', p.accent, 1, p.bg, 4.5],
 	['code inside a note', p.ink, 1, p.code, 4.5],
 	['"original", pressed', p.bg, 1, p.accent, 4.5],
 	['labels inside an explainer (80 %)', p.ink, 0.8, p.bg, 4.5],
 	['step counter of an explainer (75 %)', p.ink, 0.75, p.bg, 4.5],
-	['hint under a pointer caption (70 %)', p.ink, 0.7, p.bg, 4.5],
+	['muted: ×, BEFORE / AFTER, a caption\'s keys', t.ink2, 1, p.bg, 4.5],
 	['rule, underline, tick on the page', p.accent, 1, page, 3],
 	['rule against Claude\'s ground', p.accent, 1, p.bg, 3],
 	['marker of the passage in focus (90 %)', p.mark, 0.9, page, 3],
@@ -50,7 +52,7 @@ for (const [hex, what] of [['#ffffff', 'white paper'], ['#767676', 'mid grey, ju
 let low = 0;
 console.log(['tone ', 'pair'.padEnd(42), 'colours'.padEnd(20), 'ratio', 'needs'].join('  '));
 for (const tone of ['light', 'dark']) {
-	for (const [what, fg, a, bg, need] of pairs(PALETTE[tone], PAGE[tone])) {
+	for (const [what, fg, a, bg, need] of pairs(PALETTE[tone], PAGE[tone], TOKENS.color[tone])) {
 		const ratio = contrast(seen(fg, bg, a), rgb(bg));
 		if (ratio < need) low++;
 		console.log([tone.padEnd(5), what.padEnd(42), `${fg} on ${bg}`.padEnd(20), ratio.toFixed(2).padStart(5), `${need}${ratio < need ? '  TOO LOW' : ''}`].join('  '));

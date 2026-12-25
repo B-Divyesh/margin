@@ -6,7 +6,8 @@
 #   scripts/install.sh --markdown   where nothing opens Markdown yet, let Margin open it on double click
 #   scripts/install.sh --remove     take everything out again
 #
-# Written: $BIN/margin, $DATA/applications/margin.desktop, $DATA/icons/hicolor/scalable/apps/margin.svg,
+# Written: $BIN/margin, $DATA/applications/margin.desktop, $DATA/icons/hicolor/scalable/apps/margin.svg and
+# $DATA/icons/hicolor/<n>x<n>/apps/margin.png (16 to 512 px, drawn by design/logo.py),
 # with a copy install $DATA/margin/eyes/, and, only where needed, lines in $CONF/mimeapps.list (below).
 # Nothing outside the home directory is touched. MARGIN_BIN names a binary other than target/release/margin.
 #
@@ -26,6 +27,7 @@ CONF=${XDG_CONFIG_HOME:-$HOME/.config}
 bin=${MARGIN_BIN:-$here/target/release/margin}
 desktop=$DATA/applications/margin.desktop
 icon=$DATA/icons/hicolor/scalable/apps/margin.svg
+sizes="16 22 24 32 48 64 128 256 512"
 list=$CONF/mimeapps.list
 pins=$DATA/margin/pinned-defaults
 mode=copy; keep_md=0
@@ -71,6 +73,7 @@ unpin() {
 
 if [ "$mode" = remove ]; then
 	rm -f "$BIN/margin" "$desktop" "$icon"
+	for n in $sizes; do rm -f "$DATA/icons/hicolor/${n}x$n/apps/margin.png"; done
 	rm -rf "$DATA/margin/eyes"
 	unpin
 	refresh
@@ -94,6 +97,10 @@ else
 	fi
 fi
 install -m 644 "$here/share/margin.svg" "$icon"
+for n in $sizes; do                                              # small sizes have their own drawing: crisp at 16 px
+	mkdir -p "$DATA/icons/hicolor/${n}x$n/apps"
+	install -m 644 "$here/share/icons/hicolor/${n}x$n/apps/margin.png" "$DATA/icons/hicolor/${n}x$n/apps/margin.png"
+done
 
 # The class a Wayland compositor reports for Margin's windows comes from the browser, so the program is asked for it.
 # Without a browser there is no such class; "margin" is what an X11 window is given.

@@ -4,12 +4,13 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Margin</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%236d28a8'/%3E%3Cpath d='M9 8v16M14 11h10M14 16h10M14 21h6' stroke='%23fff' stroke-width='2.4' stroke-linecap='round'/%3E%3C/svg%3E">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/tokens.css">
 <link rel="stylesheet" href="/app.css">
 </head>
 <body class="no-doc">
 <header id="bar">
-	<button id="home" class="ghost" title="Open a document">Margin</button>
+	<button id="home" class="ghost" title="Open a document" aria-label="Margin"><svg class="mark" viewBox="0 0 64 64" aria-hidden="true"><path d="M24 16H48M24 48H40" stroke="currentColor" stroke-opacity=".45" stroke-width="8" stroke-linecap="round"/><path d="M12 24V40M24 32H52" stroke="currentColor" stroke-width="8" stroke-linecap="round"/></svg><span class="word">Margin</span></button>
 	<div id="doc-id">
 		<span id="doc-title"></span>
 		<button id="ws-chip" class="chip" hidden title="What Margin thinks this document is, and the project it belongs to"></button>
@@ -37,11 +38,12 @@
 	</div>
 
 	<div class="group right">
-		<button id="audio" class="toggle" aria-pressed="false" title="Read answers aloud (off: text only)">Audio</button>
-		<button id="eyes" class="toggle" aria-pressed="false" title="Eye tracking: scroll with your eyes, ask about what you look at. Blink three times quickly to pause or resume.">Eyes</button>
+		<button id="audio" class="toggle ico" aria-pressed="false" title="Read answers aloud (off: text only)">Audio</button>
+		<button id="eyes" class="toggle ico" aria-pressed="false" title="Eye tracking: scroll with your eyes, ask about what you look at. Blink three times quickly to pause or resume.">Eyes</button>
 		<button id="eyes-cal" class="ghost" hidden title="Calibrate eye tracking">Calibrate</button>
-		<button id="settings" class="ghost" title="Settings: model, effort, eye tracking">Settings</button>
-		<button id="side-toggle" class="toggle" aria-pressed="false" title="Workspace beside the document: code, terminal, machine">Workspace</button>
+		<button id="settings" class="ghost ico icon-only" aria-label="Settings" title="Settings: model, effort, eye tracking"></button>
+		<span class="sep" aria-hidden="true"></span>
+		<button id="side-toggle" class="toggle ico" aria-pressed="false" title="Workspace beside the document: code, terminal, machine">Workspace</button>
 	</div>
 </header>
 
@@ -50,7 +52,7 @@
 	<section id="doc-pane">
 		<iframe id="doc" title="Document" hidden></iframe>
 		<div id="welcome">
-			<h1>Margin</h1>
+			<h1><svg class="mark" viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="14" fill="#1e1d1a"/><rect x=".5" y=".5" width="63" height="63" rx="13.5" fill="none" stroke="#ffffff" stroke-opacity=".16"/><path d="M24 16H48M24 48H40" stroke="#f6f6f3" stroke-width="8" stroke-linecap="round"/><path d="M12 24V40M24 32H52" stroke="#c3a5f9" stroke-width="8" stroke-linecap="round"/></svg>Margin</h1>
 			<p class="lede">Read a document. Ask about the part you are looking at. Claude answers by writing into the text. The file on disk is not changed.</p>
 			<form id="open-form">
 				<div id="open-box">
@@ -71,7 +73,7 @@
 			<div id="ask-row">
 				<button id="focus-chip" class="chip" title="The passage your question will be about. Click a paragraph, select text, or look at it."></button>
 				<span id="ask-extras"></span>
-				<input id="ask-input" type="text" placeholder="Ask about the marked passage…  / to type" autocomplete="off" aria-label="Question for Claude" title="Ask about the marked passage">
+				<input id="ask-input" type="text" placeholder="Ask about this passage" autocomplete="off" aria-label="Question for Claude" title="Ask about the marked passage">
 				<span id="ask-status" role="status" hidden></span>
 				<button id="ask-deep" class="ghost" title="Think harder for this question">Deeper</button>
 				<button id="ask-send" class="primary" title="Ask">Ask</button>
@@ -89,6 +91,7 @@
 <dialog id="settings-dlg" aria-labelledby="settings-title">
 	<form method="dialog">
 		<h2 id="settings-title">Settings</h2>
+		<h3>Claude</h3>
 		<label>Model
 			<select id="set-model">
 				<option value="">Claude Code default</option><option value="fable">Fable</option><option value="opus">Opus</option><option value="sonnet">Sonnet</option><option value="haiku">Haiku</option>
@@ -97,13 +100,17 @@
 		<label>Effort for quick answers
 			<select id="set-effort"><option value="low">Low (fastest)</option><option value="medium">Medium</option><option value="high">High</option></select>
 		</label>
+		<h3>Workspace</h3>
+		<label>Coach
+			<select id="set-coach"><option value="calm">Calm: at most one line under the code, at a pause</option><option value="eager">Eager: sooner and more often</option><option value="off">Off: only when you press Hint or ask</option></select>
+		</label>
+		<h3>Eye tracking</h3>
 		<label>Scroll with eyes
 			<select id="set-scroll"><option value="on">On</option><option value="off">Off (eyes only pick the passage)</option></select>
 		</label>
 		<label class="row"><input id="set-gazedot" type="checkbox"> Show where Margin thinks you are looking</label>
-		<label>Coach, while you write code in the Workspace
-			<select id="set-coach"><option value="calm">Calm: at most one line under the code, at a pause</option><option value="eager">Eager: sooner and more often</option><option value="off">Off: only when you press Hint or ask</option></select>
-		</label>
+		<div id="set-eyes-slot"></div>
+		<h3>Account</h3>
 		<p class="muted" id="set-account"></p>
 		<p class="dlg-end"><button class="primary" id="set-done" value="save">Done</button> <button type="button" class="ghost" id="set-cancel">Cancel</button></p>
 	</form>

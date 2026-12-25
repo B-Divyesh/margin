@@ -8,20 +8,20 @@
 import { normalizeScene, stateAt, stepSeconds, bounds, connect, cellSize } from '/lib/scene.js';
 
 export const SCENE_STYLE = `
-.mg-scene{padding:10px 30px 8px 14px}
-.mg-scene svg{display:block;width:100%;height:auto;max-width:760px;color:var(--mg-ink);font-family:inherit}
+.mg-scene{padding:var(--mg-s3) var(--mg-s8) var(--mg-s2) var(--mg-s4)}
+.mg-scene svg{display:block;width:100%;height:auto;max-width:var(--mg-w-figure);color:var(--mg-ink);font-family:inherit}
 .mg-scene .it{transition:opacity .45s ease,transform .6s cubic-bezier(.4,0,.2,1)}
 .mg-scene .it[data-on="0"]{opacity:0}
 .mg-scene .shape{fill:none;stroke:currentColor;stroke-width:1.5;transition:stroke .3s,stroke-width .3s,fill .3s}
 .mg-scene .it[data-hi="1"] .shape{stroke:var(--mg-accent);stroke-width:3;fill:color-mix(in srgb,var(--mg-accent) 14%,transparent)}
 .mg-scene .it[data-hi="1"] line.shape{fill:none}
-.mg-scene text{fill:currentColor;font-size:14px}
+.mg-scene text{fill:currentColor;font:var(--mg-t-figure)}
 .mg-scene .it[data-hi="1"] text{font-weight:600}
-.mg-scene .lbl{font-size:12px;opacity:.8}
-.mg-scene .cap{min-height:2.9em;margin:6px 0 4px;font-size:1em;line-height:1.45}
-.mg-scene .ctl{display:flex;gap:6px;align-items:center;font-size:12px}
+.mg-scene .lbl{font:var(--mg-t-meta);opacity:.8}
+.mg-scene .cap{min-height:2.9em;margin:var(--mg-s2) 0 var(--mg-s1);font-size:1em;line-height:1.45}
+.mg-scene .ctl{display:flex;gap:var(--mg-s2);align-items:center;font:var(--mg-t-meta)}
 .mg-scene .ctl .n{margin-left:auto;opacity:.75;font-variant-numeric:tabular-nums}
-.mg-scene .bar{height:3px;background:var(--mg-rule);margin:0 0 6px;border-radius:2px;overflow:hidden}
+.mg-scene .bar{height:var(--mg-s0_5);background:var(--mg-rule);margin:0 0 var(--mg-s2);border-radius:var(--mg-s0_5);overflow:hidden}
 .mg-scene .bar i{display:block;height:100%;width:0;background:var(--mg-accent);transition:width .3s}
 @media (prefers-reduced-motion:reduce){.mg-scene .it{transition:none}}
 `;

@@ -5,20 +5,23 @@
  * Pure functions and one table, no DOM: doc.js builds its style sheet from them, the unit tests
  * and scripts/contrast-edits.mjs compute with them.
  */
+import { TOKENS } from './tokens.js';
 
 /**
- * PALETTE - the colours of Claude's writing on a light page and on a dark page.
+ * PALETTE - the colours of Claude's writing on a light page and on a dark page, taken from the
+ * design tokens (design/tokens.json, generated into ./tokens.js).
  *
- *   accent  rules, labels, the underline of a gloss      ink   Claude's text
- *   bg      the ground under Claude's text               rule  hairlines inside a note
- *   code    the ground of code inside a note             mark  the marker of the passage in focus
+ *   accent  rules, labels, the underline of a gloss      ink   the text of a note: the neutral ink
+ *   say     a meaning set inside the author's sentence  bg    the ground under Claude's writing
+ *   rule    hairlines inside a note                      code  the ground of code inside a note
+ *   mark    the marker of the passage in focus
  *
- * The mark is neutral on purpose: the accent says "Claude wrote this" and nothing else.
+ * The mark is neutral on purpose: the accent says "Claude wrote this" and nothing else. A note is
+ * set in the neutral ink, so that Claude's text does not outweigh the author's; it is told apart
+ * by its rule, its ground and its label.
  */
-export const PALETTE = {
-	light: { accent: '#6d28a8', ink: '#4f1f80', bg: '#f7f1fc', rule: '#dcc7ef', code: '#efe4f8', mark: '#5f6b7a' },
-	dark: { accent: '#c9a0f7', ink: '#dcc6fb', bg: '#261c36', rule: '#4b3567', code: '#1b1326', mark: '#9aa7b5' },
-};
+const pick = c => ({ accent: c.accent, ink: c.ink, say: c['accent-ink'], bg: c.note, rule: c['note-rule'], code: c['note-code'], mark: c.mark });
+export const PALETTE = { light: pick(TOKENS.color.light), dark: pick(TOKENS.color.dark) };
 
 /**
  * rgba() - read a colour as a browser or a style sheet writes it.
