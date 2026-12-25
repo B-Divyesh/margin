@@ -458,12 +458,31 @@ pub struct Tagger {
 
 /// root_of() - main, else article, else body: the element tagBlocks() walks.
 pub fn root_of(doc: &BaseDocument) -> Option<NodeId> {
-    for sel in ["main", "article", "body"] {
-        if let Ok(Some(id)) = doc.query_selector(sel) {
-            return Some(id);
+    let mut found: [Option<NodeId>; 3] = [None; 3];
+    walk(doc, doc.root_node().id, |n| {
+        if let Some(e) = n.element_data() {
+            if let Some(i) = ["main", "article", "body"].iter().position(|t| *t == &*e.name.local) {
+                found[i] = found[i].or(Some(n.id));
+            }
         }
+        found[0].is_none()
+    });
+    found.into_iter().flatten().next()
+}
+
+/// walk() - call @f on @from and every node under it, in document order, until it returns
+/// false. Its stack is its own: a deep page costs no call stack. (Blitz's query_selector()
+/// finds a next sibling by searching the parent's children, so a selector over an element
+/// with 68,000 children took seconds; this walk takes milliseconds.)
+pub fn walk(doc: &BaseDocument, from: NodeId, mut f: impl FnMut(&blitz_dom::Node) -> bool) {
+    let mut stack = vec![from];
+    while let Some(id) = stack.pop() {
+        let Some(n) = doc.get_node(id) else { continue };
+        if !f(n) {
+            return;
+        }
+        stack.extend(n.children.iter().rev().copied());
     }
-    None
 }
 
 impl Tagger {

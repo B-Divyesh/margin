@@ -56,8 +56,13 @@ pub const SCHEME_WAIT: std::time::Duration = std::time::Duration::from_millis(15
 /// markup, then parts that double in size (24, 48, 96 KB ...). Each part costs a layout of
 /// the page so far, so equal parts made the whole open quadratic (a 1.7 MB page took 42.6 s
 /// in 70 parts); doubling keeps it within about twice one whole layout.
+///
+/// A part costs a layout of its own nodes and a pass over the page so far, so the largest
+/// part is MAX_PART: the document thread is busy for one part at a time, and strips for a
+/// scroll wait while it is.
 pub const FIRST_PART: usize = 24 * 1024;
 pub const NEXT_PART: usize = 24 * 1024;
+pub const MAX_PART: usize = 512 * 1024;
 
 impl Default for Opts {
     fn default() -> Self {
@@ -111,8 +116,8 @@ pub struct Engine {
 
 /// Part - a part of the page not yet in the document.
 enum Part {
-    /// source text of children of the content element (source.rs split())
-    Html(String),
+    /// source text of children of the content element, in pieces (source.rs split())
+    Html(Vec<String>),
     /// children of the content element, parsed with the page and detached (detach_parts())
     Nodes(Vec<NodeId>),
 }
@@ -334,7 +339,7 @@ impl Engine {
             if acc >= want {
                 groups.push(std::mem::take(&mut cur));
                 acc = 0;
-                want *= 2;
+                want = (want * 2).min(crate::source::max_part());
             }
         }
         if !cur.is_empty() {
@@ -352,10 +357,27 @@ impl Engine {
     /// label_cells() - data-l on every cell of a .stack table, named by its column's header
     /// (the page's script does this in a browser; web/doc.js #labelCells() does it in Margin).
     fn label_cells(&mut self) {
-        let Ok(cells) = self.doc.query_selector_all(".stack td:not([data-l])") else { return };
+        // One walk over the tree, with a stack of its own. (query_selector_all() finds the
+        // next sibling by searching the parent's children: on a page of 68,000 paragraphs in
+        // one element it took 6 s, and the first row was looked up that way for every cell.)
+        let doc: &BaseDocument = &self.doc;
+        let is = |n: &blitz_dom::Node, tag: &str| n.element_data().is_some_and(|e| &*e.name.local == tag);
         let mut sets = vec![];
-        for &td in cells.iter() {
-            let doc: &BaseDocument = &self.doc;
+        let mut first_rows: HashMap<NodeId, Option<NodeId>> = HashMap::new();
+        let mut stack: Vec<(NodeId, bool)> = vec![(doc.root_node().id, false)];
+        while let Some((id, in_stack)) = stack.pop() {
+            let Some(n) = doc.get_node(id) else { continue };
+            if in_stack && is(n, "td") && n.attr("data-l".into()).is_none() {
+                sets.push(id);
+            }
+            let here = in_stack || n.attr(local_name!("class")).is_some_and(|c| c.split_whitespace().any(|x| x == "stack"));
+            stack.extend(n.children.iter().rev().map(|&c| (c, here)));
+        }
+        if sets.is_empty() {
+            return;
+        }
+        let mut labels = vec![];
+        for td in sets {
             let Some(n) = doc.get_node(td) else { continue };
             let Some(tr) = n.parent.and_then(|p| doc.get_node(p)) else { continue };
             let mut col = 0usize;
@@ -371,22 +393,33 @@ impl Engine {
             let mut table = tr.parent;
             while let Some(t) = table {
                 let tn = doc.get_node(t).unwrap();
-                if tn.element_data().is_some_and(|e| &*e.name.local == "table") {
+                if is(tn, "table") {
                     break;
                 }
                 table = tn.parent;
             }
-            let label = table
-                .and_then(|t| doc.query_selector_all("tr").ok().map(|rows| (t, rows)))
-                .and_then(|(t, rows)| rows.into_iter().find(|&r| is_descendant(doc, r, t)))
+            let row = table.and_then(|t| {
+                *first_rows.entry(t).or_insert_with(|| {
+                    let mut st = vec![t];
+                    while let Some(x) = st.pop() {
+                        let Some(xn) = doc.get_node(x) else { continue };
+                        if x != t && is(xn, "tr") {
+                            return Some(x);
+                        }
+                        st.extend(xn.children.iter().rev().copied());
+                    }
+                    None
+                })
+            });
+            let label = row
                 .and_then(|r| doc.get_node(r))
                 .and_then(|r| r.children.iter().filter_map(|&c| doc.get_node(c)).filter(|c| c.is_element()).nth(col))
                 .map(|c| c.text_content())
                 .unwrap_or_default();
-            sets.push((td, label));
+            labels.push((td, label));
         }
         let mut m = self.doc.mutate();
-        for (td, l) in sets {
+        for (td, l) in labels {
             m.set_attribute(td, QualName::new(None, ns!(), "data-l".into()), &l);
         }
     }
@@ -433,13 +466,15 @@ impl Engine {
             abs.y + r.size.height - r.padding.bottom - r.border.bottom
         }).unwrap_or(above).min(above);
         match part {
-            Part::Html(part) => {
-                let part = svgfix::rewrite(&part, &self.colors);
+            Part::Html(pieces) => {
                 let mut m = self.doc.mutate();
-                let tmp = m.create_element(QualName::new(None, ns!(html), local_name!("div")), vec![]);
-                m.set_inner_html(tmp, &part);
-                m.reparent_children(tmp, root);
-                m.remove_and_drop_node(tmp);
+                for piece in pieces {
+                    let piece = svgfix::rewrite(&piece, &self.colors);
+                    let tmp = m.create_element(QualName::new(None, ns!(html), local_name!("div")), vec![]);
+                    m.set_inner_html(tmp, &piece);
+                    m.reparent_children(tmp, root);
+                    m.remove_and_drop_node(tmp);
+                }
             }
             Part::Nodes(ids) => self.doc.mutate().append_children(root, &ids),
         }
@@ -572,17 +607,18 @@ impl Engine {
         let tone = self.tone();
         self.colors = svgfix::probe(&self.head, &self.vals, scheme, &tone, self.net.clone());
         let mut sets = vec![];
-        for name in svgfix::COLOR_ATTRS {
-            let sel = format!("[data-mg-{name}]");
-            if let Ok(ids) = self.doc.query_selector_all(&sel) {
-                for id in ids {
-                    let orig = self.doc.get_node(id).and_then(|n| n.attr(format!("data-mg-{name}").as_str().into())).map(str::to_string);
-                    if let Some(c) = orig.and_then(|o| self.colors.get(&o).cloned()) {
-                        sets.push((id, *name, c));
+        let keys: Vec<(&str, String)> = svgfix::COLOR_ATTRS.iter().map(|n| (*n, format!("data-mg-{n}"))).collect();
+        let colors = &self.colors;
+        blocks::walk(&self.doc, self.doc.root_node().id, |n| {
+            if n.is_element() {
+                for (name, key) in &keys {
+                    if let Some(c) = n.attr(key.as_str().into()).and_then(|o| colors.get(o)) {
+                        sets.push((n.id, *name, c.clone()));
                     }
                 }
             }
-        }
+            true
+        });
         let mut m = self.doc.mutate();
         for (id, name, c) in sets {
             m.set_attribute(id, QualName::new(None, ns!(), (*name).into()), &c);
@@ -643,9 +679,15 @@ impl Engine {
     /// outline() - the h1-h3 of the page.
     pub fn outline(&self) -> Vec<Heading> {
         let Some(root) = self.container else { return vec![] };
-        let Ok(hs) = self.doc.query_selector_all("h1, h2, h3") else { return vec![] };
+        let mut hs = vec![];
+        blocks::walk(&self.doc, root, |n| {
+            if n.element_data().is_some_and(|e| matches!(&*e.name.local, "h1" | "h2" | "h3")) {
+                hs.push(n.id);
+            }
+            true
+        });
         hs.iter()
-            .filter(|&&h| is_descendant(&self.doc, h, root))
+            .filter(|&&h| h != root)
             .filter_map(|&h| {
                 let n = self.doc.get_node(h)?;
                 let level = (&*n.element_data()?.name.local)[1..].parse().ok()?;

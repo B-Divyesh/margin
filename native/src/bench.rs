@@ -175,6 +175,7 @@ pub fn bench(args: &Args) -> Result<(), String> {
     let mut doc_height = 0.0;
     let mut boxes = vec![];
     let mut marks = vec![];
+    let mut whole = false;
     futures::executor::block_on(async {
         while let Some(ev) = rx.next().await {
             match ev {
@@ -196,14 +197,13 @@ pub fn bench(args: &Args) -> Result<(), String> {
                 Ev::Layout { height, boxes: b, loaded, .. } => {
                     doc_height = height;
                     boxes = b;
-                    if loaded && first_screen.is_some() {
-                        break;
-                    }
+                    whole |= loaded;
                 }
                 Ev::Error(e) => return Err(e),
                 _ => {}
             }
-            if loaded_at.is_some() && first_screen.is_some() {
+            // the layout of the whole page arrives after the "loaded" mark
+            if loaded_at.is_some() && first_screen.is_some() && whole {
                 // wait for the prefetch to settle
                 let quiet = Instant::now();
                 while quiet.elapsed() < Duration::from_millis(400) {

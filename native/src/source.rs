@@ -164,7 +164,10 @@ pub fn markdown(src: &str) -> String {
 /// order; appending them to it, one after the other, gives the page as written.
 pub struct Chunks {
     pub first: String,
-    pub rest: Vec<String>,
+    /// Each part is cut again into pieces of about PIECE bytes, whole children each: Blitz
+    /// parses a fragment in time that grows with the square of its children (a 512 KB part of
+    /// 17,000 paragraphs took 2.4 s, 24 KB pieces of it 4 ms each).
+    pub rest: Vec<Vec<String>>,
 }
 
 const VOID: &[&str] = &["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr", "param", "keygen"];
@@ -230,13 +233,22 @@ fn next_tag(s: &str, mut i: usize) -> Option<Tag> {
 
 /// split() - cut @html between children of its content element, into parts of at least
 /// @first_bytes (the first), @part_bytes (the second), and twice the part before for each
-/// later one: 24, 24, 48, 96 KB ... (engine.rs NEXT_PART says why).
+/// later one, up to max_part(): 24, 24, 48, 96 KB ... (engine.rs NEXT_PART says why).
 ///
 /// The cut is made on the source text, so the page must nest cleanly inside the content
 /// element: every element opened there is closed, in order, and nothing relies on the parser
 /// closing it. A page that does not is not cut.
 ///
 /// Return: the parts, or None when the page is not cut.
+/// max_part() - the largest part after doubling (engine.rs MAX_PART; MARGIN_NATIVE_MAX_PART
+/// in KB to measure another).
+pub fn max_part() -> usize {
+    std::env::var("MARGIN_NATIVE_MAX_PART").ok().and_then(|v| v.parse::<usize>().ok()).map(|k| k * 1024).unwrap_or(crate::engine::MAX_PART)
+}
+
+/// PIECE - the size of one fragment parsed at a time (Chunks::rest).
+pub const PIECE: usize = 24 * 1024;
+
 pub fn split(html: &str, first_bytes: usize, part_bytes: usize) -> Option<Chunks> {
     let mut found = None;
     for name in ["main", "article", "body"] {
@@ -308,7 +320,7 @@ pub fn split(html: &str, first_bytes: usize, part_bytes: usize) -> Option<Chunks
             cuts.push(c);
             last = c;
             // the parts after the first double in size (engine.rs NEXT_PART)
-            want = if cuts.len() == 1 { part_bytes } else { want * 2 };
+            want = if cuts.len() == 1 { part_bytes } else { (want * 2).min(max_part()) };
         }
     }
     if cuts.is_empty() {
@@ -318,7 +330,16 @@ pub fn split(html: &str, first_bytes: usize, part_bytes: usize) -> Option<Chunks
     let mut rest = vec![];
     for (k, &c) in cuts.iter().enumerate() {
         let e = cuts.get(k + 1).copied().unwrap_or(close_at);
-        rest.push(html[c..e].to_string());
+        let mut pieces = vec![];
+        let mut from = c;
+        for &x in children.iter().filter(|&&x| x > c && x < e) {
+            if x - from >= PIECE {
+                pieces.push(html[from..x].to_string());
+                from = x;
+            }
+        }
+        pieces.push(html[from..e].to_string());
+        rest.push(pieces);
     }
     Some(Chunks { first, rest })
 }
@@ -333,9 +354,28 @@ mod tests {
         let html = format!("<!doctype html><html><head><style>p{{}}</style><script>var a='<main>';</script></head><body><nav><a>x</a></nav><main>{body}</main><footer>f</footer></body></html>");
         let c = split(&html, 200, 300).expect("cut");
         assert!(c.rest.len() > 3);
-        let joined = c.first.replace("</main>", &format!("{}</main>", c.rest.concat()));
+        let joined = c.first.replace("</main>", &format!("{}</main>", c.rest.concat().concat()));
         assert_eq!(joined, html);
     }
+
+    #[test]
+    fn parts_double_and_are_parsed_in_pieces() {
+        let body: String = (0..20000).map(|i| format!("<p>paragraph {i} of the page</p>\n")).collect();
+        let html = format!("<html><body><main>{body}</main></body></html>");
+        let c = split(&html, FIRST_TEST, FIRST_TEST).expect("cut");
+        let sizes: Vec<usize> = c.rest.iter().map(|p| p.iter().map(String::len).sum()).collect();
+        // 24, 48, 96 ... KB, up to MAX_PART
+        assert!(sizes[2] > sizes[1] * 3 / 2 && sizes[1] > sizes[0] * 3 / 2, "{sizes:?}");
+        assert!(sizes.iter().all(|&s| s < crate::engine::MAX_PART + 1024), "{sizes:?}");
+        // each piece holds whole paragraphs, about PIECE bytes
+        for p in c.rest.iter().flatten() {
+            assert!(p.starts_with("<p>") && p.ends_with("</p>\n") && p.len() < PIECE + 64, "{}", p.len());
+        }
+        let joined = c.first.replace("</main>", &format!("{}</main>", c.rest.concat().concat()));
+        assert_eq!(joined, html);
+    }
+
+    const FIRST_TEST: usize = 24 * 1024;
 
     #[test]
     fn implied_end_tags_are_not_cut() {
