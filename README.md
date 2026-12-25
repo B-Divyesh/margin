@@ -3246,7 +3246,8 @@ model for a prompt of the same kind (the script's header gives the two measureme
 | Resolve, a 3.1 MB document (first 256 kB read) | 3.3 ms | `margin codebase FILE` |
 | Resolve, a list of 1,000 linked tools (176 kB); 12,000 distinct links (374 kB) | 1.43 to 1.98 ms; 3.09 to 4.91 ms (9 runs each; table in 7.11.1) | `margin codebase FILE` |
 | `links()`, 10,000 links to 10,000 repositories (736 kB) | 2.48 and 2.49 ms of processor time, best of 25, test alone; 4.18 to 5.01 ms in the whole suite | `cargo test --release ten_thousand -- --nocapture` |
-| Status of a small repository: `git config --list` then `git status` with the filters off | 4, 4, 4 ms (load average 3.0); 19 to 21 ms at load average 5 | `scripts/conntime.mjs` |
+| Status of a small repository: `git config --list` then `git status` with the filters off | 4, 4, 4 ms (load average 3.0); 19 to 21 ms at load average 5; with `GIT_NO_LAZY_FETCH` and the version check, three runs at load average 0.6: 17, 12, 12 / 17, 12, 13 / 17, 14, 12 ms (the first of each includes `git --version`, asked once per process: 2.6 ms) | `scripts/conntime.mjs` |
+| The same two git commands in the shell, 5 runs each | `config --list --null` 2.9 to 3.2 ms; `status` 3.6 to 4.0 ms, the same with `GIT_NO_LAZY_FETCH=1` (3.85 to 3.95 ms) and without (3.88 to 3.98 ms) | `date +%s%N` around each command |
 | GitHub tab, stand-in API: first, kept, refresh with ETag | 29.5, 0.8, 2.0 ms (load average 3.0); earlier 18.1 to 34.2, 0.9 to 2.1, 1.9 to 4.0 ms | `scripts/conntime.mjs` |
 | Opening a document while gh does not answer | 36, 56 and 89 ms (`/api/open`, three runs at load average 4 to 7), 3 to 11 ms (`/connections`) | `test/e2e/connections.test.js` |
 | Real partial clone of BurntSushi/ripgrep, **Clone** to rooted workspace | 1.63 s, 6.8 MB | `scripts/conntime.mjs --real-clone BurntSushi/ripgrep` |
