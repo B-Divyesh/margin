@@ -179,23 +179,52 @@ pub fn confirm(ctx: &Ctx, doc: &str, tool: &str, what: &str, why: &str, cancel: 
 
 // ------------------------------------------------------------------------------------ host
 
+/// Once - the tool calls the reader allowed, by Claude Code's tool_use_id. Claude Code may ask
+/// about one call twice (the PreToolUse hook, then can_use_tool): the second time the reader's
+/// yes answers it, once. Another call, in this turn or a later one, with the same tool and the
+/// same input has an id of its own and asks again: the button says "Allow this once".
+#[derive(Default)]
+pub struct Once(Mutex<Vec<String>>);
+
+impl Once {
+    /// keep() - remember the reader's yes to call @id of @tool. A call without an id is not kept.
+    pub fn keep(&self, id: &str, tool: &str) {
+        if id.is_empty() { return; }
+        let mut a = self.0.lock().unwrap();
+        a.push(format!("{id}\u{1}{tool}"));
+        if a.len() > 20 { a.remove(0); }
+    }
+    /// take() - true if the reader allowed call @id of @tool; the yes is used up.
+    pub fn take(&self, id: &str, tool: &str) -> bool {
+        if id.is_empty() { return false; }
+        let mut a = self.0.lock().unwrap();
+        let key = format!("{id}\u{1}{tool}");
+        match a.iter().position(|k| *k == key) { Some(i) => { a.remove(i); true } None => false }
+    }
+}
+
 /// DocHost - answers the control requests of one document's session.
 pub struct DocHost {
     ctx: Weak<Ctx>,
     doc: Doc,
-    /// Tool calls the reader allowed in the PreToolUse hook: can_use_tool does not ask again.
-    allowed: Mutex<Vec<String>>,
+    /// The folder the session's Claude Code runs in (SessionCfg.cwd): a path a tool call leaves
+    /// out or gives relative is read from here (policy::Scope).
+    cwd: PathBuf,
+    /// The calls the reader allowed in the PreToolUse hook: can_use_tool for the same call does
+    /// not ask again.
+    allowed: Once,
 }
 
 impl DocHost {
-    pub fn new(ctx: &Arc<Ctx>, doc: &Doc) -> Arc<Self> {
-        Arc::new(DocHost { ctx: Arc::downgrade(ctx), doc: doc.clone(), allowed: Mutex::new(vec![]) })
+    /// new() - the host of @doc's session, which runs in @cwd.
+    pub fn new(ctx: &Arc<Ctx>, doc: &Doc, cwd: PathBuf) -> Arc<Self> {
+        Arc::new(DocHost { ctx: Arc::downgrade(ctx), doc: doc.clone(), cwd, allowed: Once::default() })
     }
 
     fn scope(&self) -> Scope {
         let mut roots = vec![crate::work::scratch_dir(&self.doc.id)];
         if let Some(c) = self.ctx.upgrade() { if let Some(r) = c.work.root_of(&self.doc.id) { roots.insert(0, r); } }
-        Scope { doc_dir: self.doc.dir.clone(), roots, secrets: policy::known_secrets() }
+        Scope { doc_dir: self.doc.dir.clone(), roots, cwd: self.cwd.clone(), secrets: policy::known_secrets() }
     }
 
     /// log() - one line in the document's agent.log: every tool call and what was decided.
@@ -204,18 +233,22 @@ impl DocHost {
         if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(f) { let _ = writeln!(file, "{v}"); }
     }
 
-    /// decide() - the policy, and the reader when it asks for a yes. Return: (allowed, reason).
-    fn decide(&self, tool: &str, input: &Value, cancel: &Cancel) -> (bool, String) {
-        let key = format!("{tool}\u{1}{input}");
-        if self.allowed.lock().unwrap().contains(&key) { return (true, "the reader allowed it".into()); }
+    /// decide() - the policy, and the reader when it asks for a yes.
+    /// @id: Claude Code's tool_use_id of the call ("" if it sent none).
+    /// Return: (allowed, reason).
+    fn decide(&self, tool: &str, input: &Value, id: &str, cancel: &Cancel) -> (bool, String) {
+        if self.allowed.take(id, tool) {
+            self.log(json!({ "t": now_ms(), "tool": tool, "tool_use_id": id, "allowed": true, "how": "same call" }));
+            return (true, "allowed (reader, this call)".into());
+        }
         match policy::decide(tool, input, &self.scope()) {
             Decision::Allow => (true, String::new()),
             Decision::Deny(why) => (false, why),
             Decision::Confirm(why) => {
                 let Some(ctx) = self.ctx.upgrade() else { return (false, "Margin is stopping".into()) };
                 let (ok, how) = confirm(&ctx, &self.doc.id, tool, &policy::summary(tool, input), &why, cancel);
-                self.log(json!({ "t": now_ms(), "tool": tool, "confirm": why, "allowed": ok, "how": how }));
-                if ok && how == "reader" { let mut a = self.allowed.lock().unwrap(); a.push(key); if a.len() > 20 { a.remove(0); } }      // only the reader's own yes is remembered: not one given while the question was off
+                self.log(json!({ "t": now_ms(), "tool": tool, "tool_use_id": id, "confirm": why, "allowed": ok, "how": how }));
+                if ok && how == "reader" { self.allowed.keep(id, tool); }      // only the reader's own yes, and only for this call: not one given while the question was off
                 (ok, if ok { format!("allowed ({how})") } else { format!("The reader did not allow this ({why}; {how}).") })
             }
         }
@@ -320,7 +353,7 @@ impl Host for DocHost {
 
     fn permit(&self, req: &Value, cancel: &Cancel) -> Value {
         let tool = req["tool_name"].as_str().unwrap_or("");
-        let (ok, why) = self.decide(tool, &req["input"], cancel);
+        let (ok, why) = self.decide(tool, &req["input"], req["tool_use_id"].as_str().unwrap_or(""), cancel);
         self.log(json!({ "t": now_ms(), "tool": tool, "permit": ok }));
         if ok { json!({ "behavior": "allow", "updatedInput": req["input"] }) } else { json!({ "behavior": "deny", "message": why }) }
     }
@@ -332,7 +365,7 @@ impl Host for DocHost {
         match policy::decide(tool, &input["tool_input"], &self.scope()) {
             Decision::Allow => json!({ "continue": true }),
             _ => {
-                let (ok, why) = self.decide(tool, &input["tool_input"], cancel);
+                let (ok, why) = self.decide(tool, &input["tool_input"], input["tool_use_id"].as_str().unwrap_or(""), cancel);
                 json!({ "hookSpecificOutput": { "hookEventName": "PreToolUse", "permissionDecision": if ok { "allow" } else { "deny" }, "permissionDecisionReason": why } })
             }
         }
@@ -406,6 +439,20 @@ mod tests {
         assert_eq!(cfg.allowed, ["mcp__margin__read_block", "mcp__margin__outline", "mcp__margin__search_doc", "mcp__margin__code_links"], "the read-only tools run without a permission request; reader_profile asks");
         assert_eq!(cfg.sdk_servers, ["margin"]);
         assert_eq!(cfg.hooks, [("PreToolUse".to_string(), ".*".to_string(), "pre".to_string())]);
+    }
+
+    #[test]
+    fn allow_this_once_is_once() {
+        let a = Once::default();
+        a.keep("toolu_1", "Read");
+        assert!(!a.take("toolu_2", "Read"), "another call of the same tool asks again");
+        assert!(!a.take("toolu_1", "Bash"), "the id names one call of one tool");
+        assert!(a.take("toolu_1", "Read"), "Claude Code asking again for the same call: the reader's yes answers it");
+        assert!(!a.take("toolu_1", "Read"), "once");
+        a.keep("", "Read");
+        assert!(!a.take("", "Read"), "a call without an id is never answered from memory");
+        for i in 0..25 { a.keep(&format!("toolu_x{i}"), "Read"); }
+        assert!(!a.take("toolu_x0", "Read") && a.take("toolu_x24", "Read"), "at most 20 are kept, the oldest go first");
     }
 
     #[test]

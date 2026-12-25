@@ -490,8 +490,8 @@ ask box keeps room for 12 characters.
 A question asked while an answer is being written goes into that answer (7.6.5). At the end of
 the row a chip shows the estimated cost of today's Claude calls, or `paused` or `usage limit`
 in its place (7.6.6); a row shorter than 760 px leaves it out. When Claude is about to do
-something that cannot be undone, a line above the row asks first: `Enter` (or `y`) allows,
-`Esc` (or `n`) refuses (7.6.4).
+something that cannot be undone, a line above the row asks first: `Alt+Y` or a click allows,
+`Alt+N` refuses; plain keys never answer it (7.6.4).
 
 `Enter` asks and returns the keys to the document. `Up` in the empty box recalls earlier
 questions. `Esc` in the box leaves the box and nothing else; the next `Esc` stops the pointer,
@@ -2127,6 +2127,12 @@ The shell rules read `~`, `$HOME` and `${HOME}` as the home directory, and follo
 `pushd` along the command line: `cd ~ && rm -rf Music` asks, `cd build && rm -rf out` in the
 workspace does not.
 
+A path a call leaves out or gives relative is read from the folder Claude Code runs in: the
+project's root, or, for a document with no project, the document's folder (the scratch folder
+is never that folder). A `Grep` with no `path` in a document saved right in the home directory
+searches the home directory, and asks; so does `Grep keys` beside a `voice.envFiles` file in
+`keys/`.
+
 A search reads every file below its folder, and Claude Code's `Grep` includes hidden files: a
 `Grep` of `~/.config/margin` with `output_mode` `content` prints the key line of `env`. So a
 search asks when a known credential lies anywhere below the folder searched (`Grep ~`, `Grep
@@ -2168,8 +2174,10 @@ Note: an earlier version focused **Allow** and took a bare `y`: the `y` of a fol
 `test/e2e/agentui.test.js` types a follow-up at 45 ms a key while the line appears and checks
 that the whole text stays in the box and nothing is decided. A line does not
 outlive its turn: when the turn ends, or is stopped, every line still waiting is taken back
-(refused, `"how":"withdrawn"`). An action the reader allowed is not asked about again in that
-session; one allowed only because the question was off is. **Settings, Ask before Claude
+(refused, `"how":"withdrawn"`). **Allow** holds for that one tool call (its `tool_use_id`):
+when Claude Code asks about the same call a second time (the hook, then `can_use_tool`), the
+reader's yes answers it once, and `agent.log` notes it (`"how":"same call"`). The same action
+in another call, in this turn or a later one, asks again. **Settings, Ask before Claude
 sends, deletes ...** turns the question off: everything is then allowed, and the log still
 names what would have been asked (`"how":"off"`).
 
@@ -3851,12 +3859,14 @@ Not measured: the real GitHub API from Margin, `claude mcp list` with the reader
 
 ## 10. Tests
 
-    cargo test                            # 130 tests: HTTP parser, reply parser, store, speech text, terminal,
+    cargo test                            # 132 tests: HTTP parser, reply parser, store, speech text, terminal,
                                           #   document triage, index, links, credential hiding, typed paths, editor
                                           #   excerpt, plugin commands, prompts, coach filter and ceilings, window
                                           #   class, browser arguments, profile, recording storage, control protocol,
                                           #   message ids, model switches, permission policy, credential
                                           #   folders and files, searches of folders that hold them,
+                                          #   paths read from the session's folder (no project: the
+                                          #   document's), an allow kept for its one call only,
                                           #   patterns and variables in the shell, the home directory
                                           #   by other names, reader line
                                           #   (odd lowercase lengths, statements the reader made), usage and the
@@ -3870,7 +3880,7 @@ Not measured: the real GitHub API from Margin, `claude mcp list` with the reader
     node --test test/unit/                # 129 tests: design tokens, time filter, word differences, placement, scenes, marks, contrast, fuzzy match,
                                           #   highlighter, coach policy, gaze (simulator, model, learning, scroll
                                           #   rules, recording and evaluator), focus vote, forge links
-    node --test --test-concurrency=1 test/e2e/     # 250 browser, launcher and protocol tests when run
+    node --test --test-concurrency=1 test/e2e/     # 252 browser, launcher and protocol tests when run
                                           #   (some files run one test() in a loop); 7 of them
                                           #   skip without MARGIN_E2E_LIVE=1, 3 without the
                                           #   face picture test/.cache/portrait.jpg
@@ -3883,7 +3893,7 @@ Not measured: the real GitHub API from Margin, `claude mcp list` with the reader
 | File | Tests | Subject |
 |------|-------|---------|
 | `test/e2e/core.test.js` | 13 | open, ask, the six kinds of edit, hiding by time, security headers |
-| `test/e2e/agent.test.js` | 15 | no browser: the control protocol (flags, `initialize`, hooks, the in-process tools), the policy and its question, Stop without a new process, a question during an answer, Deeper with `set_model`, Deeper asked during an answer (a turn of its own, in order), Stop while a Deeper question and another wait (all three end, the waiting ones write nothing), the Expand limits, the reader line (earlier questions only), usage and its ceiling, a usage limit, the connectors session (none without a connector switched on for the document; `--disallowedTools` names the others, and a call to one of them is refused), Stop during the connectors look-up, a model chosen and then the default again, a confirm line withdrawn by Stop |
+| `test/e2e/agent.test.js` | 17 | no browser: the control protocol (flags, `initialize`, hooks, the in-process tools), the policy and its question, **Allow** for one call only (Claude Code asking twice about it is asked once; the same read in each later turn asks again), a `Grep` with no path or a relative one in a document with no project (judged from the document's folder, where Claude Code runs), Stop without a new process, a question during an answer, Deeper with `set_model`, Deeper asked during an answer (a turn of its own, in order), Stop while a Deeper question and another wait (all three end, the waiting ones write nothing), the Expand limits, the reader line (earlier questions only), usage and its ceiling, a usage limit, the connectors session (none without a connector switched on for the document; `--disallowedTools` names the others, and a call to one of them is refused), Stop during the connectors look-up, a model chosen and then the default again, a confirm line withdrawn by Stop |
 | `test/e2e/agentui.test.js` | 8 | the same in the page: an Expand block opened and remembered; the confirm line, which keeps no keys: a follow-up typed at 45 ms a key while it appears stays whole in the ask box, `Alt+N` refuses, `y`, `Enter`, `n` and an early `Alt+Y` do nothing, a click allows, Stop takes it back; **Deeper**, a question typed during an answer, a question typed right after Stop, Stop while a Deeper question and another wait (all three end, the answer is cut, neither waiting question is answered), the usage chip and the new settings |
 | `test/e2e/stopsteer.test.js` | 8 | no browser: a question steered into a turn and then Stop, and a question right after Stop, each against three stand-ins (one that cancels queued questions, one that names them but does not cancel, one that names nothing); every later answer must stay under its own question; the process is kept, or ended when a question is left over |
 | `test/e2e/edits.test.js` | 22 | marks and labels (a rewrite's label on one line in Markdown and plain text), gloss as a button, original of a rewrite, notes on a rewritten list item, remove and undo, an edit still being written, ticks, next edit, a folded part of the page, palette and contrast on three pages, pages with a gradient or colours in oklch, reduced motion |

@@ -1130,17 +1130,28 @@ function nudgeSplit(by) {
 	split.addEventListener('pointerup', end); split.addEventListener('pointercancel', end);
 }
 
-function openSettings() {
+/**
+ * openSettings() - fill the Settings dialog, then open it.
+ *
+ * What Margin knows of the reader (GET /api/reader) is read before showModal(): a line written
+ * into #set-reader after the dialog opened moved every control below it down, under the footer
+ * where Tab had just scrolled the focused one clear. Nothing in the dialog changes height while
+ * it is open, except when the reader clears that line. An answer that takes over 1.5 s is not
+ * waited for and not used.
+ */
+let settingsOpening = false;
+async function openSettings() {
+	if ($('settings-dlg').open || settingsOpening) return;
+	settingsOpening = true;
 	$('set-model').value = app.settings.model; $('set-effort').value = app.settings.effort; $('set-scroll').value = app.settings.eyeScroll; $('set-gazedot').checked = !!app.settings.gazeDot;
 	$('set-coach').value = ['eager', 'off'].includes(app.settings.coach) ? app.settings.coach : 'calm';
 	const a = app.server?.agent || {};
 	$('set-confirm').checked = a.confirm !== false; $('set-connectors').checked = !!a.connectors;
 	$('set-ceiling').value = a.ceilingPercent ?? ''; $('set-daily').value = a.dailyUsd ?? '';          // empty: no ceiling
-	$('set-reader').textContent = '';
-	getJson('/api/reader' + (app.doc ? '?doc=' + app.doc.id : '')).then(p => {
-		$('set-know').value = p.stated || '';
-		$('set-reader').textContent = p.line ? 'Sent with each question: ' + p.line : 'Nothing is known about you yet; questions go to a median technical reader.';
-	}).catch(() => {});
+	const p = await Promise.race([getJson('/api/reader' + (app.doc ? '?doc=' + app.doc.id : '')).catch(() => null), new Promise(f => setTimeout(f, 1500, null))]);
+	$('set-know').value = $('set-know').dataset.was = p?.stated || '';          // Done sends it only when the reader changed it
+	$('set-reader').textContent = !p ? 'What Margin knows about you could not be read.' : p.line ? 'Sent with each question: ' + p.line : 'Nothing is known about you yet; questions go to a median technical reader.';
+	settingsOpening = false;
 	$('settings-dlg').showModal();
 }
 $('set-reader-clear').addEventListener('click', async () => {
@@ -1156,7 +1167,8 @@ function closeSettings(save) {
 		const daily = $('set-daily').value.trim(), ceiling = $('set-ceiling').value.trim();
 		postJson('/api/agent/settings', { confirm: $('set-confirm').checked, connectors: $('set-connectors').checked, ceilingPercent: ceiling === '' ? null : Math.min(100, Math.max(1, +ceiling || 70)), dailyUsd: daily === '' ? null : Math.max(0, +daily) })
 			.then(r => { if (app.server) app.server.agent = r.settings; app.usage = r.usage; drawUsage(); askExtras(false); if (app.doc) app.offerPanes(app.doc); }).catch(err => toast('Settings not saved: ' + err.message));
-		postJson('/api/reader', { stated: $('set-know').value.trim() }).catch(() => {});
+		const know = $('set-know').value.trim();
+		if (know !== ($('set-know').dataset.was || '').trim()) postJson('/api/reader', { stated: know }).catch(() => {});          // not when it could not be read: an empty box would erase it
 		for (const x of app.extensions) x.onSettings?.(app.settings);
 	}
 	$('settings-dlg').close();

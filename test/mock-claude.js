@@ -35,7 +35,11 @@
  *   read block          mcp__margin__read_block of the focus block, then a note with its length
  *   i know              mcp__margin__reader_profile {said} (not pre-allowed: asks can_use_tool first)
  *   my key              Read of ~/.ssh/id_ed25519: the PreToolUse hook decides (the reader is asked);
- *                       "my key, after a pause" asks only after 700 ms (the reader is typing by then)
+ *                       "my key, after a pause" asks only after 700 ms (the reader is typing by then);
+ *                       "my key, ask twice" also sends can_use_tool for the same call after the hook
+ *                       allowed it, as Claude Code may for a tool that is not pre-allowed
+ *   search my notes     Grep {pattern: VOICE_KEY} with no path: Claude Code searches the folder it runs in
+ *   search the keys     Grep {pattern: VOICE_KEY, path: "keys"}: a path relative to that folder
  *   usage limit         a rate_limit_event "rejected" and a failed result that names the limit
  *   anything else       <note>
  *
@@ -226,8 +230,9 @@ async function startMcp() {
 }
 
 /** useTool() - one tool call as Claude Code makes it: the PreToolUse hook, a permission when the tool is not allowed, then the call.
+ *  @o.recheck: ask can_use_tool for the call also after the hook allowed it.
  *  An interrupt ends the wait for any of them at once, as it does in Claude Code (no control_cancel_request is sent). */
-async function useTool(name, input) {
+async function useTool(name, input, o = {}) {
 	const tool_use_id = `toolu_mock${++seq}`;
 	const me = running, stopped = { stopped: true };
 	const request = body => me ? Promise.race([ask(body), me.stopped.then(() => stopped)]) : ask(body);
@@ -239,11 +244,11 @@ async function useTool(name, input) {
 		const d = r.hookSpecificOutput?.permissionDecision;
 		if (d) decided = { allow: d === 'allow', why: r.hookSpecificOutput.permissionDecisionReason || '' };
 	}
-	if (!decided && !allowed.includes(name) && !/^(Read|Grep|Glob)$/.test(name)) {
+	if (!decided && !allowed.includes(name) && !/^(Read|Grep|Glob)$/.test(name) || o.recheck && decided?.allow) {
 		if (promptTool !== 'stdio') decided = { allow: false, why: 'no permission prompt tool' };
 		else { const r = await request({ subtype: 'can_use_tool', tool_name: name, input, tool_use_id, permission_suggestions: [] }); if (r === stopped) return { text: 'interrupted', err: true }; decided = { allow: r.behavior === 'allow', why: r.message || '' }; }
 	}
-	log({ tool: name, decided });
+	log({ tool: name, tool_use_id, decided });
 	let result = { text: 'ok', err: false };
 	if (decided && !decided.allow) result = { text: `denied: ${decided.why}`, err: true };
 	else if (name.startsWith('mcp__')) {
@@ -275,9 +280,13 @@ async function toolReply(text) {
 		const r = await useTool('mcp__margin__reader_profile', { said: `knows ${said}` });
 		return { text: `<note after="${id}"><p>Noted${r.err ? ' (refused)' : ''}: ${esc(r.text.split('\n')[0]).slice(0, 120)}</p></note>` };
 	}
+	if (/search my notes|search the keys/.test(question)) {
+		const r = await useTool('Grep', { pattern: 'VOICE_KEY', output_mode: 'content', ...(/search the keys/.test(question) ? { path: 'keys' } : {}) });
+		return { text: `<note after="${id}"><p>${r.err ? 'The search was refused: ' + esc(r.text).slice(0, 160) : 'The search ran.'}</p></note>` };
+	}
 	if (/my key/.test(question)) {
 		if (/after a pause/.test(question)) await sleep(700);
-		const r = await useTool('Read', { file_path: `${process.env.HOME}/.ssh/id_ed25519` });
+		const r = await useTool('Read', { file_path: `${process.env.HOME}/.ssh/id_ed25519` }, { recheck: /ask twice/.test(question) });
 		return { text: `<note after="${id}"><p>${r.err ? 'The reader refused: ' + esc(r.text).slice(0, 140) : 'The key was read.'}</p></note>` };
 	}
 	return null;

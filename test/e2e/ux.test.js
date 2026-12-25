@@ -919,39 +919,55 @@ test('Settings has a name; Esc and Cancel change nothing, Done saves', async () 
 	assert.equal((await effort()).now, was);
 	// in a quarter tile the dialog is taller than the window and scrolls; Done and Cancel stay in view at its foot
 	await size(944, 504);
-	await r.page.keyboard.press(',');
-	await r.page.waitForFunction(() => document.getElementById('settings-dlg').open);
-	const foot = () => r.ev(() => { const d = document.getElementById('settings-dlg'), b = document.getElementById('set-done').getBoundingClientRect(), q = d.getBoundingClientRect();
-		return { scrolls: d.scrollHeight - d.clientHeight, inside: b.top >= q.top && b.bottom <= q.bottom + 0.5, hit: document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2)?.id }; });
-	const f = await foot();
-	assert.ok(f.scrolls > 0, `at 944 x 504 the dialog scrolls (by ${f.scrolls} px)`);
-	assert.deepEqual([f.inside, f.hit], [true, 'set-done'], 'Done is in view and on top before any scrolling');
-	await r.ev(() => { const d = document.getElementById('settings-dlg'); d.scrollTop = d.scrollHeight / 2; });
-	assert.deepEqual(await foot().then(g => [g.inside, g.hit]), [true, 'set-done'], 'and halfway down');
-	// every control reached by Tab, either way, is scrolled clear of the footer with its focus ring whole: nothing is focused under it (WCAG 2.2, 2.4.11)
-	await r.ev(() => { document.getElementById('settings-dlg').scrollTop = 0; document.getElementById('set-model').focus(); });
-	const stop = () => r.ev(() => {
-		const d = document.getElementById('settings-dlg'), e = document.activeElement, q = e.getBoundingClientRect(), ft = d.querySelector('.dlg-end').getBoundingClientRect().top, top = d.getBoundingClientRect().top + d.clientTop;
-		const cs = getComputedStyle(e), ring = cs.outlineStyle === 'none' ? 0 : parseFloat(cs.outlineWidth) + parseFloat(cs.outlineOffset);
-		const hit = document.elementFromPoint(q.left + q.width / 2, q.top + q.height / 2);
-		return { id: e.id || e.tagName, inDlg: d.contains(e), inFoot: !!e.closest('.dlg-end'), clear: q.bottom + ring <= ft + 0.5 && q.top - ring >= top - 0.5, onTop: !!hit && (hit === e || e.contains(hit)), scrolled: d.scrollTop };
-	});
-	const stops = [];
-	for (const back of [false, true]) {
-		for (let i = 0; i < 30; i++) {
-			if (back) await chord(['Shift'], 'Tab'); else await r.page.keyboard.press('Tab');
-			const s = await stop();
-			if (!s.inDlg || (back && s.id === 'set-model')) break;
-			stops.push({ ...s, back });
-			if (!back && s.id === 'set-cancel') break;
+	try {
+		await r.ev(() => {
+			const d = document.getElementById('settings-dlg');
+			window.__readerAtOpen = null;
+			new MutationObserver((_, mo) => { if (d.open) { window.__readerAtOpen = document.getElementById('set-reader').textContent; mo.disconnect(); } }).observe(d, { attributes: true, attributeFilter: ['open'] });
+		});
+		await r.page.keyboard.press(',');
+		await r.page.waitForFunction(() => document.getElementById('settings-dlg').open);
+		// the reader line is in place when the dialog opens: nothing below it moves while Tab goes through
+		await r.page.waitForFunction(() => document.getElementById('set-reader').textContent.trim() !== '', { timeout: 3000 });
+		assert.ok((await r.ev(() => window.__readerAtOpen))?.trim(), 'the reader line was filled before the dialog opened, not after');
+		const foot = () => r.ev(() => { const d = document.getElementById('settings-dlg'), b = document.getElementById('set-done').getBoundingClientRect(), q = d.getBoundingClientRect();
+			return { scrolls: d.scrollHeight - d.clientHeight, inside: b.top >= q.top && b.bottom <= q.bottom + 0.5, hit: document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2)?.id }; });
+		const f = await foot();
+		assert.ok(f.scrolls > 0, `at 944 x 504 the dialog scrolls (by ${f.scrolls} px)`);
+		assert.deepEqual([f.inside, f.hit], [true, 'set-done'], 'Done is in view and on top before any scrolling');
+		await r.ev(() => { const d = document.getElementById('settings-dlg'); d.scrollTop = d.scrollHeight / 2; });
+		assert.deepEqual(await foot().then(g => [g.inside, g.hit]), [true, 'set-done'], 'and halfway down');
+		// every control reached by Tab, either way, is scrolled clear of the footer with its focus ring whole: nothing is focused under it (WCAG 2.2, 2.4.11)
+		await r.ev(() => { document.getElementById('settings-dlg').scrollTop = 0; document.getElementById('set-model').focus(); });
+		const stop = () => r.ev(() => {
+			const d = document.getElementById('settings-dlg'), e = document.activeElement, q = e.getBoundingClientRect(), ft = d.querySelector('.dlg-end').getBoundingClientRect().top, top = d.getBoundingClientRect().top + d.clientTop;
+			const cs = getComputedStyle(e), ring = cs.outlineStyle === 'none' ? 0 : parseFloat(cs.outlineWidth) + parseFloat(cs.outlineOffset);
+			const hit = document.elementFromPoint(q.left + q.width / 2, q.top + q.height / 2);
+			return { id: e.id || e.tagName, inDlg: d.contains(e), inFoot: !!e.closest('.dlg-end'), clear: q.bottom + ring <= ft + 0.5 && q.top - ring >= top - 0.5, onTop: !!hit && (hit === e || e.contains(hit)), scrolled: d.scrollTop };
+		});
+		const stops = [];
+		for (const back of [false, true]) {
+			for (let i = 0; i < 30; i++) {
+				if (back) await chord(['Shift'], 'Tab'); else await r.page.keyboard.press('Tab');
+				const s = await stop();
+				if (!s.inDlg || (back && s.id === 'set-model')) break;
+				stops.push({ ...s, back });
+				if (!back && s.id === 'set-cancel') break;
+			}
 		}
+		const hidden = stops.filter(s => !s.inFoot && !(s.clear && s.onTop)).map(s => `${s.id}${s.back ? ' (Shift+Tab)' : ''}`);
+		assert.ok(stops.length >= 10 && stops.some(s => s.scrolled > 0), `Tab went through the dialog and scrolled it (${stops.map(s => s.id).join(' ')})`);
+		assert.deepEqual(hidden, [], 'no focused control sits under the footer or off the dialog');
+		await r.page.keyboard.press('Escape');
+		await r.page.waitForFunction(() => !document.getElementById('settings-dlg').open);
+	} finally {
+		// a failure above must not leave the dialog open or the window small for the tests after this one
+		if (await r.ev(() => document.getElementById('settings-dlg').open)) {
+			await r.page.keyboard.press('Escape');
+			await r.page.waitForFunction(() => !document.getElementById('settings-dlg').open, { timeout: 2000 }).catch(() => r.ev(() => document.getElementById('settings-dlg').close()));
+		}
+		await size(1280, 800);
 	}
-	const hidden = stops.filter(s => !s.inFoot && !(s.clear && s.onTop)).map(s => `${s.id}${s.back ? ' (Shift+Tab)' : ''}`);
-	assert.ok(stops.length >= 10 && stops.some(s => s.scrolled > 0), `Tab went through the dialog and scrolled it (${stops.map(s => s.id).join(' ')})`);
-	assert.deepEqual(hidden, [], 'no focused control sits under the footer or off the dialog');
-	await r.page.keyboard.press('Escape');
-	await r.page.waitForFunction(() => !document.getElementById('settings-dlg').open);
-	await size(1280, 800);
 });
 
 test('the shell takes the brightness of the document it frames, not of the system', async () => {

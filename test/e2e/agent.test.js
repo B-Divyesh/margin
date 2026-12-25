@@ -152,6 +152,69 @@ test('an action on credentials asks the reader; a refusal goes back to Claude, t
 	assert.match(agentLog, /"allowed":true,"confirm":"reads .*id_ed25519, which holds credentials","how":"off"/);
 });
 
+test('"Allow this once" is once: Claude Code asking again for the same call is answered, the same read in the next turn asks again', async () => {
+	const lines = [];
+	for (const [turn, question] of [['tonce1', 'show me my key, ask twice'], ['tonce2', 'show me my key'], ['tonce3', 'show me my key']]) {
+		const n0 = stream.all.length, n = log().length;
+		await post(server, `/api/doc/${doc.id}/ask`, { turn, question, focus: FOCUS });
+		const k = await stream.wait(e => e.kind === 'agent' && e.type === 'confirm' && stream.all.indexOf(e) >= n0);
+		assert.match(k.why, /^reads .*\.ssh\/id_ed25519, which holds credentials$/, `${turn}: the line again`);
+		assert.deepEqual((await post(server, `/api/doc/${doc.id}/confirm`, { id: k.id, allow: true })).json, { ok: true });
+		const end = await stream.wait(e => e.turn === turn && e.type === 'turn_end');
+		assert.equal(end.ok, true);
+		assert.match(stream.all.find(e => e.turn === turn && e.type === 'end').content, /The key was read/);
+		assert.equal(stream.since(n0).filter(e => e.type === 'confirm').length, 1, `${turn}: one line`);
+		const read = log().slice(n).find(l => l.tool === 'Read');
+		lines.push({ turn, id: read.tool_use_id, asked: log().slice(n).filter(l => ['hook_callback', 'can_use_tool'].includes(l.asked)).map(l => l.asked), decided: read.decided });
+	}
+	assert.deepEqual(lines[0].asked, ['hook_callback', 'can_use_tool'], 'Claude Code asked twice about the first call');
+	assert.equal(lines[0].decided.allow, true, 'the second time the reader\'s yes answered it, without a second line');
+	for (const l of lines.slice(1)) assert.deepEqual([l.asked, l.decided.allow], [['hook_callback'], true], `${l.turn}: asked in the hook`);
+	assert.equal(new Set(lines.map(l => l.id)).size, 3, 'three calls, three ids');
+	// agent.log: each line the reader answered, and the call answered from the reader's yes
+	const agentLog = fs.readFileSync(path.join(server.dir, 'data/docs', doc.id, 'agent.log'), 'utf8').trim().split('\n').map(l => JSON.parse(l));
+	for (const l of lines) assert.ok(agentLog.some(x => x.tool === 'Read' && x.tool_use_id === l.id && x.confirm && x.allowed === true && x.how === 'reader'), `${l.turn}: the reader's yes is logged`);
+	assert.deepEqual(agentLog.filter(x => x.how === 'same call').map(x => [x.tool, x.tool_use_id, x.allowed]), [['Read', lines[0].id, true]], 'the cached allow is logged, once');
+});
+
+test('no project: a Grep with no path, or a relative one, is judged from the document\'s folder, where Claude Code runs', async () => {
+	// the voice key the settings name lies in a folder below the document's; the document has no project
+	const dir = path.dirname(file), keys = path.join(dir, 'keys'), key = path.join(keys, 'voice.txt');
+	const cfg = path.join(server.dir, 'config/config.json');
+	fs.mkdirSync(keys, { recursive: true });
+	fs.writeFileSync(key, 'VOICE_KEY=e2e-not-a-key\n');
+	fs.mkdirSync(path.dirname(cfg), { recursive: true });
+	fs.writeFileSync(cfg, JSON.stringify({ voice: { envFiles: [key] } }));
+	try {
+		assert.equal(starts().at(-1).cwd, dir, 'no project: Claude Code runs in the document\'s folder');
+		const esc = s => s.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
+		for (const [turn, question, why] of [
+			['tgrep1', 'search my notes for the voice key', new RegExp(`^searches ${esc(dir)}, which holds credentials \\(keys/voice\\.txt\\)$`)],
+			['tgrep2', 'search the keys folder for the voice key', /^searches keys, which holds credentials \(voice\.txt\)$/],
+		]) {
+			const n0 = stream.all.length, n = log().length;
+			await post(server, `/api/doc/${doc.id}/ask`, { turn, question, focus: FOCUS });
+			const k = await stream.wait(e => e.kind === 'agent' && e.type === 'confirm' && stream.all.indexOf(e) >= n0);
+			assert.equal(k.tool, 'Grep');
+			assert.match(k.why, why, question);
+			await post(server, `/api/doc/${doc.id}/confirm`, { id: k.id, allow: false });
+			const end = await stream.wait(e => e.turn === turn && e.type === 'turn_end');
+			assert.equal(end.ok, true);
+			assert.match(stream.all.find(e => e.turn === turn && e.type === 'end').content, /The search was refused/);
+			assert.equal(log().slice(n).find(l => l.tool === 'Grep').decided.allow, false, 'nothing was searched');
+		}
+		// the same search with no key file named in the settings: nothing to guard, it runs
+		fs.writeFileSync(cfg, JSON.stringify({}));
+		const n0 = stream.all.length;
+		const r = await q('search my notes for the voice key');
+		assert.match(r.ops.find(o => o.tag === 'note').content, /The search ran/);
+		assert.ok(!stream.since(n0).some(e => e.type === 'confirm'));
+	} finally {
+		fs.rmSync(cfg, { force: true });
+		fs.rmSync(keys, { recursive: true, force: true });
+	}
+});
+
 test('Stop interrupts the turn and keeps the process; the next question runs in it', async () => {
 	const before = starts().length;
 	const turn = 'tslow9';

@@ -177,7 +177,7 @@ impl Ctx {
         }
         let resume = old.as_ref().filter(|s| s.cfg.cwd == cfg.cwd).and_then(|s| s.session_id());     // a conversation belongs to its directory
         if let Some(s) = old { s.close(); }
-        let host: Arc<dyn claude::Host> = crate::agent::DocHost::new(self, doc);
+        let host: Arc<dyn claude::Host> = crate::agent::DocHost::new(self, doc, cfg.cwd.clone());       // the policy reads paths from where the session runs
         let s = Arc::new(Session::with_host(cfg, resume, Some(host)));
         sessions.insert(doc.id.clone(), s.clone());
         drop(sessions);

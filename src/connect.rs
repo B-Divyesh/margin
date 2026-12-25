@@ -83,7 +83,7 @@ fn session(ctx: &Arc<Ctx>, doc: &Doc, deny: &[String]) -> Arc<Session> {
         if s.cfg == want { return s.clone(); }
         s.close();
     }
-    let host: Arc<dyn crate::claude::Host> = Arc::new(PolicyHost(DocHost::new(ctx, doc)));
+    let host: Arc<dyn crate::claude::Host> = Arc::new(PolicyHost(DocHost::new(ctx, doc, want.cwd.clone())));
     let s = Arc::new(Session::with_host(want, None, Some(host)));
     all.insert(doc.id.clone(), s.clone());
     s
