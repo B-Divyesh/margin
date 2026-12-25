@@ -4244,6 +4244,23 @@ Fields the server added in this build and the window does not read (`connections
 answer of `/api/open`, `own` in the question, `usage` in `turn_end`) are left alone; a question
 from the window counts as the reader's own.
 
+**From the launcher.** `margin --native FILE` opens the document in margin-native instead of the
+browser window; `MARGIN_ENGINE` (`web`, `native`, `auto`) or `"window": {"engine": ...}` in
+`config.json` chooses the same, `--web` and `--native` override both, and the default stays
+`web`. `auto` is native when a display and margin-native are there. The launcher looks for
+margin-native at `$MARGIN_NATIVE`, beside `margin`, in `native/target/release`, then on `PATH`,
+starts it in a session of its own (output in `native.log` in the state directory) and waits
+for its ready byte on `MARGIN_READY_FD`: the first frame painted. It opens the web window
+instead, and says why (with `notify-send` when no terminal shows it), when no display is
+reachable, margin-native is missing, it exits non-zero before it is ready, or no byte comes
+in 20 s ("waiting for the native window" after 3 s).
+
+**Files a document may read.** A `file:` URL in a document (an image, a style sheet, an
+`@import`, an `@font-face`) is read only from the document's own folder: canonical path inside
+it, a regular file (not `/dev/zero`, a FIFO or a directory), at most 32 MiB per resource and
+256 MiB per document. Anything else is left out and counted; the document still opens. Fonts
+are bundled in the binary; nothing is fetched from the network.
+
 ### 13.2 The end-to-end check
 
 `margin-shots --ask` (`native/x shots ask`) drives the real window, drawn by gpui's headless renderer, against a Margin

@@ -211,8 +211,12 @@ Every build goes through ``native/x``::
   peak memory (``os.wait4()``'s ``ru_maxrss``). ``tools/memlog`` samples a cgroup's
   memory every second (7.5).
 
+- logs a failed cargo run too (its status in the log), and holds the lock on a descriptor
+  no program it starts inherits (cargo, margin-shots, the ``margin serve`` it starts).
+
 Note: worktrees share one target directory through ``CARGO_TARGET_DIR``; the lock keeps
-two builds from replacing each other's binaries.
+two builds from replacing each other's binaries. In a git worktree ``native/x`` refuses to
+build unless ``CARGO_TARGET_DIR`` is set: there is disk for one target directory.
 
 3. Design
 ---------
@@ -577,7 +581,23 @@ connected for its linger time. On its own thread the client then:
     POST  /api/doc/:id/edits           a finished edit
     PATCH /api/doc/:id/edits/:eid      {removed}, {pick}, {undone}
 
-Every request carries ``x-margin-token`` and goes to 127.0.0.1 only. When the event
+Every request carries ``x-margin-token`` and a ``Content-Length`` and goes to 127.0.0.1
+only; requests share one keep-alive connection, opened again when the server has closed it.
+
+A ``file:`` URL in the document is read by ``crates/doc/src/net.rs`` only inside the
+document's folder (native-plan 2.8)::
+
+    canonical path inside the folder ── opened O_NONBLOCK, its /proc/self/fd path inside
+    ── fstat: a regular file ── at most 32 MiB (Read::take) ── at most 256 MiB per document
+
+A refusal leaves the resource out and is counted (``LocalNet::refused``); a document without
+a folder (a README, a plugin pane) reads no file. ``crates/doc/tests/contain.rs`` opens a
+page asking for ``/dev/zero``, a FIFO, ``../``, an absolute path, a link out and a 40 MiB
+file beside one image inside the folder, which still loads.
+
+When ``margin --native FILE`` started the window, ``MARGIN_READY_FD`` names a pipe:
+``crates/shell/src/ready.rs`` writes one byte when the reader paints its first frame, and the
+launcher opens the web window instead if the process ends before it (README 13.1). When the event
 stream ends, the client looks for the server again every 3 s, opens the document again and
 resynchronises the edits; answers being written are reported as lost. Until the server
 answers, the page reads as before and the ask bar says why asking is off. Confirmations
