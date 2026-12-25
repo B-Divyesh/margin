@@ -2,6 +2,7 @@
  * live.test.js - the same gestures against the real services. Opt-in.
  *
  *   MARGIN_E2E_LIVE=1                      use the signed-in `claude` command (a few small questions)
+ *   MARGIN_LIVE_MODEL=haiku                the model to ask (claude.model); Claude Code's default without it
  *   MARGIN_LIVE_VOICE_ENV=/path/to/file    env file holding MISTRAL_API_KEY, to test real speech too
  *
  * The test prints the latencies it measures. Nothing here runs by default.
@@ -23,7 +24,8 @@ before(async () => {
 	if (!LIVE) return;
 	const dir = fs.mkdtempSync(path.join(CACHE, 'live-'));
 	fs.mkdirSync(path.join(dir, 'config'), { recursive: true });
-	if (VOICE) fs.writeFileSync(path.join(dir, 'config/config.json'), JSON.stringify({ voice: { envFiles: [VOICE] } }));
+	const config = { ...(VOICE ? { voice: { envFiles: [VOICE] } } : {}), ...(process.env.MARGIN_LIVE_MODEL ? { claude: { model: process.env.MARGIN_LIVE_MODEL } } : {}) };
+	if (Object.keys(config).length) fs.writeFileSync(path.join(dir, 'config/config.json'), JSON.stringify(config));
 	server = await startServer({ live: true, dir, env: { MISTRAL_API_KEY: '' } });
 	let audio;
 	if (VOICE) {                                         // the microphone will play a sentence synthesised by the same service

@@ -52,6 +52,7 @@ pub fn dirs() -> &'static Dirs {
                 None => home().join(fallback).join("margin"),
             }
         };
+        if cfg!(test) { sweep_unit_dirs(); }
         let d = Dirs {
             data: pick("MARGIN_DATA_DIR", "XDG_DATA_HOME", ".local/share"),
             state: pick("MARGIN_STATE_DIR", "XDG_STATE_HOME", ".local/state"),
@@ -61,6 +62,17 @@ pub fn dirs() -> &'static Dirs {
         for p in [&d.data, &d.state, &d.cache, &d.config] { mkdirs(p); }
         d
     })
+}
+
+/// sweep_unit_dirs() - remove the margin-unit-<pid> directories of unit test runs that have
+/// ended (no process with that id is left): a test process cannot remove its own at exit.
+fn sweep_unit_dirs() {
+    let Ok(list) = fs::read_dir(std::env::temp_dir()) else { return };
+    for e in list.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(pid) = name.strip_prefix("margin-unit-").and_then(|p| p.parse::<u32>().ok()) else { continue };
+        if pid != std::process::id() && !Path::new(&format!("/proc/{pid}")).exists() && e.file_type().is_ok_and(|t| t.is_dir()) { let _ = fs::remove_dir_all(e.path()); }
+    }
 }
 
 pub fn mkdirs(p: &Path) {
@@ -267,7 +279,16 @@ fn default_config() -> Value {
     json!({
         // Claude Code CLI. model "" means the CLI's own default model.
         // settingSources is passed as --setting-sources: "" loads no settings file, hook or CLAUDE.md; null leaves the flag out.
-        "claude": { "command": "claude", "model": "", "effort": "low", "idleMinutes": 10, "prewarm": false, "settingSources": "" },
+        // tools: built-in tools of the note-writing session (Margin's own tools come with it). deeperModel: the model of a
+        // Deeper turn, switched with set_model in the same process ("" asks for high effort in a new process instead).
+        // maxLive: Claude processes kept at once (each holds about 100 MB). plugin: pass share/margin-plugin with --plugin-dir.
+        "claude": { "command": "claude", "model": "", "effort": "low", "idleMinutes": 10, "prewarm": false, "settingSources": "", "tools": "Read,Grep,Glob,Task,Skill", "deeperModel": "opus", "maxLive": 3, "plugin": true },
+        // Permissions: ask the reader before an action that cannot be undone (send, delete outside the document, pay, credentials).
+        "agent": { "confirm": true, "confirmSeconds": 120 },
+        // Usage governor: background work pauses at this percent of a plan window, or at this estimated cost today (null: none).
+        "usage": { "ceilingPercent": 70, "dailyUsd": null, "readClaudeMeter": true },
+        // claude.ai connectors, in a separate session with the user settings source. Off until switched on.
+        "connectors": { "enabled": false, "model": "haiku", "tools": "ToolSearch", "settingSources": "user", "timeoutSeconds": 90 },
         // Speech. envFiles are searched for MISTRAL_API_KEY when the variable is not in the environment.
         "voice": { "envFiles": ["~/.config/margin/env"], "ttsModel": "voxtral-mini-tts-2603", "sttModel": "voxtral-mini-latest", "voice": "Paul - Neutral", "language": "en" },
         // Directories searched for git repositories when a document is matched to a project.

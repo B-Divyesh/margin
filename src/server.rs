@@ -11,7 +11,7 @@
 //!   - every later request must send that cookie (or the x-margin-token header);
 //!   - the Host header must name this server (stops DNS rebinding);
 //!   - writes with an Origin header must come from this origin (stops cross-site requests).
-use crate::claude::{self, Session, SessionCfg};
+use crate::claude::{self, Session, TurnOpts};
 use crate::http::{Body, Request, Response};
 use crate::util::{config, ct_eq, dirs, inside, now_ms, random_hex, read_json, write_atomic};
 use crate::{assets, prompt, shell, store, voice, work};
@@ -91,6 +91,10 @@ impl Pages {
         self.open.remove(&id);
         if self.open.is_empty() { self.idle_from = Instant::now(); }
     }
+    /// has() - true if a page shows document @doc now.
+    pub fn has(&self, doc: &str) -> bool {
+        self.open.values().any(|d| d == doc)
+    }
 }
 
 /// wait_closed() - block until the other side of @sock closes it.
@@ -117,6 +121,14 @@ fn wait_closed(sock: &TcpStream) {
 pub struct DocState {
     /// Path of the greppable block list the reader sent.
     pub blocks_file: Option<String>,
+    /// The turn being written now; a question asked meanwhile is written into it (steering).
+    pub turn: Option<String>,
+    /// One stop flag per turn of the document that has not ended yet, oldest first: the running
+    /// turn and every turn that waits behind it. POST /stop sets them all, which ends
+    /// each turn wherever it is (the connectors look-up, waiting for an earlier turn, or the answer).
+    pub turn_stops: Vec<Arc<AtomicBool>>,
+    /// The sentence in which the document names its reader (reader::audience()), once read.
+    pub audience: Option<Option<String>>,
 }
 
 pub struct Ctx {
@@ -125,6 +137,8 @@ pub struct Ctx {
     pub hub: Hub,
     pub pages: Mutex<Pages>,
     pub sessions: Mutex<HashMap<String, Arc<Session>>>,
+    /// The connectors sessions (connect.rs), by document.
+    pub connectors: Mutex<HashMap<String, Arc<Session>>>,
     pub state: Mutex<HashMap<String, DocState>>,
     /// Serve the reader's files from this directory instead of the embedded copies.
     pub web_dir: Option<PathBuf>,
@@ -144,23 +158,52 @@ fn ok_effort(s: &str) -> bool {
 
 impl Ctx {
     /// session_for() - the Claude session of a document, restarted if its settings changed.
-    pub fn session_for(&self, doc: &store::Doc, model: Option<&str>, effort: Option<&str>) -> Arc<Session> {
+    ///
+    /// A change of model alone keeps the process: the next turn starts with set_model. Any other
+    /// change (effort, directories) starts a new process that resumes the conversation.
+    pub fn session_for(self: &Arc<Self>, doc: &store::Doc, model: Option<&str>, effort: Option<&str>) -> Arc<Session> {
         let cwd = self.work.root_of(&doc.id).unwrap_or_else(|| doc.dir.clone());
         let mut sessions = self.sessions.lock().unwrap();
         let old = sessions.get(&doc.id).cloned();
-        let cfg = SessionCfg {
-            add_dirs: { let mut v = vec![doc.dir.clone(), store::doc_dir(&doc.id)]; let w = crate::work::scratch_dir(&doc.id); if w.is_dir() { v.push(w); } v.retain(|d| *d != cwd); v.dedup(); v },
-            system_prompt: prompt::SYSTEM_PROMPT.to_string(),
-            model: model.map(String::from).or_else(|| old.as_ref().map(|s| s.cfg.model.clone())).unwrap_or_default(),
-            effort: effort.map(String::from).or_else(|| old.as_ref().map(|s| s.cfg.effort.clone())).unwrap_or_default(),
-            cwd,
-        };
-        if let Some(s) = &old { if s.cfg == cfg { return s.clone(); } }
+        let add_dirs = { let mut v = vec![doc.dir.clone(), store::doc_dir(&doc.id)]; let w = crate::work::scratch_dir(&doc.id); if w.is_dir() { v.push(w); } v.retain(|d| *d != cwd); v.dedup(); v };
+        // No model given: the one the session runs at now, which a switch_model() may have changed since its start.
+        let model = model.map(String::from).or_else(|| old.as_ref().map(|s| s.current_model())).unwrap_or_default();
+        let effort = effort.map(String::from).or_else(|| old.as_ref().map(|s| s.cfg.effort.clone())).unwrap_or_default();
+        let cfg = crate::agent::session_cfg(cwd, add_dirs, model.clone(), effort);
+        if let Some(s) = &old {
+            let mut same = cfg.clone();
+            same.model = s.cfg.model.clone();
+            if s.cfg == same { s.switch_model(&model); return s.clone(); }          // the model alone may differ: same process, set_model when it does
+        }
         let resume = old.as_ref().filter(|s| s.cfg.cwd == cfg.cwd).and_then(|s| s.session_id());     // a conversation belongs to its directory
         if let Some(s) = old { s.close(); }
-        let s = Arc::new(Session::new(cfg, resume));
+        let host: Arc<dyn claude::Host> = crate::agent::DocHost::new(self, doc);
+        let s = Arc::new(Session::with_host(cfg, resume, Some(host)));
         sessions.insert(doc.id.clone(), s.clone());
+        drop(sessions);
+        self.cap_live(&doc.id);
         s
+    }
+
+    /// cap_live() - keep at most claude.maxLive Claude processes: the least recently used idle
+    /// ones of other documents are stopped (they resume at their next question).
+    fn cap_live(&self, keep: &str) {
+        let max = config()["claude"]["maxLive"].as_u64().unwrap_or(3).max(1) as usize;
+        let mut live: Vec<(u64, Arc<Session>)> = Vec::new();
+        for map in [&self.sessions, &self.connectors] {
+            for (id, s) in map.lock().unwrap().iter() { if s.running() && id != keep { live.push((s.idle_ms(), s.clone())); } }
+        }
+        live.sort_by(|a, b| b.0.cmp(&a.0));
+        let over = (live.len() + 1).saturating_sub(max);
+        for (_, s) in live.into_iter().filter(|(_, s)| !s.busy()).take(over) { s.close(); }
+    }
+
+    /// audience() - the sentence in which the document names its reader, read once.
+    pub fn audience(&self, doc: &store::Doc) -> Option<String> {
+        if let Some(a) = self.state.lock().unwrap().get(&doc.id).and_then(|s| s.audience.clone()) { return a; }
+        let a = crate::reader::audience(&store::doc_text(doc, 6000));
+        self.state.lock().unwrap().entry(doc.id.clone()).or_default().audience = Some(a.clone());
+        a
     }
 }
 
@@ -301,12 +344,18 @@ fn events(ctx: &Arc<Ctx>, id: String) -> Response {
 }
 
 /// POST /api/doc/:id/ask - ask Claude about the document.
-/// Body: {question, spoken, focus, selection, nearby, position, edits, model, effort, turn, images}
+/// Body: {question, spoken, own, focus, selection, nearby, position, edits, model, effort, deep,
+///        connectors, turn, images}. own: false when the page wrote the question (the coach's
+///        buttons, the terminal's "ask about this error"), not the reader.
 /// The reply streams on the event channel as {kind:"claude", turn, ...event}.
+///
+/// While a turn is being written, the question is written into it at once (steering) and the
+/// answer is {turn: the running turn, steered: true}: its edits arrive with that turn.
 fn ask(ctx: &Arc<Ctx>, doc: store::Doc, q: Value) -> Response {
     if q["question"].as_str().map(str::trim).unwrap_or("").is_empty() { return fail(400, "question required"); }
     let model = q["model"].as_str();
-    let effort = q["effort"].as_str();
+    let deep = q["deep"] == true;
+    let mut effort = q["effort"].as_str();
     if model.is_some_and(|m| !ok_model(m)) || effort.is_some_and(|e| !ok_effort(e)) { return fail(400, "bad model or effort"); }
     let turn = q["turn"].as_str().filter(|t| !t.is_empty() && t.len() <= 40).map(String::from).unwrap_or_else(|| format!("t{}", random_hex(5)));
     crate::coach::stop(&doc.id, "question");                             // the reader asked: a coach turn in flight ends, without waiting for it
@@ -315,22 +364,76 @@ fn ask(ctx: &Arc<Ctx>, doc: store::Doc, q: Value) -> Response {
     let kind = ctx.work.kind_of(&doc.id);
     let text = prompt::build_turn(&doc.title, &doc.path.to_string_lossy(), &kind, &q, blocks.as_deref(), &workspace, now_ms());
     let text = prompt::with_state(text, &crate::coach::state_line(&ctx.work, &doc, &q));      // one line about the workspace goes with every question
+    let audience = ctx.audience(&doc);
+    let text = crate::reader::with_reader(text, &crate::reader::line(&doc.id, audience.as_deref()));
+    // After the line: it lists the questions before this one. Only the reader's own words can back a reader_profile statement.
+    let own = q["own"] != false && !q["question"].as_str().unwrap_or("").trim_start().starts_with("The coach said");
+    crate::reader::asked(&doc.id, q["question"].as_str().unwrap_or(""), q["position"].as_str().unwrap_or(""), own);
     let mut images: Vec<(String, String)> = q["images"].as_array().map(|a| a.iter().filter_map(|i| Some((i["mediaType"].as_str()?.to_string(), i["base64"].as_str()?.to_string()))).take(4).collect()).unwrap_or_default();
     match shell::capture(&q["screen"]) {                                          // only when the reader switched it on: true is the screen, a stableId one window
         Ok(img) => images.extend(img),
         Err(e) => ctx.hub.push(&doc.id, &json!({ "kind": "work", "type": "screen_error", "error": e })),
     }
+    // Deeper: a stronger model for this turn, switched in the same process. Without one (claude.deeperModel ""),
+    // or when the session already runs that model, high effort in a process of its own, as before.
+    let deeper = config()["claude"]["deeperModel"].as_str().unwrap_or("").to_string();
+    let mut opts = TurnOpts::default();
+    if deep {
+        let running = ctx.sessions.lock().unwrap().get(&doc.id).map(|s| s.model()).unwrap_or(Value::Null);
+        let current = running.as_str().map(String::from).or_else(|| model.filter(|m| !m.is_empty()).map(String::from)).unwrap_or_else(|| crate::util::cfg_str("claude", "model"));
+        if !deeper.is_empty() && !current.contains(&deeper) { opts.model = Some(deeper.clone()); } else { effort = Some("high"); }
+    }
+    // A turn is being written: the question goes into it now. Not a Deeper one that can switch the model
+    // in the same process: written into the running turn it would get that turn's model, so it waits and
+    // runs as a turn of its own. (Deeper at high effort needs a process of its own and cannot wait for
+    // the running turn without ending it: it is written into it, and the reply says it ran at the usual depth.)
+    let busy = ctx.sessions.lock().unwrap().get(&doc.id).cloned().filter(|s| s.busy());       // the map's lock is not held while writing to the process
+    if let Some(s) = busy.filter(|_| opts.model.is_none()) {
+        let running = ctx.state.lock().unwrap().get(&doc.id).and_then(|st| st.turn.clone());
+        if let Some(running) = running { if s.steer(&text, &images) {
+            ctx.hub.push(&doc.id, &json!({ "kind": "claude", "turn": running, "type": "steered", "question": q["question"] }));
+            let mut r = json!({ "turn": running, "steered": true });
+            if deep { r["deeper"] = json!(false); }                              // written into the running turn, at its depth
+            return Response::json(200, &r);
+        } }
+    }
     let session = ctx.session_for(&doc, model, effort);
-    let timeout = Duration::from_secs(if effort.is_some_and(|e| e != "low" && !e.is_empty()) { 420 } else { 180 });
-    let (ctx2, id, turn2) = (ctx.clone(), doc.id.clone(), turn.clone());
-    ctx.hub.push(&doc.id, &json!({ "kind": "claude", "turn": turn, "type": "turn_start", "question": q["question"] }));
+    let timeout = Duration::from_secs(if deep || effort.is_some_and(|e| e != "low" && !e.is_empty()) { 420 } else { 180 });
+    let (ctx2, id, turn2, doc2) = (ctx.clone(), doc.id.clone(), turn.clone(), doc.clone());
+    let cancel = Arc::new(AtomicBool::new(false));
+    opts.cancel = Some(cancel.clone());
+    session.enqueue(); opts.enqueued = true;                                 // a question that comes before the thread below starts is not steered past this turn
+    { let mut st = ctx.state.lock().unwrap(); let d = st.entry(doc.id.clone()).or_default(); d.turn = Some(turn.clone()); d.turn_stops.push(cancel.clone()); }
+    ctx.hub.push(&doc.id, &json!({ "kind": "claude", "turn": turn, "type": "turn_start", "question": q["question"], "deeper": opts.model }));
     let mut guard = crate::coach::Guard::new(&ctx.work, &doc);                // drops an <open> or <propose> whose path leaves the workspace
+    let connectors = q["connectors"] == true;
+    let (question, passage) = (q["question"].as_str().unwrap_or("").to_string(), q["focus"]["block"]["text"].as_str().unwrap_or("").to_string());
     std::thread::spawn(move || {
-        let mut emit = |e: Value| { let Some(mut e) = guard.check(e) else { return }; e["kind"] = json!("claude"); e["turn"] = json!(turn2); ctx2.hub.push(&id, &e); };
-        let mut done = session.ask(&text, &images, timeout, &mut emit);
+        let mut shape = crate::ops::Shape::default();                          // one Expand of at most 150 words
+        let push = |e: Value| { let mut e = e; e["kind"] = json!("claude"); e["turn"] = json!(turn2); ctx2.hub.push(&id, &e); };
+        let mut text = text;
+        if connectors {
+            match crate::connect::fetch(&ctx2, &doc2, &question, &passage, Some(cancel.clone()), &mut |e| push(e)) {
+                Ok(Some(found)) => { push(json!({ "type": "connectors", "found": true, "chars": found.chars().count() })); text = crate::connect::with_results(text, &found); }
+                Ok(None) => push(json!({ "type": "connectors", "found": false })),
+                Err(e) => push(json!({ "type": "connectors", "found": false, "error": e })),
+            }
+        }
+        // Stopped during the look-up: no answer is written (session.ask() returns at once too).
+        let mut emit = |e: Value| { let Some(e) = guard.check(e) else { return }; let Some(mut e) = shape.check(e) else { return }; e["kind"] = json!("claude"); e["turn"] = json!(turn2); ctx2.hub.push(&id, &e); };
+        let mut done = session.ask(&text, &images, &opts, timeout, &mut emit);
+        { let mut st = ctx2.state.lock().unwrap(); if let Some(d) = st.get_mut(&id) {
+            d.turn_stops.retain(|f| !Arc::ptr_eq(f, &cancel));
+            if d.turn.as_deref() == Some(turn2.as_str()) { d.turn = None; }
+        } }
+        crate::agent::withdraw(&id);                                         // a confirm line of this turn does not outlive it
         done["kind"] = json!("claude");
         done["turn"] = json!(turn2);
+        done["words"] = shape.sizes_json();
+        done["usage"] = crate::usage::summary();
         ctx2.hub.push(&id, &done);
+        // How full the conversation is: one control request to the idle process, after the answer.
+        if let Some(c) = session.context_usage() { ctx2.hub.push(&id, &json!({ "kind": "claude", "turn": turn2, "type": "context", "context": c })); }
     });
     Response::json(200, &json!({ "turn": turn }))
 }
@@ -366,7 +469,24 @@ fn route(ctx: &Arc<Ctx>, req: Request) -> Result<Response, Response> {
         ("GET", ["api", "status"]) => {
             let c = config();
             Response::json(200, &json!({ "claude": claude::auth_status(), "voice": voice::available(), "eyes": eyes_dir().is_some(), "version": env!("CARGO_PKG_VERSION"),
-                "config": { "claude": { "model": c["claude"]["model"], "effort": c["claude"]["effort"] }, "editor": c["editor"] } }))
+                "config": { "claude": { "model": c["claude"]["model"], "effort": c["claude"]["effort"], "deeperModel": c["claude"]["deeperModel"] }, "editor": c["editor"] },
+                "agent": crate::agent::settings(), "usage": crate::usage::summary() }))
+        }
+        // The usage governor: today's estimated cost, the plan's windows, the ceilings, whether background work pauses.
+        ("GET", ["api", "usage"]) => Response::json(200, &crate::usage::summary()),
+        ("GET", ["api", "agent"]) => Response::json(200, &json!({ "settings": crate::agent::settings(), "usage": crate::usage::summary(), "plugin": crate::agent::plugin_dir() })),
+        ("POST", ["api", "agent", "settings"]) => Response::json(200, &json!({ "settings": crate::agent::set_settings(&req.json()?), "usage": crate::usage::summary() })),
+        // The reader model (reader.rs): {stated} sets what the reader says they know; {clear: true} forgets the rest.
+        ("GET", ["api", "reader"]) => {
+            let doc = req.query("doc").and_then(store::get_doc);
+            let aud = doc.as_ref().and_then(|d| ctx.audience(d));
+            Response::json(200, &crate::reader::profile(doc.as_ref().map(|d| d.id.as_str()).unwrap_or(""), aud.as_deref()))
+        }
+        ("POST", ["api", "reader"]) => {
+            let b = req.json()?;
+            if let Some(t) = b["stated"].as_str() { crate::reader::set_stated(t); }
+            if b["clear"] == true { crate::reader::clear(); }
+            Response::json(200, &crate::reader::profile("", None))
         }
         // What the path box offers for the text typed so far: {home, dir, entries: [{name, dir}], more}.
         ("GET", ["api", "ls"]) => Response::json(200, &crate::util::list_dir(req.query("path").unwrap_or(""))),
@@ -424,8 +544,40 @@ fn route(ctx: &Arc<Ctx>, req: Request) -> Result<Response, Response> {
         }
         ("POST", ["api", "doc", id, "ask"]) => { let doc = doc_or_404(id)?; ask(ctx, doc, req.json()?) }
         ("POST", ["api", "doc", id, "stop"]) => {
-            let stopped = ctx.sessions.lock().unwrap().get(*id).map(|s| s.interrupt()).unwrap_or(false);
+            // Every turn of the document first, the running one and those waiting behind it: a flag holds while
+            // its turn looks up connectors or waits, and a waiting turn that finds it set writes nothing to Claude.
+            let flags: Vec<Arc<AtomicBool>> = ctx.state.lock().unwrap().get(*id).map(|d| d.turn_stops.clone()).unwrap_or_default();
+            let flagged = flags.iter().fold(false, |any, f| !f.swap(true, Ordering::SeqCst) || any);
+            let s = ctx.sessions.lock().unwrap().get(*id).cloned();                  // interrupt() writes to the process: not under the map's lock
+            let stopped = s.map(|s| s.interrupt()).unwrap_or(false);
+            let c = ctx.connectors.lock().unwrap().get(*id).cloned();
+            let stopped = c.map(|c| c.interrupt()).unwrap_or(false) || stopped || flagged;
             Response::json(200, &json!({ "stopped": stopped }))
+        }
+        // The reader's answer to a confirm line: {id, allow}.
+        ("POST", ["api", "doc", id, "confirm"]) => {
+            let b = req.json()?;
+            let ok = crate::agent::answer_confirm(id, b["id"].as_str().unwrap_or(""), b["allow"] == true);
+            if !ok { return Err(fail(404, "no such question waits")); }
+            Response::json(200, &json!({ "ok": true }))
+        }
+        // What the page saw the reader do that the reader model keeps: {event: "expand", title, section}.
+        ("POST", ["api", "doc", id, "reader"]) => {
+            let doc = doc_or_404(id)?;
+            let b = req.json()?;
+            if b["event"] == "expand" { crate::reader::expanded(&doc.id, b["title"].as_str().unwrap_or(""), b["section"].as_str().unwrap_or("")); }
+            let aud = ctx.audience(&doc);
+            Response::json(200, &json!({ "line": crate::reader::line(&doc.id, aud.as_deref()) }))
+        }
+        // The session of a document as Claude Code described it: models, agents, skills, tools, context.
+        ("GET", ["api", "doc", id, "agent"]) => {
+            let s = ctx.sessions.lock().unwrap().get(*id).cloned();
+            let Some(s) = s else { return Ok(Response::json(200, &json!({ "running": false }))) };
+            let info = s.info();
+            let init = &info["init"];
+            let names = |v: &Value, k: &str| v.as_array().map(|a| a.iter().filter_map(|x| x[k].as_str().or(x.as_str()).map(String::from)).collect::<Vec<_>>()).unwrap_or_default();
+            Response::json(200, &json!({ "running": s.running(), "busy": s.busy(), "model": s.model(), "tools": init["tools"], "mcp": init["mcp_servers"], "agents": init["agents"], "skills": init["skills"], "plugins": init["plugins"],
+                "models": names(&info["initialize"]["models"], "value"), "commands": info["initialize"]["commands"].as_array().map(Vec::len), "initializeMs": info["initializeMs"], "context": if s.busy() { Value::Null } else { s.context_usage().unwrap_or(Value::Null) } }))
         }
         ("POST", ["api", "tts"]) => {
             let b = req.json()?;
@@ -480,6 +632,7 @@ fn shutdown(ctx: &Ctx, record: &Path) -> ! {
     static ONCE: AtomicBool = AtomicBool::new(false);
     if ONCE.swap(true, Ordering::SeqCst) { loop { std::thread::park(); } }       // a signal and the idle check at the same moment
     for s in ctx.sessions.lock().unwrap().values() { s.close(); }
+    for s in ctx.connectors.lock().unwrap().values() { s.close(); }
     ctx.work.shutdown();
     if read_json(record).is_some_and(|v| v["pid"] == std::process::id()) { let _ = fs::remove_file(record); }
     std::process::exit(0);
@@ -493,7 +646,7 @@ pub fn run(port: u16) -> Result<(), String> {
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     let token = std::env::var("MARGIN_TOKEN").ok().filter(|t| t.len() >= 8).unwrap_or_else(|| random_hex(24));
     let ctx = Arc::new(Ctx {
-        token: token.clone(), port, hub: Hub::default(), pages: Default::default(), sessions: Default::default(), state: Default::default(),
+        token: token.clone(), port, hub: Hub::default(), pages: Default::default(), sessions: Default::default(), connectors: Default::default(), state: Default::default(),
         web_dir: std::env::var_os("MARGIN_WEB_DIR").map(PathBuf::from).filter(|d| d.join("index.html").is_file()),
         work: work::Work::default(),
     });
@@ -534,7 +687,7 @@ pub fn run(port: u16) -> Result<(), String> {
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(20));
         let idle = config()["claude"]["idleMinutes"].as_f64().unwrap_or(10.0).max(0.2) * 60_000.0;
-        for s in ctx3.sessions.lock().unwrap().values() { if s.running() && !s.busy() && s.idle_ms() as f64 > idle { s.close(); } }
+        for map in [&ctx3.sessions, &ctx3.connectors] { for s in map.lock().unwrap().values() { if s.running() && !s.busy() && s.idle_ms() as f64 > idle { s.close(); } } }
     });
     println!("margin listening on 127.0.0.1:{port}");
     if std::env::var_os("MARGIN_PRINT_URL").is_some() { println!("http://127.0.0.1:{port}/?t={token}"); }

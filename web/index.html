@@ -70,14 +70,20 @@
 		</div>
 		<div id="gaze-dot" hidden></div>
 		<div id="askbar" hidden>
+			<div id="confirm-row" role="group" aria-labelledby="confirm-text" aria-describedby="confirm-what" hidden>
+				<span id="confirm-text" aria-live="assertive"></span> <code id="confirm-what"></code>
+				<button id="confirm-allow" class="primary" title="Allow this once">Allow <kbd>Alt+Y</kbd></button>
+				<button id="confirm-deny" class="ghost" title="Refuse">Refuse <kbd>Alt+N</kbd></button>
+			</div>
 			<div id="ask-row">
 				<button id="focus-chip" class="chip" title="The passage your question will be about. Click a paragraph, select text, or look at it."></button>
 				<span id="ask-extras"></span>
 				<input id="ask-input" type="text" placeholder="Ask about this passage" autocomplete="off" aria-label="Question for Claude" title="Ask about the marked passage">
 				<span id="ask-status" role="status" hidden></span>
-				<button id="ask-deep" class="ghost" title="Think harder for this question">Deeper</button>
+				<button id="ask-deep" class="ghost" title="A slower, deeper answer from a stronger model (Shift+Enter)">Deeper</button>
 				<button id="ask-send" class="primary" title="Ask">Ask</button>
 				<button id="ask-stop" class="ghost" hidden title="Stop the answer">Stop</button>
+				<button id="usage-chip" class="chip" hidden title="Claude usage today"></button>
 			</div>
 		</div>
 	</section>
@@ -100,6 +106,12 @@
 		<label>Effort for quick answers
 			<select id="set-effort"><option value="low">Low (fastest)</option><option value="medium">Medium</option><option value="high">High</option></select>
 		</label>
+		<label>What you already know <input id="set-know" type="text" maxlength="300" placeholder="e.g. school maths and Python; new to machine learning" autocomplete="off"></label>
+		<p class="muted small" id="set-reader"></p>
+		<p><button type="button" class="ghost" id="set-reader-clear" title="Forget the questions asked and the Expand blocks opened; what you wrote above stays">Forget what Margin noticed</button></p>
+		<label class="row"><input id="set-confirm" type="checkbox"> Ask before Claude sends, deletes outside the document's folder, pays or reads credentials</label>
+		<label>Pause background work (coach, project map) at <span class="row"><input id="set-ceiling" type="number" min="1" max="100" step="1" placeholder="none" aria-label="Percent of the plan window; empty for no ceiling"> % of the plan, or at $ <input id="set-daily" type="number" min="0" step="0.5" placeholder="none" aria-label="Dollars a day, estimated"> a day</span></label>
+		<label class="row"><input id="set-connectors" type="checkbox"> Connectors: let a separate session search the services connected to your Claude account (turn on per document in the ask line)</label>
 		<h3>Workspace</h3>
 		<label>Coach
 			<select id="set-coach"><option value="calm">Calm: at most one line under the code, at a pause</option><option value="eager">Eager: sooner and more often</option><option value="off">Off: only when you press Hint or ask</option></select>

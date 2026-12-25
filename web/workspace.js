@@ -567,7 +567,7 @@ export async function init(app) {
 	const answer = { box: termEl.querySelector('.term-answer'), body: termEl.querySelector('.term-answer-body'), ops: new Map(), html: '', turn: null };
 	termEl.querySelector('.term-ask').addEventListener('click', () => {
 		W.watching = false; failBar(false);
-		if (W.failedFromPassage) { app.ask(ERROR_Q); return; }
+		if (W.failedFromPassage) { app.ask(ERROR_Q, { own: false }); return; }
 		answer.ops = new Map(); answer.html = ''; answer.turn = null; answer.box.hidden = false; answer.body.textContent = 'asking …'; termEl.querySelector('.term-keep').disabled = true;
 		app.ask(ERROR_Q, { origin: 'terminal' });
 	});

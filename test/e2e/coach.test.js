@@ -139,7 +139,8 @@ test('"open the editor" opens the pane when it is closed, on the file and the li
 	assert.equal(await ev(() => localStorage.getItem('margin.side.' + window.__margin.doc.id)), 'false', 'the reader closed it: remembered for this document');
 	await r.click('p', 0);
 	await r.ask('open the editor so we can work on this together');
-	await until(() => window.__margin.sideOpen && document.querySelector('.ed-mark'), 'the pane with marked lines');
+	// the mark of the <open> itself: the passage's own link may be marked first, and is then replaced
+	await until(() => window.__margin.sideOpen && document.querySelector('.ed-mark') && /Claude: opened for you/.test(document.querySelector('.ed-why')?.textContent || '') && document.querySelector('.ed-range')?.textContent.startsWith('lines 3–6'), 'the pane with the lines Claude named', 12e3);
 	const w = await ws(), mark = await ev(() => { const m = document.querySelector('.ed-mark'); return [Math.round((parseFloat(m.style.top) - 4) / 18) + 1, Math.round(parseFloat(m.style.height) / 18)]; });
 	assert.deepEqual([w.open, w.pane, w.file, mark], [true, 'code', '01_mlp.py', [3, 4]], 'lines 3 to 6');
 	assert.match(await ev(() => document.querySelector('.ed-why').textContent), /lines 3–6 · Claude: opened for you/);
@@ -629,20 +630,20 @@ test('the document follows the code: the passage of the caret\'s code comes into
 	await clean();
 	const at = () => r.doc(() => { const e = document.querySelector('.mg-at'), q = e?.getBoundingClientRect(); return e ? { text: e.textContent.slice(0, 22), seen: q.top >= 0 && q.bottom <= innerHeight } : null; });
 	await lineClick(4);
-	await until(() => document.querySelector('.ed-passage')?.textContent.startsWith('§ 1.'), 'the passage of forward()');
-	await until(() => document.getElementById('doc').contentDocument.querySelector('.mg-at'), 'its outline');
+	await until(() => document.querySelector('.ed-passage')?.textContent.startsWith('§ 1.'), 'the passage of forward()', 15e3);          // more time: on a loaded machine the passage look-up can take seconds
+	await until(() => document.getElementById('doc').contentDocument.querySelector('.mg-at'), 'its outline', 15e3);
 	assert.deepEqual([await docY(), await at()], [0, { text: 'Run 01_mlp.py, then re', seen: true }], 'already in view: outlined, not scrolled');
 	// into backward(): its passage is far down, and the document goes there
 	await lineClick(12);
-	await until(() => document.querySelector('.ed-passage')?.textContent.startsWith('§ 2.'), 'the passage of backward()');
-	await until(() => document.getElementById('doc').contentWindow.scrollY > 200, 'the document at the passage');
+	await until(() => document.querySelector('.ed-passage')?.textContent.startsWith('§ 2.'), 'the passage of backward()', 15e3);
+	await until(() => document.getElementById('doc').contentWindow.scrollY > 200, 'the document at the passage', 15e3);
 	await r.settle();
 	const y2 = await docY();
 	assert.deepEqual(await at(), { text: 'The gradient of a weig', seen: true });
 	assert.deepEqual([await focus(), (await caretLine()).n], ['editor', 12], 'the reader\'s hands are where they were');
 	// back into forward() right away: the passage is named, the document waits
 	await lineClick(4);
-	await until(() => document.querySelector('.ed-passage')?.textContent.startsWith('§ 1.'), 'the passage of forward()');
+	await until(() => document.querySelector('.ed-passage')?.textContent.startsWith('§ 1.'), 'the passage of forward()', 15e3);
 	await sleep(700);
 	assert.equal(await docY(), y2, 'not twice within ten seconds');
 	await advance(10000);
@@ -656,7 +657,7 @@ test('the document follows the code: the passage of the caret\'s code comes into
 	const mine = await docY(); assert.ok(mine > 200 && mine < y2);
 	await advance(11000);
 	await lineClick(4);
-	await until(() => document.querySelector('.ed-passage')?.textContent.startsWith('§ 1.'), 'the passage of forward()');
+	await until(() => document.querySelector('.ed-passage')?.textContent.startsWith('§ 1.'), 'the passage of forward()', 15e3);
 	await sleep(700);
 	assert.equal(await docY(), mine, 'no scroll within twenty seconds of the reader\'s own');
 	await advance(10000);

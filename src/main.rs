@@ -7,17 +7,22 @@
 //!
 //! One executable is both the server and the launcher. The launcher starts the server if none
 //! is running, then opens a window of Margin's own on it (src/shell.rs).
+mod agent;
 mod assets;
 mod claude;
 mod coach;
+mod connect;
 mod gazerec;
 mod http;
 mod ops;
+mod policy;
 mod prompt;
 mod pty;
+mod reader;
 mod server;
 mod shell;
 mod store;
+mod usage;
 mod util;
 mod voice;
 mod work;

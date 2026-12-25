@@ -75,6 +75,12 @@ const view = new DocView($('doc'), {
 	onPointerMove: () => scheduleChip(),
 	onKey: e => onKey(e),
 	onRemove: id => removeEdit(id),
+	// An Expand block opened for the first time: it stays open, and the reader model learns what this reader wanted.
+	onExpand: (edit, o = {}) => {
+		if (!app.doc) return;
+		if (!o.unsaved) fetch(`/api/doc/${app.doc.id}/edits/${encodeURIComponent(edit.id)}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ opened: true }) }).catch(() => {});
+		postJson(`/api/doc/${app.doc.id}/reader`, { event: 'expand', title: edit.attrs?.title || '', section: view.context(edit.anchor?.block)?.position || '' }).catch(() => {});
+	},
 	onMenu: m => { const r = $('doc').getBoundingClientRect(); versions.menu({ ...m, x: m.x + r.left, y: m.y + r.top }); },
 	onPress: () => versions.shut(),
 	onCompare: id => versions.open(id),
@@ -207,7 +213,9 @@ matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => setT
 
 /**
  * ask() - send a question about the current focus.
- * @question: text.  @o: {spoken, deep, focus} - focus overrides pickFocus().
+ * @question: text.  @o: {spoken, deep, focus, origin, own} - focus overrides pickFocus(); own: false when
+ *            the page wrote the question rather than the reader (it then never backs what Claude records
+ *            about the reader).
  */
 export /**
  * askExtras() - what extensions add to a question, and the chips in the ask line that say so.
@@ -223,6 +231,12 @@ function askExtras(send = true) {
 	const out = {}, extra = [], chips = [];
 	for (const x of app.extensions) { let r; try { r = x.onAsk?.(askOff, send); } catch (e) { console.warn('plugin onAsk failed', e); } if (!r) continue; if (Array.isArray(r.extra)) extra.push(...r.extra); if (Array.isArray(r.chips)) chips.push(...r.chips); delete r.extra; delete r.chips; Object.assign(out, r); }
 	for (const e of extra) chips.push({ key: 'extra:' + e.name, label: String(e.name), title: String(e.text || '').slice(0, 400) });
+	// Connectors (Settings): a switch per document. On, a separate session looks in the services connected to the Claude account first.
+	if (app.server?.agent?.connectors && app.doc) {
+		const key = 'connectors.' + app.doc.id, on = !!store.get(key, false);
+		chips.push({ key: 'connectors', label: 'Connectors', title: 'mail, calendars and documents connected to your Claude account, searched by a separate session; sending or deleting asks you first', on, set: v => store.set(key, !!v) });
+		if (on) out.connectors = true;
+	}
 	const sent = extra.filter(e => !askOff.has('extra:' + e.name));
 	if (sent.length) out.extra = sent;
 	if (send) askOff.clear();                 // an x counts for one question
@@ -260,20 +274,28 @@ async function ask(question, o = {}) {
 	const ctx = view.context(f.block.id);
 	const sel = view.win.getSelection();
 	const turn = rid('t');
+	const running = [...app.turns.values()].some(t => !t.result && !t.origin && !t.stopping);          // a stopped turn takes no more questions: this one starts its own
 	app.turns.set(turn, { question, focusId: f.block.id, ops: new Map(), made: [], t0: performance.now(), spoken: !!o.spoken, origin: o.origin || '' });
-	pointer.stop(); voice.stopSpeaking();
-	status(o.spoken ? `“${question.slice(0, 80)}”` : 'asking …');
+	if (!running) { pointer.stop(); voice.stopSpeaking(); }
+	status(o.spoken ? `“${question.slice(0, 80)}”` : running && o.deep ? 'Deeper: after the answer being written …' : running ? 'adding to the answer …' : 'asking …');
 	$('ask-stop').hidden = false; $('ask-send').disabled = true;
 	const slim = b => ({ id: b.id, tag: b.tag, text: b.said || b.text });
 	try {
-		await postJson(`/api/doc/${app.doc.id}/ask`, {
-			turn, question, spoken: !!o.spoken,
+		const r = await postJson(`/api/doc/${app.doc.id}/ask`, {
+			turn, question, spoken: !!o.spoken, own: o.own !== false && !o.origin,
 			focus: { block: ctx.block, source: f.source, confidence: f.confidence, line: f.line || '', alternatives: (f.alternatives || []).map(slim) },
 			selection: sel && !sel.isCollapsed ? sel.toString().slice(0, 1500) : '',
 			nearby: ctx.nearby, position: ctx.position, edits: ctx.edits,
-			model: app.settings.model, effort: o.deep ? 'high' : app.settings.effort,
+			model: app.settings.model, effort: app.settings.effort, deep: !!o.deep,          // Deeper: the server picks the stronger model for this turn
 			...askExtras(),          // e.g. what the workspace shows
 		});
+		// Asked while an answer was being written: the question went into that answer (steering). Its edits arrive with that turn.
+		if (r?.steered && r.turn !== turn) {
+			const mine = app.turns.get(turn), into = app.turns.get(r.turn);
+			app.turns.delete(turn);
+			if (into) { into.question += ' · ' + question; into.steered = (into.steered || 0) + 1; if (mine?.spoken) into.spoken = true; }
+			if (r.deeper === false) status('Added to the answer being written, at its depth: ask Deeper again once it ends.', '', 8000);
+		}
 	} catch (err) { endTurn(turn, { ok: false, error: String(err.message) }); }
 	app.refreshExtras();
 }
@@ -296,9 +318,20 @@ function workOp(ev, turn) {
 	for (const x of app.extensions) x.onOp?.({ tag: ev.tag, attrs: { ...a, block }, content: ev.content, truncated: !!ev.truncated, turn: ev.turn, id: ev.id, block });
 }
 
+const TOOL_TEXT = { mcp__margin__search_doc: 'searching the document', mcp__margin__read_block: 'reading a passage', mcp__margin__outline: 'reading the outline', mcp__margin__code_links: 'finding the code', mcp__margin__reader_profile: 'noting what you know', Task: 'asking a helper agent', Skill: 'loading a skill' };
+const STATUS_TEXT = {
+	looking: ev => (TOOL_TEXT[ev.tool] || `looking at ${ev.detail ? String(ev.detail).split('/').pop() : 'the document'}`) + ' …',
+	writing: () => 'writing …', thinking: () => 'thinking …', connected: () => 'asking …',
+	connectors: () => 'looking in your connected services …',
+	retrying: ev => `retrying${ev.attempt ? ' (' + ev.attempt + ')' : ''} …`,
+	limit: () => 'Claude usage limit reached',
+};
 function onClaude(ev) {
 	const turn = app.turns.get(ev.turn); if (!turn) return;
-	if (ev.type === 'status') { status(ev.text === 'looking' ? `looking at ${ev.detail ? ev.detail.split('/').pop() : 'the document'} …` : ev.text === 'writing' ? 'writing …' : ev.text === 'thinking' ? 'thinking …' : 'asking …'); return; }
+	if (ev.type === 'status') { status(STATUS_TEXT[ev.text]?.(ev) ?? 'asking …', ev.text === 'limit' ? 'bad' : ''); return; }
+	if (ev.type === 'steered') { status('added to the answer being written …'); return; }
+	if (ev.type === 'context') { app.context = ev.context; drawUsage(); return; }
+	if (ev.type === 'connectors') { turn.connectors = ev; if (ev.error) toast('Connectors: ' + ev.error, 5000); return; }
 	if (turn.origin) { for (const x of app.extensions) x.onTurn?.(ev, turn); return; }          // asked from a pane (o.origin): the pane shows the answer, the document is not written to
 	// A path outside the workspace: the server left the op out and says so. Nothing of it reaches the page.
 	if (ev.type === 'dropped') { turn.dropped = (turn.dropped || 0) + 1; return; }
@@ -337,10 +370,14 @@ function endTurn(id, r) {
 		const edit = { id: rid('e'), t: Date.now(), turn: id, tag: 'note', attrs: {}, anchor: view.anchorFor(turn.focusId), question: turn.question, content: r.stray };
 		if (view.apply(edit)) { turn.made.push(edit.id); postJson(`/api/doc/${app.doc.id}/edits`, edit).catch(() => {}); voice.speak({ html: r.stray }); }
 	}
-	$('ask-stop').hidden = true; $('ask-send').disabled = false;
 	turn.result = r; turn.ms = performance.now() - turn.t0;
+	// Another answer may still be written (a question asked right after Stop): its Stop button stays.
+	const busy = [...app.turns.values()].some(t => !t.result && !t.origin);
+	$('ask-stop').hidden = !busy; $('ask-send').disabled = busy;
+	if (!busy && confirms.length) { confirms.length = 0; drawConfirm(); }          // no turn is left to wait for an answer (the server withdraws them too)
+	if (r.usage) { app.usage = r.usage; drawUsage(); }
 	app.turnsDone = (app.turnsDone || 0) + 1;
-	if (!r.ok) status(r.error === 'stopped' ? 'stopped' : `Claude: ${r.error || 'no answer'}`, 'bad');
+	if (!r.ok) status(r.error === 'stopped' ? 'stopped' : /^Claude /.test(r.error || '') ? r.error : `Claude: ${r.error || 'no answer'}`, 'bad');
 	else if (turn.dropped && !turn.made.length && !turn.acted) status(`Left out: ${turn.dropped === 1 ? 'a file' : turn.dropped + ' files'} outside the workspace.`, 'bad');
 	else if (turn.none != null && !turn.made.length && !turn.acted) status(`Nothing to add${turn.none ? ': ' + turn.none : '.'}`, '', 8000);
 	else if (!turn.made.length && !turn.acted && !pointer.busy && !turn.origin) status('No edit was made. Try asking more specifically.', 'bad');
@@ -546,6 +583,7 @@ export async function openDoc(path) {
 	app.es.onmessage = m => {
 		const ev = JSON.parse(m.data);
 		if (ev.kind === 'claude') { if (ev.type === 'turn_end') endTurn(ev.turn, ev); else onClaude(ev); }
+		else if (ev.kind === 'agent') onAgent(ev);
 		else for (const x of app.extensions) x.onEvent?.(ev);
 	};
 	updateChip(); keys.tips(); fitBar();
@@ -756,6 +794,9 @@ const keys = new Keys([
 	{ keys: ['Alt+Right'], when: 'always', label: 'Keys to the Workspace', at: '#one-strip.to-side', run: () => focusSide() },
 	{ keys: ['Alt+Left'], when: 'always', label: 'Keys back to the document', at: '#one-strip.to-doc', run: () => { front('doc'); focusDoc(); } },
 	{ keys: ['Alt+h'], shown: 'Alt+H', tip: 'Alt+H', when: 'always', label: 'Coach: a hint for the line of code you are on', at: '.ed-hintbtn', run: () => app.coach?.hint() },
+	// The confirm line: chords only, so that typing never answers it (onAgent()).
+	{ keys: ['Alt+y'], shown: 'Alt+Y', tip: 'Alt+Y', when: 'always', label: 'Allow what Claude asks to do (the line above the ask box)', at: '#confirm-allow', active: () => confirms.length > 0, run: () => answerConfirm(true), palette: false },
+	{ keys: ['Alt+n'], shown: 'Alt+N', tip: 'Alt+N', when: 'always', label: 'Refuse what Claude asks to do', at: '#confirm-deny', active: () => confirms.length > 0, run: () => answerConfirm(false), palette: false },
 	{ keys: ['Right', 'Enter'], when: 'reading', label: 'In a walk: the next step', active: e => guide.open && !pointer.busy && !(e.key === 'Enter' && e.target.closest?.(PRESSED_BY_SPACE)), run: () => guide.next(), palette: false },
 	{ keys: ['Left'], when: 'reading', label: 'In a walk: the step before', active: () => guide.open && !pointer.busy, run: () => guide.prev(), palette: false },
 	{ keys: ['Alt+Shift+Left'], when: 'always', label: 'Divider: 5 % less for the document', repeat: true, run: () => nudgeSplit(-5), palette: false },
@@ -829,7 +870,10 @@ document.addEventListener('click', e => {
 	if (b && document.activeElement === b) focusDoc();
 });
 
-async function stop() { try { await postJson(`/api/doc/${app.doc.id}/stop`, {}); } catch { /* nothing to stop */ } }
+async function stop() {
+	for (const t of app.turns.values()) if (!t.result && !t.origin) t.stopping = true;
+	try { await postJson(`/api/doc/${app.doc.id}/stop`, {}); } catch { /* nothing to stop */ }
+}
 $('ask-stop').addEventListener('click', stop);
 
 /** The ask line. Enter asks and gives the keys back to the document; Up brings earlier questions back. */
@@ -839,7 +883,7 @@ function sendAsk(deep) {
 	box.value = '';
 	if (v) { if (asked.at(-1) !== v) { asked.push(v); if (asked.length > 50) asked.shift(); store.set('asked', asked); } }
 	askedAt = asked.length;
-	ask(v || (deep ? 'Explain this in depth, step by step, with a worked example.' : ''), { deep });
+	ask(v || (deep ? 'Go deeper: start at the step the earlier note skipped, then a worked example with small numbers.' : ''), { deep });
 	focusDoc();
 }
 $('ask-send').addEventListener('click', () => sendAsk(false));
@@ -1083,13 +1127,30 @@ function nudgeSplit(by) {
 function openSettings() {
 	$('set-model').value = app.settings.model; $('set-effort').value = app.settings.effort; $('set-scroll').value = app.settings.eyeScroll; $('set-gazedot').checked = !!app.settings.gazeDot;
 	$('set-coach').value = ['eager', 'off'].includes(app.settings.coach) ? app.settings.coach : 'calm';
+	const a = app.server?.agent || {};
+	$('set-confirm').checked = a.confirm !== false; $('set-connectors').checked = !!a.connectors;
+	$('set-ceiling').value = a.ceilingPercent ?? ''; $('set-daily').value = a.dailyUsd ?? '';          // empty: no ceiling
+	$('set-reader').textContent = '';
+	getJson('/api/reader' + (app.doc ? '?doc=' + app.doc.id : '')).then(p => {
+		$('set-know').value = p.stated || '';
+		$('set-reader').textContent = p.line ? 'Sent with each question: ' + p.line : 'Nothing is known about you yet; questions go to a median technical reader.';
+	}).catch(() => {});
 	$('settings-dlg').showModal();
 }
+$('set-reader-clear').addEventListener('click', async () => {
+	const p = await postJson('/api/reader', { clear: true }).catch(() => null);
+	$('set-reader').textContent = p ? 'Forgotten. ' + (p.line ? 'Kept, as you wrote it: ' + p.line : '') : 'Could not clear it.';
+});
 /** closeSettings() - only "Done" (or Enter) saves; Esc and Cancel leave the settings as they were. */
 function closeSettings(save) {
 	if (save) {
 		Object.assign(app.settings, { model: $('set-model').value, effort: $('set-effort').value, eyeScroll: $('set-scroll').value, gazeDot: $('set-gazedot').checked, coach: $('set-coach').value });
 		store.set('settings', app.settings);
+		// Kept by the server: they hold for every page and for work nobody asked for.
+		const daily = $('set-daily').value.trim(), ceiling = $('set-ceiling').value.trim();
+		postJson('/api/agent/settings', { confirm: $('set-confirm').checked, connectors: $('set-connectors').checked, ceilingPercent: ceiling === '' ? null : Math.min(100, Math.max(1, +ceiling || 70)), dailyUsd: daily === '' ? null : Math.max(0, +daily) })
+			.then(r => { if (app.server) app.server.agent = r.settings; app.usage = r.usage; drawUsage(); askExtras(false); }).catch(err => toast('Settings not saved: ' + err.message));
+		postJson('/api/reader', { stated: $('set-know').value.trim() }).catch(() => {});
 		for (const x of app.extensions) x.onSettings?.(app.settings);
 	}
 	$('settings-dlg').close();
@@ -1099,6 +1160,80 @@ $('settings').addEventListener('click', openSettings);
 $('settings-dlg').querySelector('form').addEventListener('submit', e => { e.preventDefault(); closeSettings(true); });
 $('set-cancel').addEventListener('click', () => closeSettings(false));
 $('settings-dlg').addEventListener('cancel', e => { e.preventDefault(); closeSettings(false); });          // Esc
+
+// ---------------------------------------------------------------------------------- agent: confirm line, usage
+
+/**
+ * onAgent() - what the agent layer asks of the reader. A confirm stands above the ask line until
+ * it is answered, with Alt+Y (allow) or Alt+N (refuse), or a click on its buttons.
+ *
+ * The line never takes the keyboard: it appears while the reader may be typing a follow-up, so
+ * it does not move the focus and no plain key answers it. What was being typed stays where it
+ * was. For ARM_MS after it appears it takes no answer at all, so a click or chord aimed at
+ * something else in that moment does not allow. Esc refuses only when the keyboard was taken to
+ * the line on purpose (Tab or Shift+Tab). Only actions that cannot be undone ask (sending,
+ * deleting outside the document's folder, paying, credentials); Settings turns the question off.
+ */
+const confirms = [];
+const ARM_MS = 600;
+function onAgent(ev) {
+	if (ev.type === 'confirm') { confirms.push(ev); drawConfirm(); }
+	else if (ev.type === 'confirm_end') {
+		const i = confirms.findIndex(c => c.id === ev.id); if (i >= 0) confirms.splice(i, 1);
+		if (ev.how === 'timeout') status('Not allowed: nobody answered in time.', 'bad');
+		drawConfirm();
+	}
+}
+/** confirmArmed() - a confirm line is up and has been for ARM_MS: it takes an answer. */
+const confirmArmed = () => !!confirms[0]?.shownAt && performance.now() - confirms[0].shownAt >= ARM_MS;
+let armTimer = 0;
+function drawConfirm() {
+	const row = $('confirm-row'), c = confirms[0];
+	clearTimeout(armTimer);
+	row.hidden = !c;
+	if (!c) { if (row.contains(document.activeElement)) focusDoc(); return; }          // only if the reader had taken the keys there
+	c.shownAt ??= performance.now();
+	const wait = Math.max(0, c.shownAt + ARM_MS - performance.now());
+	row.classList.toggle('arming', wait > 0);
+	for (const b of [$('confirm-allow'), $('confirm-deny')]) b.disabled = wait > 0;
+	if (wait > 0) armTimer = setTimeout(drawConfirm, wait + 5);
+	$('confirm-text').textContent = `Allow this? Claude ${c.why}.`;          // why reads as a statement: "sends something to other people or services"
+	$('confirm-what').textContent = c.what || c.tool; $('confirm-what').title = `${c.tool}: ${c.what || ''}`;
+	app.confirm = { id: c.id, shownAt: c.shownAt, armed: wait === 0 };          // for the tests
+}
+async function answerConfirm(allow) {
+	app.confirmTry = performance.now();          // for the tests: when an answer was last tried, taken or not
+	if (!confirmArmed()) return;
+	const c = confirms.shift(); drawConfirm();
+	if (!c || !app.doc) return;
+	app.confirm = { id: c.id, shownAt: c.shownAt, answered: allow };
+	await postJson(`/api/doc/${app.doc.id}/confirm`, { id: c.id, allow }).catch(() => {});
+	status(allow ? 'allowed' : 'refused', allow ? '' : 'bad', 3000);
+}
+$('confirm-allow').addEventListener('click', () => answerConfirm(true));
+$('confirm-deny').addEventListener('click', () => answerConfirm(false));
+$('confirm-row').addEventListener('keydown', e => {
+	if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); answerConfirm(false); }
+});
+
+/** drawUsage() - the usage chip: today's estimated cost; a usage limit or paused background work in its place. */
+function drawUsage() {
+	const u = app.usage, chip = $('usage-chip');
+	if (!u) return;
+	const usd = u.today?.usd || 0, plan = u.plan ? `${u.plan.percent} % of the ${String(u.plan.window || 'plan').replace('_', '-')} window` : 'plan use not known yet';
+	chip.hidden = false;
+	chip.className = 'chip' + (u.limit ? ' bad' : u.paused ? ' warn' : '');
+	chip.textContent = u.limit ? 'usage limit' : u.paused ? 'paused' : `$${usd < 10 ? usd.toFixed(2) : usd.toFixed(0)} today`;
+	chip.title = [
+		u.limit ? `Usage limit reached${u.limit.resetsAt ? ', resets ' + new Date(u.limit.resetsAt * 1000).toLocaleString() : ''}.` : '',
+		u.paused ? `Background work (coach, project map) is paused: ${u.paused}. Your own questions still run.` : '',
+		`Today: about $${usd.toFixed(3)} in ${u.today?.turns || 0} turns (Claude Code's estimate).`,
+		u.ceilingPercent == null && u.dailyUsd == null ? `Plan: ${plan}. No ceiling is set: background work never pauses for usage (Settings).`
+			: `Plan: ${plan}. Background work pauses at ${[u.ceilingPercent != null ? `${u.ceilingPercent} %` : '', u.dailyUsd != null ? `$${u.dailyUsd} a day` : ''].filter(Boolean).join(' or at ')} (Settings).`,
+		app.context ? `This conversation: ${app.context.percent ?? '?'} % of the context.` : '',
+	].filter(Boolean).join('\n');
+}
+$('usage-chip').addEventListener('click', () => getJson('/api/usage').then(u => { app.usage = u; drawUsage(); toast($('usage-chip').title, 8000); }).catch(() => {}));
 
 // ---------------------------------------------------------------------------------- boot
 
@@ -1122,7 +1257,7 @@ function checkStatus() {
 		voice.available = !!st.voice;
 		$('ask-input').placeholder = 'Ask about this passage' + (st.voice ? ' · hold Space to talk' : '');
 		$('set-account').textContent = st.claude.loggedIn ? 'Answers come from the Claude account signed into Claude Code on this machine.' : 'Claude Code is not signed in.';
-		app.server = st;
+		app.server = st; app.usage = st.usage; drawUsage();
 		if (!st.claude.loggedIn && app.doc) status(`Claude Code: ${st.claude.error || 'not signed in'}`, 'bad');
 		if (store.get('audio', false) && voice.available) { $('audio').setAttribute('aria-pressed', 'true'); voice.setAudio(true); }
 		for (const x of app.extensions) x.onStatus?.(st);

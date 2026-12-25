@@ -18,6 +18,7 @@
 //!     <goto block="b12" phrase="x"/>           show a passage (void)
 //!     <step block="b12" file="a.py" start="3" end="9">caption</step>   one step of a walk
 //!     <none why="..."/>                        nothing to add (void)
+//!     <expand after="b12" title="why √d">HTML</expand>   a collapsed "Expand:" block
 //!
 //! A void tag never holds content. It ends at its opening tag, written "<open .../>" or
 //! "<open ...>"; a closing tag that follows at once ("</open>") is swallowed.
@@ -29,7 +30,7 @@
 //! an unfinished opening tag outside an op, a possible prefix of the closing tag inside one.
 use serde_json::{json, Map, Value};
 
-pub const TAGS: [&str; 15] = ["note", "rewrite", "gloss", "draw", "scene", "point", "codelink", "run", "ask", "open", "propose", "hint", "goto", "step", "none"];
+pub const TAGS: [&str; 16] = ["note", "rewrite", "gloss", "draw", "scene", "point", "codelink", "run", "ask", "open", "propose", "hint", "goto", "step", "none", "expand"];
 /// Tags that never hold content: closed at once, whether or not they are written self-closing.
 pub const VOID: [&str; 3] = ["open", "goto", "none"];
 /// An opening tag longer than this is not a tag; the text is released as it is.
@@ -270,6 +271,98 @@ impl OpParser {
     }
 }
 
+// ------------------------------------------------------------------------------------ word caps
+
+/// The most words of an Expand block, and of the Expand blocks of one answer.
+pub const EXPAND_WORDS: usize = 150;
+pub const EXPANDS_PER_ANSWER: usize = 1;
+
+/// words() - the words of @html: text outside tags, split at white space. A tag inside a word
+/// (w<sub>1</sub>) does not split it.
+pub fn words(html: &str) -> usize {
+    let mut n = 0;
+    let (mut tag, mut word) = (false, false);
+    for c in html.chars() {
+        match c {
+            '<' => tag = true,
+            '>' if tag => tag = false,
+            _ if tag => {}
+            c if c.is_whitespace() => { if word { n += 1; word = false; } }
+            _ => word = true,
+        }
+    }
+    n + word as usize
+}
+
+/// cap_words() - @html cut after its @max-th word, with " …" added; None if it is not longer.
+pub fn cap_words(html: &str, max: usize) -> Option<String> {
+    let mut n = 0;
+    let (mut tag, mut word) = (false, false);
+    for (i, c) in html.char_indices() {
+        match c {
+            '<' => tag = true,
+            '>' if tag => tag = false,
+            _ if tag => {}
+            c if c.is_whitespace() => { if word { n += 1; word = false; if n == max { return rest_has_words(&html[i..]).then(|| format!("{} …", &html[..i])); } } }
+            _ => word = true,
+        }
+    }
+    None
+}
+fn rest_has_words(s: &str) -> bool { words(s) > 0 }
+
+/// Shape - checks the shape of one answer while it streams: at most EXPANDS_PER_ANSWER Expand
+/// blocks of at most EXPAND_WORDS words each (a longer one is cut and marked truncated; a
+/// further one is dropped), and counts the words of each note and Expand for turn_end.
+#[derive(Default)]
+pub struct Shape {
+    expands: usize,
+    dropped: Vec<String>,
+    /// (id, words so far) of the op that streams.
+    live: Option<(String, usize)>,
+    /// (tag, words) of each finished note and expand.
+    pub sizes: Vec<(String, usize)>,
+}
+
+impl Shape {
+    /// check() - pass one event (Event::to_json()); None for an event that is left out.
+    pub fn check(&mut self, mut ev: Value) -> Option<Value> {
+        let id = ev["id"].as_str().unwrap_or("").to_string();
+        if self.dropped.contains(&id) { return None; }
+        let expand = ev["tag"] == "expand";
+        match ev["type"].as_str().unwrap_or("") {
+            "start" if expand => {
+                self.expands += 1;
+                if self.expands > EXPANDS_PER_ANSWER { eprintln!("margin: dropped an Expand block: one per answer"); self.dropped.push(id); return None; }
+                self.live = Some((id, 0));
+            }
+            "delta" => {
+                if let Some((lid, n)) = self.live.as_mut().filter(|(l, _)| *l == id) {
+                    if *n > EXPAND_WORDS { return None; }                       // the rest arrives cut, with "end"
+                    *n += words(ev["text"].as_str().unwrap_or("")) + 1;
+                    let _ = lid;
+                }
+            }
+            "end" => {
+                let content = ev["content"].as_str().unwrap_or("").to_string();
+                if expand {
+                    self.live = None;
+                    if let Some(cut) = cap_words(&content, EXPAND_WORDS) { ev["content"] = json!(cut); ev["truncated"] = json!(true); }
+                }
+                if matches!(ev["tag"].as_str(), Some("note" | "expand")) { self.sizes.push((ev["tag"].as_str().unwrap_or("").to_string(), words(ev["content"].as_str().unwrap_or(&content)))); }
+            }
+            _ => {}
+        }
+        Some(ev)
+    }
+
+    /// sizes_json() - {note: [words, ...], expand: [words, ...]} for turn_end.
+    pub fn sizes_json(&self) -> Value {
+        let of = |t: &str| self.sizes.iter().filter(|(x, _)| x == t).map(|(_, n)| *n).collect::<Vec<_>>();
+        json!({ "note": of("note"), "expand": of("expand") })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -500,7 +593,7 @@ mod tests {
     fn no_tag_name_starts_another() {
         // scan_open() gives up at the first name that matches as a prefix, so "<notes>" can never become a tag after "<note>"
         for a in TAGS { for b in TAGS { assert!(a == b || !b.starts_with(a), "{a} is a prefix of {b}"); } }
-        assert_eq!(TAGS.len(), 15);
+        assert_eq!(TAGS.len(), 16);
         for v in VOID { assert!(TAGS.contains(&v)); }
         let (ops, _, _) = collect(&["<opened> <stepper>x</stepper> <hints> <nonesuch/> <gotos>"]);
         assert_eq!(ops.len(), 0);
@@ -518,6 +611,28 @@ mod tests {
         // a proposal cut off by Stop arrives marked truncated
         let (ops, _, _) = collect(&["<propose file=\"a.py\" at=\"end\">def f():\n    return"]);
         assert_eq!(ops, vec![("propose", vec![("file".to_string(), "a.py".to_string()), ("at".to_string(), "end".to_string())], "def f():\n    return".to_string(), true)]);
+    }
+
+    #[test]
+    fn expand_blocks_are_capped() {
+        let reply = format!("<note after=\"b1\"><p>The scale keeps the scores near 1.</p></note><expand after=\"b1\" title=\"why √Dh\"><p>{}</p></expand><expand after=\"b1\" title=\"second\">x</expand>", "word ".repeat(200));
+        let (ops, stray, _) = collect(&[&reply]);
+        assert_eq!((ops.iter().map(|o| o.0).collect::<Vec<_>>(), stray.as_str()), (vec!["note", "expand", "expand"], ""));
+        assert_eq!(attr(&ops[1], "title"), "why √Dh");
+        let mut shape = Shape::default();
+        let mut out = Vec::new();
+        let mut p = OpParser::new();
+        for chunk in reply.as_bytes().chunks(7) { p.feed(std::str::from_utf8(chunk).unwrap_or(""), &mut |e| { if let Some(v) = shape.check(e.to_json()) { out.push(v); } }); }
+        p.end(&mut |e| { if let Some(v) = shape.check(e.to_json()) { out.push(v); } });
+        let ends: Vec<&Value> = out.iter().filter(|e| e["type"] == "end").collect();
+        assert_eq!(ends.len(), 2, "the second Expand is left out");
+        assert_eq!(words(ends[1]["content"].as_str().unwrap()), 151, "150 words and the mark");
+        assert!(ends[1]["content"].as_str().unwrap().ends_with("word …") && ends[1]["truncated"] == true);
+        assert_eq!(shape.sizes_json(), json!({ "note": [7], "expand": [151] }));
+        assert!(out.iter().filter(|e| e["type"] == "delta" && e["id"] == ends[1]["id"]).count() < 60, "deltas stop once the cap is passed");
+        assert_eq!(words("<p>a <b>b</b>c</p>\n d"), 3);
+        assert_eq!(cap_words("<p>one two three</p>", 2).as_deref(), Some("<p>one two …"));
+        assert_eq!(cap_words("<p>one two</p>", 2), None);
     }
 
     #[test]

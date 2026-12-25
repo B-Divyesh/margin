@@ -264,17 +264,20 @@ test('Stop ends a slow answer and keeps what was written; the next question stil
 	await r.ask('and after stopping');
 	assert.equal((await r.edits()).length, n0 + 2);
 	assert.match((await r.edits()).at(-1).text, /Mock answer to and after stopping/);
-	// the session was resumed, not restarted from nothing
-	const starts = server.mockLog().filter(l => l.argv);
-	assert.ok(starts.at(-1).argv.includes('--resume'), 'the new process resumes the conversation');
+	// Stop is an interrupt of the turn: the process and its conversation stay
+	const log = server.mockLog();
+	assert.ok(log.some(l => l.control === 'interrupt'), 'an interrupt control request');
+	assert.ok(!log.some(l => l.killed), 'no signal');
+	assert.equal(log.filter(l => l.argv && l.argv.includes('stream-json')).length, 1, 'the same process answers the next question');
 });
 
-test('Claude runs with read-only tools and no permission to act', async () => {
+test('Claude runs with reading tools; every other action asks Margin', async () => {
 	const argv = server.mockLog().find(l => l.argv).argv;
 	const val = k => argv[argv.indexOf(k) + 1];
-	assert.equal(val('--tools'), 'Read,Grep,Glob');
-	assert.equal(val('--permission-mode'), 'dontAsk');
-	assert.equal(val('--disallowedTools'), 'mcp__*');
+	assert.equal(val('--tools'), 'Read,Grep,Glob,Task,Skill');
+	assert.equal(val('--permission-mode'), 'default');
+	assert.equal(val('--permission-prompt-tool'), 'stdio', 'a tool that is not pre-allowed is decided by Margin\'s policy');
+	assert.match(val('--allowedTools'), /^mcp__margin__read_block,/);
 	assert.ok(argv.includes('--strict-mcp-config'));
 	assert.equal(val('--effort'), 'low');
 	assert.ok(!argv.includes('--bare') && !argv.some(a => /dangerously/.test(a)));

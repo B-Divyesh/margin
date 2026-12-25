@@ -449,3 +449,17 @@ dialog:has(.dlg-end){scroll-padding-bottom:calc(var(--h-lg) + 2 * var(--s-4) + v
 .ws-pop select{min-width:0;height:var(--h-md);padding:0 var(--s-1);border:var(--l-hair) solid var(--edge);border-radius:var(--r-md);background:var(--raised)}
 .ws-pop-why{margin:0;padding-left:var(--s-4);color:var(--ink2)}
 .ws-pop-acts{display:flex;gap:var(--s-2);flex-wrap:wrap}.ws-pop-acts:empty{display:none}
+
+/* agent layer: the confirm line above the ask row, the usage chip in the bar */
+#confirm-row{display:flex;gap:var(--s-2);align-items:center;padding:var(--s-1) var(--s-3);font:var(--t-meta);font-family:var(--f-mono);border-bottom:var(--l-hair) solid var(--edge);background:color-mix(in srgb,var(--bad) 10%,transparent)}
+#confirm-row[hidden]{display:none}
+#confirm-what{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#confirm-row button>kbd{font:var(--t-cap);font-family:var(--f-mono);margin-left:var(--s-1);opacity:.75}
+#confirm-row.arming button{opacity:.45}
+#usage-chip.warn{color:var(--warn);border-color:var(--warn)}
+#usage-chip.bad{color:var(--bad);border-color:var(--bad)}
+#settings-dlg .small{font:var(--t-meta);overflow-wrap:anywhere}
+#settings-dlg input[type=number]{width:6ch}
+/* the usage chip is the first thing a narrow ask row gives up; a limit is said in the status as well */
+#usage-chip{padding:0 var(--s-2)}
+@container (max-width:760px){#usage-chip{display:none}}
