@@ -116,6 +116,16 @@ pub fn edit_record(id: &str, turn: &str, tag: &str, attrs: &Value, question: &st
     json!({ "id": id, "t": crate::edits::now_ms() as u64, "turn": turn, "tag": tag, "attrs": attrs, "question": question, "source": "typed" })
 }
 
+/// shown_words() - a block's text as the ask bar shows it. A dd block's text is its term, ": "
+/// and its own words, as the web reader reads it (the block's id comes from that text). A term
+/// that ends in ':' then reads "Date:: 24 December", so the second colon is left out here only.
+pub fn shown_words(tag: &str, text: &str) -> String {
+    match text.find(":: ") {
+        Some(i) if tag == "dd" => format!("{}{}", &text[..i + 1], &text[i + 2..]),
+        _ => text.to_string(),
+    }
+}
+
 // ------------------------------------------------------------------------------ word diff
 
 /// diff() - which words of @a and @b the two share, in order (a longest common subsequence
@@ -179,6 +189,13 @@ mod tests {
         assert_eq!(out, vec![true, false, true, false]);
         assert_eq!(inn, vec![true, false, true, false]);
         assert_eq!(&"the slow brown dog"[b[1].0.clone()], "slow");
+    }
+
+    #[test]
+    fn a_term_with_its_own_colon_is_shown_with_one() {
+        assert_eq!(shown_words("dd", "Date:: 24 December 2026"), "Date: 24 December 2026");
+        assert_eq!(shown_words("dd", "Date: 24 December 2026"), "Date: 24 December 2026");
+        assert_eq!(shown_words("p", "a C++ name std:: vector"), "a C++ name std:: vector", "only a dd's term is joined with ': '");
     }
 
     #[test]

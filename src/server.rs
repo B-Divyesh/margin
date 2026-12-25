@@ -416,7 +416,7 @@ fn ask(ctx: &Arc<Ctx>, doc: store::Doc, q: Value) -> Response {
             match crate::connect::fetch(&ctx2, &doc2, &question, &passage, Some(cancel.clone()), &mut |e| push(e)) {
                 Ok(Some(found)) => { push(json!({ "type": "connectors", "found": true, "chars": found.chars().count() })); text = crate::connect::with_results(text, &found); }
                 Ok(None) => push(json!({ "type": "connectors", "found": false })),
-                Err(e) => push(json!({ "type": "connectors", "found": false, "error": e })),
+                Err(e) => { let choose = e == crate::connect::NONE_ON; push(json!({ "type": "connectors", "found": false, "error": e, "choose": choose })) }
             }
         }
         // Stopped during the look-up: no answer is written (session.ask() returns at once too).
@@ -694,6 +694,7 @@ pub fn run(port: u16) -> Result<(), String> {
     let ctx3 = ctx.clone();
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(20));
+        crate::crash::zone();                                                   // the fatal-signal line's offset follows summer time
         let idle = config()["claude"]["idleMinutes"].as_f64().unwrap_or(10.0).max(0.2) * 60_000.0;
         for map in [&ctx3.sessions, &ctx3.connectors] { for s in map.lock().unwrap().values() { if s.running() && !s.busy() && s.idle_ms() as f64 > idle { s.close(); } } }
     });

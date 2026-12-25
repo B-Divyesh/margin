@@ -125,7 +125,7 @@ export function init(app) {
 		if (!tabs) return;
 		const go = el('div', 'cx-acts');
 		if (c.github) go.append(btn('chip', 'GitHub tab', `Issues, pull requests and CI of ${c.github.split('/').slice(1).join('/')}`, () => { hidePop(); app.showPane('github', { focus: true }); }));
-		go.append(btn('chip', 'Connections tab', 'Codebases and the connectors Claude may use', () => { hidePop(); C.wantConn = true; app.offerPanes?.(app.doc); app.showPane('connections', { focus: true }); }));
+		go.append(btn('chip', 'Connections tab', 'Codebases and the connectors Claude may use', () => { hidePop(); app.openConnections(); }));
 		box.append(go);
 	}
 
@@ -317,10 +317,14 @@ export function init(app) {
 
 	// ------------------------------------------------------------------------------ Connections tab
 	const cx = el('div', 'cx-conn');
-	// Offered where there is something to choose: connectors are known, or the document has more than one codebase,
-	// or the reader asked for the tab (the button in the chip's popover). The row of tabs stays short otherwise.
-	app.addPane({ id: 'connections', title: 'Connections', when: d => !!d && (C.wantConn || d.connections?.connectors?.known > 0 || (d.connections?.candidates || []).length > 1),
+	// Offered where there is something to choose: connectors are known, or switched on in Settings (each document then
+	// needs its own choice, and showing the tab lists them the first time), or the document has more than one codebase,
+	// or the reader asked for the tab (the chip's popover, the toast of a question that found no connector switched on).
+	// The row of tabs stays short otherwise.
+	app.addPane({ id: 'connections', title: 'Connections', when: d => !!d && (C.wantConn || !!app.server?.agent?.connectors || d.connections?.connectors?.known > 0 || (d.connections?.candidates || []).length > 1),
 		mount: h => h.appendChild(cx), onShow: () => { drawConnections(); loadConnectors(false); } });
+	/** openConnections() - offer the Connections tab on this document and show it, with focus in it. */
+	app.openConnections = () => { C.wantConn = true; app.offerPanes?.(app.doc); app.showPane('connections', { focus: true }); };
 	async function loadConnectors(again) {
 		clearTimeout(C.cxTimer);
 		try { C.cx = await app.getJson('/api/connectors' + (again ? '?refresh=1' : '')); } catch (e) { C.cx = { servers: [], error: e.message }; }
@@ -394,6 +398,8 @@ export function init(app) {
 		/** onWork() - the workspace was set up again (the reader chose another project): the codebases follow. */
 		onWork() { C.st = null; C.gh = null; C.item = null; load().then(() => { status(); if (app.sideOpen && app.pane === 'github') loadGh(false); }); },
 		onEvent(ev) { if (ev.kind === 'connections') onClone(ev); },
+		/** onStatus() - the server's settings arrived (after the document opened): connectors on in Settings offer the tab. */
+		onStatus() { if (app.doc) app.offerPanes?.(app.doc); },
 		onAsk() { return C.asked ? { extra: [C.asked] } : null; },
 		onTurnEnd() { if (C.asked) { C.asked = null; app.refreshExtras?.(); } },
 		connections: C,

@@ -255,7 +255,7 @@ dialog:has(.dlg-end){scroll-padding-bottom:calc(var(--h-lg) + 2 * var(--s-4) + v
 #toast{position:fixed;left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:var(--s-2);min-height:var(--h-lg);background:var(--ink);color:var(--chrome);padding:var(--s-1) var(--s-3);border-radius:var(--r-lg);font:var(--t-ui);box-shadow:var(--shadow-raised);opacity:0;visibility:hidden;pointer-events:none;transition:opacity var(--dur-slow),visibility 0s var(--dur-slow);z-index:50;max-width:80vw}
 #toast.on{opacity:1;visibility:visible;transition:opacity var(--dur-pop)}
 #toast.act{pointer-events:auto}
-#toast button{--bh:var(--h-sm);height:var(--bh);line-height:calc(var(--bh) - 2 * var(--l-hair));padding:0 var(--s-2);background:none;color:inherit;border:var(--l-hair) solid currentColor;border-radius:var(--r-sm);font:var(--t-strong)}
+#toast button{--bh:var(--h-sm);flex:none;white-space:nowrap;height:var(--bh);line-height:calc(var(--bh) - 2 * var(--l-hair));padding:0 var(--s-2);background:none;color:inherit;border:var(--l-hair) solid currentColor;border-radius:var(--r-sm);font:var(--t-strong)}
 #toast button:focus-visible{outline-color:currentColor}
 
 /* calibration: one card, left-aligned, its actions at the foot */

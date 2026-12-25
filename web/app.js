@@ -114,7 +114,9 @@ function updateChip() {
 	if (!f) { chip.textContent = ''; return; }
 	if (f.source !== 'click' && f.source !== 'selection') view.setFocus(f.block.id, f.source === 'gaze' ? 'gaze' : 'auto');
 	const sel = view.win.getSelection(); const st = sel && !sel.isCollapsed ? sel.toString().replace(/\s+/g, ' ').trim() : '';
-	chip.textContent = '“' + (st || f.block.text).slice(0, 44).trim() + ((st || f.block.text).length > 44 ? '…' : '') + '”';
+	// A dd's text is its term, ': ' and its words (doc.js; the id comes from it): a term ending in ':' would read "Date:: …".
+	const said = st || (f.block.tag === 'dd' ? f.block.text.replace(':: ', ': ') : f.block.text);
+	chip.textContent = '“' + said.slice(0, 44).trim() + (said.length > 44 ? '…' : '') + '”';
 	chip.title = `Your question will be about this ${f.block.tag === 'code' ? 'code block' : 'passage'} (chosen by ${f.source}). Click a paragraph or select text to change it.`;
 }
 
@@ -331,7 +333,8 @@ function onClaude(ev) {
 	if (ev.type === 'status') { status(STATUS_TEXT[ev.text]?.(ev) ?? 'asking …', ev.text === 'limit' ? 'bad' : ''); return; }
 	if (ev.type === 'steered') { status('added to the answer being written …'); return; }
 	if (ev.type === 'context') { app.context = ev.context; drawUsage(); return; }
-	if (ev.type === 'connectors') { turn.connectors = ev; if (ev.error) toast('Connectors: ' + ev.error, 5000); return; }
+	// No connector is switched on for this document: the toast leads to the tab where they are chosen.
+	if (ev.type === 'connectors') { turn.connectors = ev; if (ev.error) toast('Connectors: ' + ev.error, ev.choose ? 9000 : 5000, ev.choose && app.openConnections ? { label: 'Choose connectors', run: app.openConnections } : null); return; }
 	if (turn.origin) { for (const x of app.extensions) x.onTurn?.(ev, turn); return; }          // asked from a pane (o.origin): the pane shows the answer, the document is not written to
 	// A path outside the workspace: the server left the op out and says so. Nothing of it reaches the page.
 	if (ev.type === 'dropped') { turn.dropped = (turn.dropped || 0) + 1; return; }
@@ -1152,7 +1155,7 @@ function closeSettings(save) {
 		// Kept by the server: they hold for every page and for work nobody asked for.
 		const daily = $('set-daily').value.trim(), ceiling = $('set-ceiling').value.trim();
 		postJson('/api/agent/settings', { confirm: $('set-confirm').checked, connectors: $('set-connectors').checked, ceilingPercent: ceiling === '' ? null : Math.min(100, Math.max(1, +ceiling || 70)), dailyUsd: daily === '' ? null : Math.max(0, +daily) })
-			.then(r => { if (app.server) app.server.agent = r.settings; app.usage = r.usage; drawUsage(); askExtras(false); }).catch(err => toast('Settings not saved: ' + err.message));
+			.then(r => { if (app.server) app.server.agent = r.settings; app.usage = r.usage; drawUsage(); askExtras(false); if (app.doc) app.offerPanes(app.doc); }).catch(err => toast('Settings not saved: ' + err.message));
 		postJson('/api/reader', { stated: $('set-know').value.trim() }).catch(() => {});
 		for (const x of app.extensions) x.onSettings?.(app.settings);
 	}

@@ -197,18 +197,19 @@ Claude Code processes, removes its record and exits.
 `margin FILE` starts the server again; the command returns in 18 ms (section 9.1).
 
 The server writes standard output and standard error to `~/.local/state/margin/server.log`. Each
-line about its own life carries the local time; a panic leaves its thread, place and message,
-and an abort, an illegal instruction or a floating-point trap its signal, in UTC because the
-signal handler may not read the time zone (`src/crash.rs`). Program output: `margin serve`
-stopped by SIGTERM, then started with `MARGIN_TEST_PANIC=1`, which makes a thread panic (exit
-status 134), on a machine whose zone is UTC:
+line about its own life carries the local time and the zone's offset. A panic leaves its thread,
+place and message; an abort, an illegal instruction or a floating-point trap leaves its signal.
+The signal handler may not ask the C library for the zone, so it uses the offset that the last
+timed line found, renewed every 20 s (`src/crash.rs`): all lines of one log read in one zone.
+Program output: `margin serve` stopped by SIGTERM, then started with `MARGIN_TEST_PANIC=1`, which
+makes a thread panic (exit status 134), both with `TZ=Asia/Kolkata` (+05:30):
 
-    2026-12-25 04:48:05.430 +0000 margin listening on 127.0.0.1:38207 (pid 2193802, build 10304-…)
-    2026-12-25 04:48:05.921 +0000 margin: SIGTERM: stopping
-    2026-12-25 04:48:05.930 +0000 margin: stopped
-    2026-12-25 04:48:05.938 +0000 margin listening on 127.0.0.1:45443 (pid 2193808, build 10304-…)
-    2026-12-25 04:48:06.039 +0000 margin: panic in thread 'test-panic' at src/server.rs:705:130: MARGIN_TEST_PANIC is set
-    2026-12-25 04:48:06.039 UTC margin: fatal signal 6 (SIGABRT): the process ends
+    2026-12-25 11:32:45.069 +0530 margin listening on 127.0.0.1:43789 (pid 2269790, build 10304-…)
+    2026-12-25 11:32:45.568 +0530 margin: SIGTERM: stopping
+    2026-12-25 11:32:45.568 +0530 margin: stopped
+    2026-12-25 11:32:45.576 +0530 margin listening on 127.0.0.1:35439 (pid 2269795, build 10304-…)
+    2026-12-25 11:32:45.676 +0530 margin: panic in thread 'test-panic' at src/server.rs:706:130: MARGIN_TEST_PANIC is set
+    2026-12-25 11:32:45.676 +0530 margin: fatal signal 6 (SIGABRT): the process ends
 
 The release build aborts on a panic (`panic = "abort"`), so a panic is the end of the server.
 A log that stops without a `stopped` line and without such a line ends in a SIGKILL: the
@@ -2256,9 +2257,15 @@ A separate session can look things up in the services connected to the reader's 
 (mail, calendars, documents) before the note is written. It is off by default. To enable it:
 
 1. **Settings**, tick **Connectors** (or `"connectors": {"enabled": true}` in `config.json`).
-2. In the document's **Connections** tab (7.11.5), switch on the connectors it may use.
+   Every document then offers the **Connections** tab, with or without a codebase.
+2. In the document's **Connections** tab (7.11.5), switch on the connectors it may use. The
+   first showing of the tab lists them (`claude mcp list`).
 3. In the document, switch on the **Connectors** chip in the ask line. It stays on for that
    document.
+
+A question asked with the chip on before step 2 is answered without a look-up. Its toast says
+`Connectors: no connector is switched on for this document (Connections tab)` and carries a
+**Choose connectors** button that opens the tab.
 
 Which connectors the session may use is the document's `connections.json` (7.11.4):
 
@@ -2271,7 +2278,8 @@ letter, a digit, `_` or `-` becomes `_` (`claude.ai Google Calendar` →
 `mcp__claude_ai_Google_Calendar`). The hook reads the allowed list again at every call, so a
 connector switched off while the session runs is refused at once, and so is one that the last
 listing did not show. With no connector allowed the look-up does not start; the turn's
-`connectors` event says `no connector is switched on for this document (Connections tab)`. A
+`connectors` event says `no connector is switched on for this document (Connections tab)` and
+carries `"choose": true`, from which the page makes the toast's button (`connect::NONE_ON`). A
 change of the denied list starts a new process at the next look-up (`src/connect.rs`,
 `agent::PolicyHost`).
 
@@ -3250,8 +3258,10 @@ Each connector has a switch per document. None is on unless the reader or
 `figma.com`, `notion.so`, `slack.com`, `docs.google.com`, `miro.com`, `posthog.com`, ... and
 `connections.hostMap`) only marks the matching connector as suggested.
 
-The tab is offered when connectors are known, when the document has more than one codebase,
-or after **Connections tab** in the chip's popover.
+The tab is offered when connectors are known, when **Connectors** is ticked in Settings (on
+every document, also one with no codebase: the reader must be able to choose its connectors),
+when the document has more than one codebase, after **Connections tab** in the chip's popover,
+or after **Choose connectors** in the toast of 7.6.7.
 
 #### 7.11.6 The GitHub tab
 
@@ -3598,7 +3608,7 @@ day.
 | design lane (tokens, three bundled faces: 235,624 bytes) | 2,440,872 | +249,296 |
 | agent lane alone | 2,418,120 | +226,544 |
 | connections lane alone | 2,508,800 | +317,224 |
-| merged: design, agent, connections, native glue | 3,001,184 | +809,608 over 85afe49, 36.9 % |
+| merged: design, agent, connections, native glue | 3,001,920 | +810,344 over 85afe49, 37.0 % |
 
 Sizes are `stat -c %s` of each lane's release build; 85afe49 is the design lane's build of that commit.
 `margin-native` is a program of its own (section 13) and is not in this binary.
@@ -3841,7 +3851,7 @@ Not measured: the real GitHub API from Margin, `claude mcp list` with the reader
 
 ## 10. Tests
 
-    cargo test                            # 129 tests: HTTP parser, reply parser, store, speech text, terminal,
+    cargo test                            # 130 tests: HTTP parser, reply parser, store, speech text, terminal,
                                           #   document triage, index, links, credential hiding, typed paths, editor
                                           #   excerpt, plugin commands, prompts, coach filter and ceilings, window
                                           #   class, browser arguments, profile, recording storage, control protocol,
@@ -3856,15 +3866,15 @@ Not measured: the real GitHub API from Margin, `claude mcp list` with the reader
                                           #   whose config names programs, a partial clone that would fetch, git
                                           #   versions, status trust, 10,000 links, the leader),
                                           #   connectors refused outside the document's list,
-                                          #   the time and signal of a fatal line
+                                          #   the time, zone and signal of a fatal line
     node --test test/unit/                # 129 tests: design tokens, time filter, word differences, placement, scenes, marks, contrast, fuzzy match,
                                           #   highlighter, coach policy, gaze (simulator, model, learning, scroll
                                           #   rules, recording and evaluator), focus vote, forge links
-    node --test --test-concurrency=1 test/e2e/     # 249 browser, launcher and protocol tests when run
+    node --test --test-concurrency=1 test/e2e/     # 250 browser, launcher and protocol tests when run
                                           #   (some files run one test() in a loop); 7 of them
                                           #   skip without MARGIN_E2E_LIVE=1, 3 without the
                                           #   face picture test/.cache/portrait.jpg
-    cd native && cargo test --release     # margin-native: 27 unit tests, 8 integration tests
+    cd native && cargo test --release     # margin-native: 28 unit tests, 8 integration tests
                                           #   (block ids against the web reader's, section 13)
     MARGIN_E2E_LIVE=1 node --test test/e2e/live.test.js    # 4 tests against the real services
                                           #   (MARGIN_LIVE_MODEL=haiku picks the model; the speech
@@ -3885,10 +3895,10 @@ Not measured: the real GitHub API from Margin, `claude mcp list` with the reader
 | `test/e2e/coach.test.js` | 20 | the page side of 7.10 with real clicks and keys: a lesson opens with its code; `open`, `propose` with Keep and Discard byte for byte, a proposal cut by Stop, a new file; Hint and its three buttons; `goto` while typing; walk keys; no request while typing, one after a pause, a reply after renewed typing dropped; budgets, back-off and away on the coach's clock; a failed command; Quiet, off, off in config.json; `<none/>`; the document follows the code; a coach note; the log in the Machine tab; the strip at 944 x 504. One more test calls the real service and is skipped unless `MARGIN_E2E_LIVE=1`; it passed on 2026-12-24 (haiku). |
 | `test/unit/coach.test.js` | 20 | the policy against a scripted clock (the 34 checks of the design research and a count of them), attention, places, line difference, proposals |
 | `test/e2e/coachapi.test.js` | 21 | no browser: workspace tags, the path check, coach turns, ceilings, stopping, settings files, the log, the passage lookup, `--setting-sources`. Two more tests in the file call the real service and are skipped unless `MARGIN_E2E_LIVE=1`; they passed on 2026-12-24 (haiku). |
-| `test/e2e/connections.test.js` | 12 | a document inside a repository roots the workspace, chip with branch and changes, terminal in the codebase; a linked repository found under `projectRoots` by its remote, a deep link opens the file at its lines, an issue in the GitHub tab, **Ask about this**, ETag, offline; clone on demand with a stand-in gh; connectors per document; the tab without a sign-in; a header that names a hidden directory roots nothing and Claude does not start there, a folder it names waits for the reader's click; `--add-dir` only for a cited repository and none after **no project**; a gh that never answers holds up no request but the GitHub tab; a repository from elsewhere whose fsmonitor and clean filter write to a file: opening it and reading its status, before and after **Show its changes**, writes nothing; a partial clone whose fetch would run `uploadpack` or `core.sshCommand`, under `projectRoots` and from elsewhere, fetches nothing; a destination filled while Margin clones is left as it is, and the staging directory goes; the bar keeps its wide form from 1100 to 1500 px with a long repository name and branch |
+| `test/e2e/connections.test.js` | 13 | a document inside a repository roots the workspace, chip with branch and changes, terminal in the codebase; a linked repository found under `projectRoots` by its remote, a deep link opens the file at its lines, an issue in the GitHub tab, **Ask about this**, ETag, offline; clone on demand with a stand-in gh; connectors per document; the tab without a sign-in; a header that names a hidden directory roots nothing and Claude does not start there, a folder it names waits for the reader's click; `--add-dir` only for a cited repository and none after **no project**; a gh that never answers holds up no request but the GitHub tab; a repository from elsewhere whose fsmonitor and clean filter write to a file: opening it and reading its status, before and after **Show its changes**, writes nothing; a partial clone whose fetch would run `uploadpack` or `core.sshCommand`, under `projectRoots` and from elsewhere, fetches nothing; a destination filled while Margin clones is left as it is, and the staging directory goes; the bar keeps its wide form from 1100 to 1500 px with a long repository name and branch; connectors on a document with no codebase: Settings offer the Connections tab, a question with none switched on leads there by the toast's **Choose connectors**, the first showing lists them, and the next question uses the one switched on while the others are denied; a `dd` whose term ends in `:` is named with one colon |
 | `test/e2e/ux.test.js` | 30 | the bar at tile sizes, ask line, keys and the `?` sheet, line editing, palettes, settings (at 944 x 504 its buttons stay in view and every Tab stop, both ways, is clear of them), start screen, typed paths and refusals, Workspace placement, reading position, colour scheme |
 | `test/e2e/launch.test.js` | 15 | the `margin` command: own profile and arguments, already open, several files, the page limit, shared profile, a server of an earlier version, an update under a running server, status, stop; the install script in a home of its own |
-| `test/e2e/shell.test.js` | 8 | camera and microphone allowed in advance for one address, lifetime of the server and its timed lines in `server.log`, a panic (time, thread, place and message, then SIGABRT), web links, one window of another program |
+| `test/e2e/shell.test.js` | 8 | camera and microphone allowed in advance for one address, lifetime of the server and its timed lines in `server.log`, a panic (time, thread, place and message, then SIGABRT, both lines in the zone `TZ` names), web links, one window of another program |
 | `test/e2e/lineat.test.js` | 1 | the line under a point (`DocView.lineAt`) in annotated code laid out beside, under and as a table, in `<pre>`, and outside code |
 
 The browser tests drive the built binary with real mouse and key events. Claude is replaced by
@@ -4228,21 +4238,21 @@ Warning: run `shots` only with `GPUI_HEADLESS=1` and with the display variables 
 above; it then never opens a window on the desktop.
 
 Program output, 2026-12-25, `margin-native` built from this tree against the server built
-from it (`target/release/margin`), the display variables unset, 6.7 s in all:
+from it (`target/release/margin`), the display variables unset, inside the build's memory budget:
 
-    gpui start-up: platform and text system 466 ms, app 1 ms, window with GPU renderer 93 ms
-    first frame with the whole first screen (layout generation 0): 577 ms after the process started
-    PSS with the page loaded and the first screen drawn (no read-back yet): 79.0 MB (+ SwapPss 0.0 MB)
+    gpui start-up: platform and text system 477 ms, app 0 ms, window with GPU renderer 247 ms
+    first frame with the whole first screen (layout generation 0): 743 ms after the process started
+    PSS with the page loaded and the first screen drawn (no read-back yet): 89.0 MB (+ SwapPss 0.0 MB)
       ok   the window opens the document in Margin (0 ms; )
       ok   / opens the ask bar
-      ok   Enter asks; the note streams in after the marked passage ba2623h (162 ms: committed ef07abd7236 note ba2623h)
+      ok   Enter asks; the note streams in after the marked passage ba2623h (353 ms: committed e66589256dc note ba2623h)
       ok   the window shows one edit more (0 -> 1)
       ok   Margin stores the note (1 edits stored)
       ok   a slow answer streams into the page, piece by piece
-      ok   Esc stops it (14 ms; the bar says "stopped")
+      ok   Esc stops it (9 ms; the bar says "stopped")
       ok   two answers are over (2)
       ok   the part written before Stop is kept as a note
-      ok   x removes the newest edit at the mark (removed e2af7740de1; 2 -> 1 shown)
+      ok   x removes the newest edit at the mark (removed eaef32de60b; 2 -> 1 shown)
       ok   Margin marks it removed
       ok   u brings it back, in its place
       ok   Margin has it again
@@ -4251,30 +4261,30 @@ from it (`target/release/margin`), the display variables unset, 6.7 s in all:
       ok   Left Enter brings the author's text back (the rewrite is kept, undone)
       ok   Esc closes the versions
       ok   a drawing is added
-      ok   the drawing's arrow is in Claude's colour (7827 px of it on screen)
+      ok   the drawing's arrow is in Claude's colour (7851 px of it on screen)
       ok   Margin stores the drawing as written
       ok   a reply without tags becomes a note
-      ok   the server stops; the window starts another and opens the document again (1036 ms), 5 -> 5 edits shown
-    PSS of the window after asking: 87.7 MB (+ SwapPss 0.0 MB)
+      ok   the server stops; the window starts another and opens the document again (1041 ms), 5 -> 5 edits shown
+    PSS of the window after asking: 94.3 MB (+ SwapPss 0.0 MB)
     asking: 0 failed
 
 The last check stops the server with SIGTERM; the window starts another and resynchronises its
 edits. The two servers' `server.log` ends with the timed lines of 1.3 (`SIGTERM: stopping`,
 `stopped`). The block ids of the web reader built from this tree were dumped again for the ten
 parity fixtures (`native/tests/parity/web-ids.mjs`): all ten files are byte-identical to the
-committed ones, and `cargo test --release` in `native/` passes (27 unit tests, 8 integration
+committed ones, and `cargo test --release` in `native/` passes (28 unit tests, 8 integration
 tests, block ids among them).
 
 ### 13.3 Size and limits
 
 | Item | Value |
 |------|-------|
-| `margin-native`, release, default features (`shots`) | 78,810,048 bytes (program output of `ls -l`) |
-| PSS after the asking check, `sample.html` at 1280 x 900, scale 2 | 87.7 MB (above) |
-| Process start to the first full screen | 577 ms in the run above, 466 ms of it gpui's platform and text system (25 to 26 ms warm, 421 to 529 ms cold in `native/README.md` 7.2); there 126 to 130 ms warm, 612 to 772 ms cold; gate 300 ms: met warm, not cold |
+| `margin-native`, release, default features (`shots`) | 78,806,656 bytes (program output of `ls -l`) |
+| PSS after the asking check, `sample.html` at 1280 x 900, scale 2 | 94.3 MB (above) |
+| Process start to the first full screen | 743 ms in the run above, 477 ms of it gpui's platform and text system (25 to 26 ms warm, 421 to 529 ms cold in `native/README.md` 7.2); there 126 to 130 ms warm, 612 to 772 ms cold; gate 300 ms: met warm, not cold |
 
 At real scale: the browser window of section 12.2 costs 180 to 220 MB of PSS over 8 processes;
-this window cost 87.7 MB in one process after asking, plus GPU driver memory that PSS does not
+this window cost 94.3 MB in one process after asking, plus GPU driver memory that PSS does not
 show (168.5 MB on the course document, `native/README.md` 7.2).
 
 Not there yet: cursor movement, selection and input methods in the ask bar; voice; eye

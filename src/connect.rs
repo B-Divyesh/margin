@@ -89,6 +89,10 @@ fn session(ctx: &Arc<Ctx>, doc: &Doc, deny: &[String]) -> Arc<Session> {
     s
 }
 
+/// NONE_ON - fetch()'s error when the document allows no connector. The page then offers the
+/// document's Connections tab (the event carries "choose": true).
+pub const NONE_ON: &str = "no connector is switched on for this document (Connections tab)";
+
 /// fetch() - ask the connectors session about one question.
 /// @question: the reader's words.  @passage: the text of the focus block, for context.
 /// @cancel: the turn's stop flag (POST /stop sets it).
@@ -103,7 +107,7 @@ pub fn fetch(ctx: &Arc<Ctx>, doc: &Doc, question: &str, passage: &str, cancel: O
     if crate::agent::settings()["connectors"] != true { return Err("connectors are switched off (Settings, or connectors.enabled in config.json)".into()); }
     if cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst)) { return Err("stopped".into()); }
     let (allow, deny) = crate::connections::connectors(&doc.id);
-    if allow.is_empty() { return Err("no connector is switched on for this document (Connections tab)".into()); }
+    if allow.is_empty() { return Err(NONE_ON.into()); }
     let s = session(ctx, doc, &deny);
     let text = format!("<document title=\"{}\"/>\n<passage>\n{}\n</passage>\n<question>{}</question>", clip(&doc.title, 120).replace('"', "'"), clip(passage, 1200), clip(question, 1000));
     let secs = config()["connectors"]["timeoutSeconds"].as_f64().unwrap_or(90.0).clamp(10.0, 600.0);

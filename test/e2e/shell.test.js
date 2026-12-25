@@ -491,18 +491,21 @@ test('a page learns where its own window is on the screen, and how large the scr
 	try { assert.equal((await plain.api('/api/sys/window?title=Margin')).status, 404); } finally { await plain.stop(); }
 });
 
-test('a panic in the server: its time, thread, place and message are in the log, then the process aborts', () => {
+test('a panic in the server: its time, thread, place and message are in the log, then the process aborts, in one zone', () => {
 	const d = fs.mkdtempSync(path.join(os.tmpdir(), 'margin-panic-'));
 	try {
 		const env = { ...process.env, MARGIN_DATA_DIR: path.join(d, 'data'), MARGIN_STATE_DIR: path.join(d, 'state'), MARGIN_CACHE_DIR: path.join(d, 'cache'), MARGIN_CONFIG_DIR: path.join(d, 'config'),
-			MARGIN_PORT: '0', MARGIN_TOKEN: 'paniclogtest', MARGIN_CLAUDE_CMD: 'false', MARGIN_TEST_PANIC: '1', RUST_BACKTRACE: '0' };
+			MARGIN_PORT: '0', MARGIN_TOKEN: 'paniclogtest', MARGIN_CLAUDE_CMD: 'false', MARGIN_TEST_PANIC: '1', RUST_BACKTRACE: '0',
+			TZ: 'IST-5:30' };          // a POSIX zone 5 h 30 min east of UTC (needs no zone files): the signal line must not fall back to UTC
 		const r = spawnSync(BIN, ['serve'], { env, encoding: 'utf8', timeout: 10e3 });
 		const T = '\\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d:\\d\\d\\.\\d{3}';
 		assert.equal(r.signal, 'SIGABRT', `the release build aborts on a panic (status ${r.status}, signal ${r.signal})`);
-		assert.match(r.stdout, new RegExp(`^${T} [+-]\\d{4} margin listening on 127\\.0\\.0\\.1:\\d+ `, 'm'));
+		assert.match(r.stdout, new RegExp(`^${T} \\+0530 margin listening on 127\\.0\\.0\\.1:\\d+ `, 'm'));
 		const lines = r.stderr.trim().split('\n');
-		assert.match(lines.at(-2), new RegExp(`^${T} [+-]\\d{4} margin: panic in thread 'test-panic' at src/server\\.rs:\\d+:\\d+: MARGIN_TEST_PANIC is set$`));
-		assert.match(lines.at(-1), new RegExp(`^${T} UTC margin: fatal signal 6 \\(SIGABRT\\): the process ends$`));
+		assert.match(lines.at(-2), new RegExp(`^${T} \\+0530 margin: panic in thread 'test-panic' at src/server\\.rs:\\d+:\\d+: MARGIN_TEST_PANIC is set$`));
+		assert.match(lines.at(-1), new RegExp(`^${T} \\+0530 margin: fatal signal 6 \\(SIGABRT\\): the process ends$`));
+		const at = l => Date.parse(l.slice(0, 23).replace(' ', 'T') + '+05:30');
+		assert.ok(Math.abs(at(lines.at(-1)) - at(lines.at(-2))) < 1000, 'the two lines name the same moment: ' + lines.slice(-2).join(' / '));
 		console.log('the log of a panic:\n' + lines.slice(-2).join('\n'));
 	} finally { fs.rmSync(d, { recursive: true, force: true }); }
 });

@@ -512,3 +512,62 @@ test('the codebase chip never costs the bar its wide form', async t => {
 	assert.ok(!/\bsqc\b/.test(forms[1500]), `at 1500 px the chip shows: ${forms[1500]}`);
 	assert.deepEqual(r.errors, []);
 });
+
+test('connectors on a document with no codebase: Settings offer the Connections tab, and a question that finds none switched on leads there', async () => {
+	// a server of its own: connectors never listed (no <cache>/connectors.json) and off in Settings
+	fs.mkdirSync(path.join(dir, 'srv4/config'), { recursive: true });
+	const s4 = await startServer({ dir: path.join(dir, 'srv4'), env: { PATH: `${path.join(dir, 'bin')}:${process.env.PATH}`, MARGIN_MCP_LIST_CMD: path.join(dir, 'bin/mcp-list') } });
+	const letter = path.join(dir, 'loose/letter.html');          // in no repository, links nothing
+	fs.mkdirSync(path.dirname(letter), { recursive: true });
+	fs.writeFileSync(letter, '<!doctype html><html lang="en"><title>A letter</title><h1>A letter</h1><dl><dt>Date:</dt><dd>24 December 2026</dd></dl><p>The design review is some time in January; the day is in the calendar.</p><p>Bring the slides and the numbers.</p>');
+	const toast = () => W(() => { const t = document.getElementById('toast'); return { on: t.classList.contains('on'), text: t.textContent, button: t.querySelector('button')?.textContent || null }; });
+	try {
+		await open(letter, s4);
+		assert.equal((await conn()).primary, null, 'no codebase');
+		assert.equal(fs.existsSync(path.join(s4.dir, 'cache/connectors.json')), false, 'never listed');
+		assert.ok(!(await tabs()).includes('Connections'), `not offered while connectors are off: ${await tabs()}`);
+		// a dd whose term ends in ':' is named with one colon in the ask line
+		await r.click('dd');
+		await r.page.waitForFunction(() => /Date/.test(document.getElementById('focus-chip').textContent), { timeout: 3000 });
+		assert.equal(await W(() => document.getElementById('focus-chip').textContent), '“Date: 24 December 2026”');
+		// Settings: Connectors on. The tab is offered at once on this document too.
+		await r.page.keyboard.press(',');
+		await r.page.waitForFunction(() => document.getElementById('settings-dlg').open);
+		assert.match(await W(() => document.getElementById('set-connectors').parentElement.textContent), /choose them in the Connections tab, then switch on the chip in the ask line/);
+		await r.page.click('#set-connectors');
+		await r.page.click('#set-done');
+		await r.page.waitForFunction(() => [...document.querySelectorAll('#side-tabs button')].some(b => !b.hidden && b.textContent.startsWith('Connections')), { timeout: 5000 });
+		// The chip in the ask line on, without a visit to the tab: the question says why nothing was looked up, and leads there.
+		await r.page.waitForSelector('#ask-extras .ask-x[data-key="connectors"] .lab');
+		await r.page.click('#ask-extras .ask-x[data-key="connectors"] .lab');
+		await r.page.waitForFunction(() => document.querySelector('#ask-extras .ask-x[data-key="connectors"]:not(.off)'));
+		await r.click('p');
+		await r.ask('when is the design review', { wait: false });
+		await r.page.waitForFunction(() => /no connector is switched on for this document/.test(document.getElementById('toast').textContent) && document.getElementById('toast').classList.contains('on'), { timeout: 15e3 });
+		assert.equal((await toast()).button, 'Choose connectors');
+		await r.page.click('#toast button');
+		await r.page.waitForFunction(() => window.__margin.pane === 'connections' && window.__margin.sideOpen);
+		// showing the tab lists the connectors the first time
+		await r.page.waitForSelector('.cx-server', { timeout: 15e3 });
+		assert.deepEqual(await W(() => [...document.querySelectorAll('.cx-server')].map(li => [li.dataset.name, li.querySelector('input').checked])), [['claude.ai Linear', false], ['plugin:finance:snowflake', false], ['posthog', false]]);
+		assert.equal(fs.existsSync(path.join(s4.dir, 'cache/connectors.json')), true);
+		await W(() => document.querySelector('.cx-server[data-name="claude.ai Linear"] input').click());
+		await r.page.waitForFunction(() => document.querySelector('.cx-server[data-name="claude.ai Linear"] input').checked, { timeout: 3000 });
+		await sleep(200);
+		const id = await W(() => window.__margin.doc.id);
+		const stored = JSON.parse(fs.readFileSync(path.join(s4.dir, 'data/docs', id, 'connections.json'), 'utf8'));
+		assert.deepEqual(stored.connectors.effective, ['claude.ai Linear']);
+		// the next question runs the look-up: the allowed connector's tool is used, every other listed server is denied
+		const n = s4.mockLog().length;
+		await r.page.waitForFunction(() => (window.__margin.turnsDone || 0) >= 1, { timeout: 30e3 });
+		await r.click('p');
+		await r.ask('which linear issue says when the design review is');
+		const last = await W(() => [...window.__margin.turns.values()].at(-1).connectors);
+		assert.deepEqual([last?.found, last?.error ?? null], [true, null], JSON.stringify(last));
+		const looked = s4.mockLog().slice(n).filter(l => l.argv?.includes('stream-json') && l.argv[l.argv.indexOf('--setting-sources') + 1] === 'user');
+		assert.equal(looked.length, 1, 'one connectors session');
+		const denied = looked[0].argv[looked[0].argv.indexOf('--disallowedTools') + 1];
+		assert.deepEqual(String(denied).split(/[ ,]+/).sort(), ['mcp__plugin_finance_snowflake', 'mcp__posthog']);
+		assert.deepEqual(r.errors, []);
+	} finally { await r.page.close(); r = null; await s4.stop(); }
+});

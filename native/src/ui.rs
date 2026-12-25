@@ -1059,7 +1059,7 @@ impl Reader {
         let about = match self.focus_block() {
             Some((id, src)) => {
                 let b = self.boxes.iter().find(|b| b.id == id);
-                let words: String = b.map(|b| b.words.chars().take(70).collect()).unwrap_or_default();
+                let words: String = b.map(|b| crate::ask::shown_words(&b.tag, &b.words).chars().take(70).collect()).unwrap_or_default();
                 format!("{} · {}{}", if src == "click" { "Marked" } else { "On the reading line" }, words, if b.is_some_and(|b| b.words.chars().count() > 70) { " …" } else { "" })
             }
             None => "Nothing to ask about yet".into(),

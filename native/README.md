@@ -655,7 +655,7 @@ renderer that can share the wgpu device) is the fallback toolkit.
 
 ::
 
-    cargo test --release                      # 27 unit tests, 8 integration tests
+    cargo test --release                      # 28 unit tests, 8 integration tests
 
     # block id parity: web ids from the web reader in a headless browser
     MARGIN_BIN=path/to/margin MARGIN_E2E_DISK=1 flock browser.lock \
