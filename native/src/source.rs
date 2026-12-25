@@ -165,8 +165,6 @@ pub fn markdown(src: &str) -> String {
 pub struct Chunks {
     pub first: String,
     pub rest: Vec<String>,
-    /// Tag name of the content element (main, article or body).
-    pub container: &'static str,
 }
 
 const VOID: &[&str] = &["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr", "param", "keygen"];
@@ -231,7 +229,8 @@ fn next_tag(s: &str, mut i: usize) -> Option<Tag> {
 }
 
 /// split() - cut @html between children of its content element, into parts of at least
-/// @first_bytes (the first) and @part_bytes (the others).
+/// @first_bytes (the first), @part_bytes (the second), and twice the part before for each
+/// later one: 24, 24, 48, 96 KB ... (engine.rs NEXT_PART says why).
 ///
 /// The cut is made on the source text, so the page must nest cleanly inside the content
 /// element: every element opened there is closed, in order, and nothing relies on the parser
@@ -308,7 +307,8 @@ pub fn split(html: &str, first_bytes: usize, part_bytes: usize) -> Option<Chunks
         if c - last >= want {
             cuts.push(c);
             last = c;
-            want = part_bytes;
+            // the parts after the first double in size (engine.rs NEXT_PART)
+            want = if cuts.len() == 1 { part_bytes } else { want * 2 };
         }
     }
     if cuts.is_empty() {
@@ -320,7 +320,7 @@ pub fn split(html: &str, first_bytes: usize, part_bytes: usize) -> Option<Chunks
         let e = cuts.get(k + 1).copied().unwrap_or(close_at);
         rest.push(html[c..e].to_string());
     }
-    Some(Chunks { first, rest, container })
+    Some(Chunks { first, rest })
 }
 
 #[cfg(test)]
@@ -332,7 +332,6 @@ mod tests {
         let body: String = (0..40).map(|i| format!("<h2>S{i}</h2>\n<p>para {i} <b>x</b><br>y</p><svg><line x1=\"0\" /></svg>\n")).collect();
         let html = format!("<!doctype html><html><head><style>p{{}}</style><script>var a='<main>';</script></head><body><nav><a>x</a></nav><main>{body}</main><footer>f</footer></body></html>");
         let c = split(&html, 200, 300).expect("cut");
-        assert_eq!(c.container, "main");
         assert!(c.rest.len() > 3);
         let joined = c.first.replace("</main>", &format!("{}</main>", c.rest.concat()));
         assert_eq!(joined, html);

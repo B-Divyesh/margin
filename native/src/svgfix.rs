@@ -3,9 +3,11 @@
 //! Blitz hands an inline <svg> to usvg as text. usvg reads fill="var(--link)" as an invalid
 //! paint and draws black: 9 of the 35 figures of the course document came out black. The
 //! fix resolves each such value once, with Stylo, in a small probe document made of the
-//! page's <head> (so :root custom properties and color-scheme apply), and writes the result
-//! into the attribute before the SVG is parsed. The written value is kept in data-mg-<name>
-//! so that a change of colour scheme can resolve it again.
+//! page's <head> (so :root custom properties and color-scheme apply) and Margin's own style
+//! sheet, with the tone Claude's palette takes on this page (data-mg-tone): Claude draws with
+//! var(--mg-accent) (src/prompt.rs). The result is written into the attribute before the SVG
+//! is parsed, and the written value is kept in data-mg-<name> so that a change of colour
+//! scheme or tone can resolve it again.
 use blitz_dom::DocumentConfig;
 use blitz_html::{HtmlDocument, HtmlProvider};
 use blitz_traits::shell::{ColorScheme, Viewport};
@@ -142,11 +144,12 @@ pub fn head_of(html: &str) -> &str {
 
 const SENTINEL: &str = "rgb(1, 2, 3)";
 
-/// probe() - resolve @vals as CSS colours in a document made of @head, in @scheme.
+/// probe() - resolve @vals as CSS colours in a document made of @head and Margin's style
+/// sheet, in @scheme, with Claude's palette in @tone ("light" or "dark").
 ///
 /// Return: value -> colour as Stylo computes it ("rgb(0, 75, 107)"); values Stylo cannot
 /// resolve are left out.
-pub fn probe(head: &str, vals: &BTreeSet<String>, scheme: ColorScheme, net: Arc<dyn blitz_traits::net::NetProvider>) -> HashMap<String, String> {
+pub fn probe(head: &str, vals: &BTreeSet<String>, scheme: ColorScheme, tone: &str, net: Arc<dyn blitz_traits::net::NetProvider>) -> HashMap<String, String> {
     let mut map = HashMap::new();
     if vals.is_empty() {
         return map;
@@ -168,6 +171,21 @@ pub fn probe(head: &str, vals: &BTreeSet<String>, scheme: ColorScheme, net: Arc<
             ..Default::default()
         },
     );
+    {
+        use blitz_dom::{QualName, local_name, ns};
+        let html_el = doc.query_selector("html").ok().flatten();
+        let head_el = doc.query_selector("head").ok().flatten();
+        let mut m = doc.mutate();
+        if let Some(h) = html_el {
+            m.set_attribute(h, QualName::new(None, ns!(), "data-mg-tone".into()), tone);
+        }
+        if let Some(h) = head_el {
+            let st = m.create_element(QualName::new(None, ns!(html), local_name!("style")), vec![]);
+            let txt = m.create_text_node(crate::engine::MG_STYLE);
+            m.append_children(st, &[txt]);
+            m.append_children(h, &[st]);
+        }
+    }
     for _ in 0..4 {
         doc.resolve_at_frame_time();
         if !doc.has_pending_critical_resources() {
@@ -203,6 +221,17 @@ mod tests {
         assert!(out.contains(r#"<text fill="rgb(1, 1, 1)" data-mg-fill="var(--ink)" x="1">"#));
         assert!(out.contains(r#"stroke="color-mix(in srgb, red 50%, blue)""#));
         assert!(out.ends_with(r#"<svg><g fill="red"/></svg>"#));
+    }
+
+    #[test]
+    fn claude_accent_follows_the_tone() {
+        let mut v = BTreeSet::new();
+        v.insert("var(--mg-accent)".to_string());
+        let net = crate::net::LocalNet::new();
+        let light = probe("<html><head></head>", &v, ColorScheme::Light, "light", net.clone());
+        let dark = probe("<html><head></head>", &v, ColorScheme::Dark, "dark", net);
+        assert_eq!(light["var(--mg-accent)"], "rgb(109, 40, 168)");
+        assert_eq!(dark["var(--mg-accent)"], "rgb(201, 160, 247)");
     }
 
     #[test]

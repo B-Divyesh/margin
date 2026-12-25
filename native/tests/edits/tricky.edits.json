@@ -1,0 +1,9 @@
+[
+ {"id":"r1","t":1000,"tag":"rewrite","anchor":{"block":"bilqz7f"},"attrs":{},"content":"REWRITTEN first item"},
+ {"id":"n1","t":2000,"tag":"note","anchor":{"block":"bilqz7f"},"attrs":{},"content":"NOTE ON REWRITTEN LI"},
+ {"id":"r2","t":1000,"tag":"rewrite","anchor":{"block":"bemibfq"},"attrs":{},"content":"The activation function is rewritten here."},
+ {"id":"g1","t":2000,"tag":"gloss","anchor":{"block":"bemibfq"},"attrs":{"phrase":"activation function"},"content":"GLOSS MEANING"},
+ {"id":"n2","t":3000,"tag":"note","anchor":{"block":"b1anwecg"},"attrs":{},"content":"for i<n, compute the sum of all terms, then stop"},
+ {"id":"n3","t":3100,"tag":"note","anchor":{"block":"bcuej9g"},"attrs":{},"content":"x<y holds"},
+ {"id":"n4","t":3200,"tag":"note","anchor":{"block":"nope","prev":"nope2","section":"no such section"},"attrs":{},"content":"ORPHAN AT END"}
+]

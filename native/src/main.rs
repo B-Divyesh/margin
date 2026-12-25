@@ -6,7 +6,9 @@
 //!     margin-native png FILE OUT.png [--y CSS_PX] [options]         one viewport, engine only
 //!     margin-native edits FILE --edits EDITS.json                   what each edit shows, one JSON line each
 //!     margin-native shots FILE OUTDIR [options]                     gpui headless window shots
+mod ask;
 mod blocks;
+mod client;
 mod edits;
 mod engine;
 mod fold;
@@ -107,15 +109,20 @@ fn main() {
     tune_malloc();
     fonts::preload();
     let args = parse_args();
+    // The commands without a window walk documents on this thread: give it the document
+    // thread's stack (worker.rs DOC_STACK), so a deeply nested page does not overflow it.
+    let deep = |f: fn(&Args) -> Result<(), String>, args: Args| -> Result<(), String> {
+        std::thread::Builder::new().name("margin-cmd".into()).stack_size(worker::DOC_STACK).spawn(move || f(&args)).map_err(|e| e.to_string())?.join().unwrap_or_else(|_| Err("the command panicked".into()))
+    };
     let r = match args.pos.first().map(String::as_str) {
-        Some("blocks") => bench::blocks(&args),
-        Some("bench") => bench::bench(&args),
-        Some("png") => bench::png(&args),
-        Some("edits") => bench::edits(&args),
+        Some("blocks") => deep(bench::blocks, args),
+        Some("bench") => deep(bench::bench, args),
+        Some("png") => deep(bench::png, args),
+        Some("edits") => deep(bench::edits, args),
         #[cfg(feature = "shots")]
         Some("shots") => shots::shots(&args),
         Some(_) => ui::run(args),
-        None => Err("usage: margin-native FILE [--edits EDITS.json] [--dark|--light]".into()),
+        None => Err("usage: margin-native FILE [--edits EDITS.json] [--dark|--light] [--no-server]".into()),
     };
     if let Err(e) = r {
         eprintln!("margin-native: {e}");

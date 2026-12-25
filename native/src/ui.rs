@@ -1,29 +1,39 @@
-//! ui.rs - the window: painted strips of the page, the passage mark, outline, find, selection.
+//! ui.rs - the window: painted strips of the page, the passage mark, outline, find, selection,
+//! and the ask bar.
 //!
 //! Keys (as in Margin's web reader where they exist):
 //!
 //!     j / k              mark the next / previous passage
+//!     /                  ask about the marked passage: Enter asks, Shift+Enter asks for a
+//!                        deeper answer, Up an earlier question, Esc leaves the bar
+//!     Esc                close a comparison; stop the answer being written; drop the mark
+//!     x                  remove the edit at the marked passage;  u  bring it back
+//!     v                  the versions of the marked passage, before and after
 //!     Space, PageDown    one window down;  Shift+Space, b, PageUp  one window up
 //!     Up / Down          a line;  Home / End  top and end
 //!     g                  the outline; j / k / Enter or a click to go to a heading
 //!     Ctrl+F             find; Enter next, Shift+Enter previous, Escape close
 //!     Ctrl+C             copy the selected text (select with the mouse)
 //!     h                  hide Claude's edits, or show them again
-//!     Ctrl+Q, Ctrl+W     quit
+//!     Ctrl+Q, Ctrl+W     quit (also while a bar or panel is open)
 //!
 //! The page itself is never drawn here: strips arrive from the document thread (worker.rs)
 //! as images and are placed with paint_image(). Everything else is gpui: the mark is a quad,
-//! the outline and find bar are elements.
+//! the outline, the find bar, the ask bar and the versions are elements.
+use crate::ask::{self, Op, Turn};
+use crate::client::{self, Net, Req};
+use crate::edits::Version;
 use crate::engine::{BlockBox, Heading, Opts, SCHEME_WAIT};
 use crate::source::Kind;
 use crate::tiles::{TILE_CSS, Tile};
-use crate::worker::{self, Cmd, Ev};
+use crate::worker::{self, Cmd, EditCmd, Ev};
 use futures::StreamExt;
-use futures::channel::mpsc::UnboundedReceiver;
+use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender};
 use gpui::{
-    App, Bounds, ClipboardItem, Context, Corners, FocusHandle, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Render, ScrollDelta, ScrollEvent, SharedString, Window, WindowAppearance, WindowBounds, WindowOptions, canvas, div, fill,
-    point, prelude::*, px, rgb, rgba, size,
+    App, Bounds, ClipboardItem, Context, Corners, FocusHandle, HighlightStyle, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Render, ScrollDelta, ScrollEvent, SharedString, StrikethroughStyle, StyledText, UnderlineStyle, Window,
+    WindowAppearance, WindowBounds, WindowOptions, canvas, div, fill, point, prelude::*, px, rgb, rgba, size,
 };
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -54,6 +64,14 @@ pub struct Find {
     pub index: usize,
 }
 
+/// Versions - the comparison of a passage's versions (key v).
+pub struct Versions {
+    pub block: String,
+    pub list: Vec<Version>,
+    /// the version selected (Left / Right); Enter makes it the one that shows
+    pub sel: usize,
+}
+
 /// Trace - frame times, written to $MARGIN_NATIVE_TRACE at exit (for the gate harness).
 #[derive(Default)]
 pub struct Trace {
@@ -67,13 +85,14 @@ pub struct Trace {
 pub struct Pre {
     pub handle: worker::Handle,
     pub rx: UnboundedReceiver<Ev>,
+    pub tx: UnboundedSender<Ev>,
     pub opts: Opts,
 }
 
 /// prespawn() - start laying out @path for a window of @opts' size before gpui is up.
 pub fn prespawn(path: PathBuf, opts: Opts) -> Pre {
     let (tx, rx) = futures::channel::mpsc::unbounded();
-    Pre { handle: worker::spawn(path, opts.clone(), tx), rx, opts }
+    Pre { handle: worker::spawn(path, opts.clone(), tx.clone()), rx, tx, opts }
 }
 
 pub struct Reader {
@@ -91,10 +110,12 @@ pub struct Reader {
     pub boxes: Vec<BlockBox>,
     pub outline: Vec<Heading>,
     pub mark: Option<usize>,
+    /// the marked passage's id: the mark stays on it when the layout changes
+    mark_id: Option<String>,
     pub outline_open: bool,
     outline_sel: usize,
     pub edits_shown: bool,
-    edits: (usize, usize),
+    pub edits: (usize, usize),
     pub find: Option<Find>,
     drag: Option<(f32, f32)>,
     dragged: bool,
@@ -122,6 +143,33 @@ pub struct Reader {
     unpacking: std::collections::HashSet<(u32, u32)>,
     /// unpack strips just outside the window ahead of time (MARGIN_NATIVE_PREFETCH=0: never)
     prefetch: bool,
+
+    // ---------------------------------------------------------------- asking (ask.rs)
+    /// the ask bar, while it is open: what is typed in it
+    pub ask: Option<String>,
+    /// questions asked before (Up in the ask bar)
+    asked: Vec<String>,
+    asked_at: usize,
+    /// the edit the reader clicked last: x takes that one
+    clicked_edit: Option<String>,
+    /// the server thread (client.rs), when the window talks to Margin
+    client: Option<client::Client>,
+    /// the document's id in Margin, once it is open there
+    pub doc_id: Option<String>,
+    /// why Margin cannot be reached, while it cannot
+    pub offline: Option<String>,
+    /// the passages, for Margin, once the page is whole
+    blocks: Option<Vec<Value>>,
+    pub turns: HashMap<String, Turn>,
+    /// the ask bar's status line
+    pub turn_line: Option<String>,
+    /// edits removed with x, newest last (u brings back the last)
+    removed: Vec<Value>,
+    pub versions: Option<Versions>,
+    /// what happened with Claude's edits, one line each (the ask harness reads it)
+    pub journal: Vec<String>,
+    /// the sender into the window's event queue, for the server thread
+    tx: Option<UnboundedSender<Ev>>,
 }
 
 impl Reader {
@@ -140,7 +188,7 @@ impl Reader {
         let asked = if fixed { None } else { pre.as_ref().and_then(|p| p.opts.scheme.as_ref()).and_then(|s| s.wait(SCHEME_WAIT)) };
         let dark = if fixed { opts.dark } else { asked.unwrap_or_else(|| matches!(window.appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark)) };
         let mut generation = 0;
-        let (handle, rx) = match pre {
+        let (handle, rx, tx) = match pre {
             Some(p) => {
                 let (w, h): (f32, f32) = (vs.width.into(), vs.height.into());
                 let pre_dark = if fixed { p.opts.dark } else { p.opts.scheme.as_ref().and_then(|s| s.wait(SCHEME_WAIT)).unwrap_or(p.opts.dark) };
@@ -155,12 +203,12 @@ impl Reader {
                 if dark != pre_dark {
                     let _ = p.handle.tx.send(Cmd::Dark(dark, generation));
                 }
-                (p.handle, p.rx)
+                (p.handle, p.rx, p.tx)
             }
             None => {
                 let opts = Opts { width_css: vs.width.into(), height_css: vs.height.into(), scale, dark, ..opts.clone() };
                 let (tx, rx) = futures::channel::mpsc::unbounded();
-                (worker::spawn(path.clone(), opts, tx), rx)
+                (worker::spawn(path.clone(), opts, tx.clone()), rx, tx)
             }
         };
         let opts = Opts { width_css: vs.width.into(), height_css: vs.height.into(), scale, dark, ..opts };
@@ -193,6 +241,8 @@ impl Reader {
         .detach();
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
+        // the window is a page of the Margin server: open the document there (PDF: no)
+        let client = (opts.margin && crate::source::kind_of(&path) != Kind::Pdf).then(|| client::start(path.clone(), opts.start_margin, tx.clone()));
         let r = Reader {
             focus,
             handle: Some(handle),
@@ -208,6 +258,7 @@ impl Reader {
             boxes: vec![],
             outline: vec![],
             mark: None,
+            mark_id: None,
             outline_open: false,
             outline_sel: 0,
             edits_shown: true,
@@ -230,6 +281,20 @@ impl Reader {
             unpack_ms: vec![],
             unpacking: Default::default(),
             prefetch: std::env::var("MARGIN_NATIVE_PREFETCH").map(|v| v != "0").unwrap_or(true),
+            ask: None,
+            asked: vec![],
+            asked_at: 0,
+            clicked_edit: None,
+            client,
+            doc_id: None,
+            offline: None,
+            blocks: None,
+            turns: HashMap::new(),
+            turn_line: None,
+            removed: vec![],
+            versions: None,
+            journal: vec![],
+            tx: Some(tx),
         };
         (r, rx)
     }
@@ -246,19 +311,36 @@ impl Reader {
         }
     }
 
+    fn net(&self, r: Req) {
+        if let Some(c) = &self.client {
+            c.send(r);
+        }
+    }
+
+    fn note(&mut self, line: String) {
+        self.journal.push(line);
+    }
+
     pub fn on_event(&mut self, ev: Ev, cx: &mut Context<Self>) {
         match ev {
-            Ev::Ready { title, kind, .. } => {
+            Ev::Ready { title, kind } => {
                 self.title = title;
                 self.kind = kind;
             }
-            Ev::Layout { generation: _, height, width, boxes, outline, loaded, edits_total, edits_placed } => {
+            Ev::Layout { generation, height, width, boxes, outline, loaded, edits_total, edits_placed } => {
+                // a layout of an older width or scheme: its boxes do not match the strips
+                if generation != self.generation {
+                    return;
+                }
                 self.height = height;
                 self.page_w = width;
                 self.boxes = boxes;
                 self.outline = outline;
                 self.loaded = loaded;
                 self.edits = (edits_placed, edits_total);
+                if let Some(id) = &self.mark_id {
+                    self.mark = self.boxes.iter().position(|b| &b.id == id);
+                }
                 self.clamp();
             }
             Ev::Tile(t) => {
@@ -291,10 +373,12 @@ impl Reader {
                     }
                 }
             }
-            Ev::Block(Some(id)) => {
-                self.mark = self.boxes.iter().position(|b| b.id == id);
+            Ev::Block { block, edit } => {
+                if let Some(id) = block {
+                    self.set_mark(self.boxes.iter().position(|b| b.id == id));
+                }
+                self.clicked_edit = edit;
             }
-            Ev::Block(None) => {}
             Ev::Mark(name, v) => {
                 if name != "tile" && name != "part" {
                     self.trace.marks.push((name, v));
@@ -302,9 +386,361 @@ impl Reader {
             }
             Ev::Notice(n) => self.say(n),
             Ev::Error(e) => self.error = Some(e),
+            Ev::Blocks(list) => {
+                if self.doc_id.is_some() {
+                    self.net(Req::Blocks(list.clone()));
+                }
+                self.blocks = Some(list);
+            }
+            Ev::Ask(body) => {
+                let turn = body["turn"].as_str().unwrap_or("").to_string();
+                if self.doc_id.is_none() {
+                    let why = self.offline.clone().unwrap_or_else(|| "Margin's server is not reachable yet".into());
+                    self.end_turn(&turn, &json!({ "ok": false, "error": why }));
+                } else {
+                    self.net(Req::Ask { turn, body });
+                }
+            }
+            Ev::Committed(rec) => {
+                let id = rec["id"].as_str().unwrap_or("").to_string();
+                let turn = rec["turn"].as_str().unwrap_or("").to_string();
+                self.note(format!("committed {id} {} {}", rec["tag"].as_str().unwrap_or(""), rec["anchor"]["block"].as_str().unwrap_or("")));
+                if let Some(t) = self.turns.get_mut(&turn) {
+                    t.made.push(id);
+                }
+                self.net(Req::Save(rec));
+            }
+            Ev::Dropped(id) => self.note(format!("dropped {id}")),
+            Ev::Removed(rec) => {
+                let id = rec["id"].as_str().unwrap_or("").to_string();
+                self.note(format!("removed {id}"));
+                self.net(Req::Patch { id, fields: json!({ "removed": true }) });
+                self.removed.push(rec);
+                self.say("Edit removed. u brings it back.".into());
+            }
+            Ev::Restored { id, placed } => {
+                self.note(format!("restored {id} {placed}"));
+                self.say(if placed { "Edit restored.".into() } else { "The edit is restored, but its place is not on this page.".into() });
+            }
+            Ev::Versions { block, list } => {
+                let n = list.len();
+                if n < 2 {
+                    self.versions = None;
+                    self.say("This passage has one version. Ask for a rewrite, then compare.".into());
+                } else {
+                    let keep = self.versions.as_ref().filter(|v| v.block == block).map(|v| v.sel.min(n - 1));
+                    let sel = keep.unwrap_or_else(|| list.iter().position(|v| v.now).unwrap_or(n - 1));
+                    self.note(format!("versions {block} {n}"));
+                    self.versions = Some(Versions { block, list, sel });
+                }
+            }
+            Ev::Patched(patches) => {
+                for (id, fields) in patches {
+                    self.note(format!("patched {id} {fields}"));
+                    self.net(Req::Patch { id, fields });
+                }
+                if let Some(v) = &self.versions {
+                    self.send(Cmd::Edit(EditCmd::Versions(v.block.clone())));
+                }
+            }
+            Ev::Net(n) => self.on_net(n),
         }
         cx.notify();
     }
+
+    // ---------------------------------------------------------------- Margin
+
+    fn on_net(&mut self, n: Net) {
+        match n {
+            Net::Opened { doc, port, edits } => {
+                self.note(format!("opened {doc} on port {port}, {} edits stored", edits.len()));
+                if self.offline.take().is_some() {
+                    self.say("Margin is back.".into());
+                }
+                self.doc_id = Some(doc);
+                if let Some(b) = &self.blocks {
+                    self.net(Req::Blocks(b.clone()));
+                }
+                self.send(Cmd::Edit(EditCmd::Sync(edits)));
+            }
+            Net::Offline(why) => {
+                self.note(format!("offline: {why}"));
+                self.doc_id = None;
+                self.offline = Some(why.clone());
+                // answers being written are lost with the stream
+                let running: Vec<String> = self.turns.iter().filter(|(_, t)| t.running()).map(|(k, _)| k.clone()).collect();
+                for t in running {
+                    self.end_turn(&t, &json!({ "ok": false, "error": "Margin's server went away" }));
+                }
+                self.say(format!("Asking is off: {why}"));
+            }
+            Net::Event(v) => {
+                if v["kind"] == "claude" {
+                    self.on_claude(&v);
+                } else if v["kind"] == "agent" && v["type"] == "confirm" {
+                    // a confirm line needs the web reader to answer it
+                    self.turn_line = Some("Claude asks to do something that needs your yes: answer it in Margin's web reader.".into());
+                }
+            }
+            Net::Asked { turn, answer } => {
+                if let Some(e) = answer["error"].as_str() {
+                    self.end_turn(&turn, &json!({ "ok": false, "error": e }));
+                } else if answer["steered"] == true {
+                    // asked while an answer was being written: the question went into it
+                    let into = answer["turn"].as_str().unwrap_or("").to_string();
+                    if into != turn {
+                        if let Some(mine) = self.turns.remove(&turn) {
+                            if let Some(t) = self.turns.get_mut(&into) {
+                                t.question = format!("{} · {}", t.question, mine.question);
+                            }
+                        }
+                    }
+                    self.note(format!("steered {turn} into {into}"));
+                    self.turn_line = Some("added to the answer being written …".into());
+                }
+            }
+            Net::Failed(what, why) => {
+                self.note(format!("failed {what}: {why}"));
+                self.say(format!("Margin: {why}"));
+            }
+        }
+    }
+
+    /// on_claude() - one event of an answer (web/app.js onClaude()).
+    fn on_claude(&mut self, ev: &Value) {
+        let turn_id = ev["turn"].as_str().unwrap_or("").to_string();
+        let ty = ev["type"].as_str().unwrap_or("");
+        if ty == "turn_end" {
+            return self.end_turn(&turn_id, ev);
+        }
+        if !self.turns.contains_key(&turn_id) {
+            return;
+        }
+        let op_id = ev["id"].as_str().unwrap_or("").to_string();
+        let tag = ev["tag"].as_str().unwrap_or("").to_string();
+        match ty {
+            "turn_start" => self.turn_line = Some("asking …".into()),
+            "status" => self.turn_line = Some(ask::status_text(ev)),
+            "steered" => self.turn_line = Some("added to the answer being written …".into()),
+            "dropped" => {
+                if let Some(t) = self.turns.get_mut(&turn_id) {
+                    t.dropped += 1;
+                }
+            }
+            "start" => {
+                let t = self.turns.get_mut(&turn_id).unwrap();
+                if ask::WORK_TAGS.contains(&tag.as_str()) || tag == "point" || tag == "codelink" {
+                    t.ops.insert(op_id, Op::default());
+                    return;
+                }
+                let edit = format!("e{}", client::random_hex(10));
+                let rec = ask::edit_record(&edit, &turn_id, &tag, &ev["attrs"], &t.question);
+                let want = ev["attrs"]["after"].as_str().or(ev["attrs"]["block"].as_str()).map(String::from);
+                let focus = t.focus.clone();
+                t.ops.insert(op_id, Op { edit: Some(edit.clone()), ..Default::default() });
+                self.journal.push(format!("start {edit} {tag}"));
+                self.send(Cmd::Edit(EditCmd::Begin { rec, want, focus: focus.clone() }));
+                // the answer shows where it is written: the view goes to it once
+                let t = self.turns.get_mut(&turn_id).unwrap();
+                if !t.revealed {
+                    t.revealed = true;
+                    self.reveal(&focus);
+                }
+            }
+            "delta" => {
+                let Some(op) = self.turns.get_mut(&turn_id).and_then(|t| t.ops.get_mut(&op_id)) else { return };
+                op.content.push_str(ev["text"].as_str().unwrap_or(""));
+                if let Some(e) = op.edit.clone() {
+                    let content = op.content.clone();
+                    self.journal.push(format!("delta {e} {}", content.len()));
+                    self.send(Cmd::Edit(EditCmd::Update { id: e, content }));
+                }
+            }
+            "end" => {
+                let content = ev["content"].as_str().unwrap_or("").to_string();
+                let attrs = ev["attrs"].clone();
+                let Some(t) = self.turns.get_mut(&turn_id) else { return };
+                let Some(op) = t.ops.get_mut(&op_id) else { return };
+                op.ended = true;
+                match (tag.as_str(), op.edit.clone()) {
+                    ("none", _) => t.none = Some(attrs["why"].as_str().unwrap_or("").to_string()),
+                    ("goto", _) => {
+                        t.acted += 1;
+                        let b = attrs["block"].as_str().unwrap_or("").to_string();
+                        self.reveal(&b);
+                        if let Some(i) = self.boxes.iter().position(|x| x.id == b) {
+                            self.set_mark(Some(i));
+                        }
+                    }
+                    ("point", _) => {
+                        t.acted += 1;
+                        let b = attrs["block"].as_str().unwrap_or("").to_string();
+                        if let Some(i) = self.boxes.iter().position(|x| x.id == b) {
+                            self.set_mark(Some(i));
+                        }
+                        let caption = crate::edits::strip_tags(&content);
+                        if !caption.trim().is_empty() {
+                            self.turn_line = Some(caption.trim().to_string());
+                        }
+                    }
+                    (w, _) if ask::WORK_TAGS.contains(&w) || w == "codelink" => {
+                        // the Workspace is the web reader's
+                        t.acted += 1;
+                        self.turn_line = Some("Part of this answer is for the Workspace, in Margin's web reader.".into());
+                    }
+                    (_, Some(e)) => {
+                        self.journal.push(format!("end {e} {}", content.len()));
+                        self.send(Cmd::Edit(EditCmd::Commit { id: e, content }));
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// end_turn() - the answer is over (web/app.js endTurn()).
+    fn end_turn(&mut self, id: &str, r: &Value) {
+        let Some(t) = self.turns.get_mut(id) else { return };
+        if t.result.is_some() {
+            return;
+        }
+        // ops whose end never came: their edits go
+        let cancel: Vec<String> = t.ops.values().filter(|o| !o.ended).filter_map(|o| o.edit.clone()).collect();
+        // Claude ignored the format: its text becomes a note
+        let stray = r["stray"].as_str().unwrap_or("").to_string();
+        let fallback = r["ok"] == true && t.ops.is_empty() && !stray.is_empty() && t.none.is_none() && t.dropped == 0;
+        let line = ask::end_line(t, r);
+        t.result = Some(r.clone());
+        let (focus, question) = (t.focus.clone(), t.question.clone());
+        let ms = t.t0.elapsed().as_millis();
+        for e in cancel {
+            self.send(Cmd::Edit(EditCmd::Cancel(e)));
+        }
+        if fallback {
+            let edit = format!("e{}", client::random_hex(10));
+            let rec = ask::edit_record(&edit, id, "note", &json!({}), &question);
+            self.send(Cmd::Edit(EditCmd::Begin { rec, want: None, focus }));
+            self.send(Cmd::Edit(EditCmd::Commit { id: edit, content: stray }));
+        }
+        self.note(format!("turn_end {id} ok={} error={} {ms} ms", r["ok"], r["error"]));
+        self.turn_line = line;
+        if r["ok"] == true && self.turn_line.is_none() {
+            self.turn_line = Some(format!("answered in {:.1} s", ms as f64 / 1000.0));
+        }
+    }
+
+    /// running() - an answer is being written (its Stop shows).
+    pub fn running(&self) -> bool {
+        self.turns.values().any(|t| t.running())
+    }
+
+    /// ask_send() - Enter (@deep: Shift+Enter) in the ask bar.
+    fn ask_send(&mut self, deep: bool) {
+        let typed = self.ask.take().unwrap_or_default().trim().to_string();
+        if !typed.is_empty() && self.asked.last() != Some(&typed) {
+            self.asked.push(typed.clone());
+            if self.asked.len() > 50 {
+                self.asked.remove(0);
+            }
+        }
+        self.asked_at = self.asked.len();
+        let question = if typed.is_empty() && deep { ask::DEEPER.to_string() } else { typed };
+        self.ask_question(&question, deep);
+    }
+
+    /// ask_question() - ask about the marked passage, or the one on the reading line.
+    pub fn ask_question(&mut self, question: &str, deep: bool) {
+        if question.trim().is_empty() {
+            return;
+        }
+        let Some((block, source)) = self.focus_block() else {
+            self.turn_line = Some("Nothing to ask about yet.".into());
+            return;
+        };
+        let turn = format!("t{}", client::random_hex(10));
+        let running = self.running();
+        self.turns.insert(turn.clone(), Turn::new(question, &block));
+        self.note(format!("ask {turn} {block} deep={deep}: {question}"));
+        self.turn_line = Some(if running { "adding to the answer …".into() } else { "asking …".into() });
+        self.send(Cmd::Ask { turn, question: question.to_string(), deep, block, source });
+    }
+
+    /// stop() - Esc or Stop: the answers being written stop.
+    pub fn stop(&mut self) {
+        let mut any = false;
+        for t in self.turns.values_mut().filter(|t| t.running()) {
+            t.stopping = true;
+            any = true;
+        }
+        if any {
+            self.note("stop".into());
+            self.turn_line = Some("stopping …".into());
+            self.net(Req::Stop);
+        }
+    }
+
+    /// focus_block() - what a question is about (web/doc.js pickFocus()): the marked passage,
+    /// else the one on the reading line, 38 % down the window.
+    fn focus_block(&self) -> Option<(String, String)> {
+        if let Some(b) = self.mark.and_then(|i| self.boxes.get(i)) {
+            return Some((b.id.clone(), "click".into()));
+        }
+        let y = self.scroll + self.view.1 * 0.38;
+        let b = self.boxes.iter().find(|b| b.y + b.h > y).or(self.boxes.last())?;
+        Some((b.id.clone(), "reading line".into()))
+    }
+
+    fn set_mark(&mut self, i: Option<usize>) {
+        self.mark = i;
+        self.mark_id = i.and_then(|i| self.boxes.get(i)).map(|b| b.id.clone());
+    }
+
+    /// reveal() - bring block @id into view if it is not.
+    fn reveal(&mut self, id: &str) {
+        let vh = self.view.1;
+        if let Some(b) = self.boxes.iter().find(|b| b.id == id) {
+            if b.y < self.scroll + 24.0 || b.y + b.h.min(vh * 0.5) > self.scroll + vh - 120.0 {
+                let to = b.y - vh * 0.25;
+                self.scroll_to(to);
+            }
+        }
+    }
+
+    /// remove_marked() - x: the edit under the mark goes (web/app.js removeMarked()).
+    fn remove_marked(&mut self) {
+        match self.mark.and_then(|i| self.boxes.get(i)).map(|b| b.id.clone()) {
+            Some(block) => {
+                let edit = self.clicked_edit.take();
+                self.send(Cmd::Edit(EditCmd::RemoveAt { block, edit }))
+            }
+            None => self.say("No passage is marked: j or a click marks one.".into()),
+        }
+    }
+
+    /// undo_remove() - u: the edit removed last comes back, with its own time and place.
+    fn undo_remove(&mut self) {
+        let Some(rec) = self.removed.pop() else {
+            self.say("No removed edit to bring back.".into());
+            return;
+        };
+        let id = rec["id"].as_str().unwrap_or("").to_string();
+        self.net(Req::Patch { id, fields: json!({ "removed": false }) });
+        self.send(Cmd::Edit(EditCmd::Restore(rec)));
+    }
+
+    /// compare() - v: the versions of the marked passage, or close them.
+    fn compare(&mut self) {
+        if self.versions.take().is_some() {
+            return;
+        }
+        match self.focus_block() {
+            Some((block, _)) => self.send(Cmd::Edit(EditCmd::Versions(block))),
+            None => self.say("Nothing is marked.".into()),
+        }
+    }
+
+    // ---------------------------------------------------------------- the rest
 
     /// failed() - the document could not be shown.
     pub fn failed(&self) -> bool {
@@ -355,7 +791,8 @@ impl Reader {
             Some(i) if !(self.boxes[i].y + self.boxes[i].h > self.scroll && self.boxes[i].y < self.scroll + vh) => self.boxes.iter().position(|b| b.y + b.h > self.scroll + 8.0).unwrap_or(0),
             Some(i) => (i as i64 + d as i64).clamp(0, self.boxes.len() as i64 - 1) as usize,
         };
-        self.mark = Some(next);
+        self.set_mark(Some(next));
+        self.clicked_edit = None;
         let b = &self.boxes[next];
         if b.y < self.scroll + 24.0 || b.y + b.h.min(vh * 0.6) > self.scroll + vh - 24.0 {
             self.scroll_to(b.y - vh * 0.25);
@@ -366,6 +803,45 @@ impl Reader {
         let k = ev.keystroke.key.as_str();
         let m = &ev.keystroke.modifiers;
         let vh = self.view.1;
+        // quitting works from everywhere
+        if m.control && matches!(k, "q" | "w") {
+            cx.quit();
+            return;
+        }
+        let typed = || ev.keystroke.key_char.clone().filter(|c| !c.chars().any(char::is_control));
+        // the ask bar takes typing
+        if let Some(text) = &mut self.ask {
+            match k {
+                "escape" => self.ask = None,
+                "enter" => self.ask_send(m.shift),
+                "backspace" => {
+                    text.pop();
+                }
+                "up" | "down" => {
+                    let d: i64 = if k == "up" { -1 } else { 1 };
+                    // only an empty bar, or one showing an earlier question, walks the history
+                    if text.is_empty() || self.asked.get(self.asked_at) == Some(text) {
+                        let at = (self.asked_at as i64 + d).clamp(0, self.asked.len() as i64) as usize;
+                        self.asked_at = at;
+                        *text = self.asked.get(at).cloned().unwrap_or_default();
+                    }
+                }
+                "u" if m.control => text.clear(),
+                "v" if m.control => {
+                    if let Some(c) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                        text.push_str(&c.replace(['\n', '\r'], " "));
+                    }
+                }
+                _ if m.control || m.alt || m.platform => {}
+                _ => {
+                    if let Some(ch) = typed() {
+                        text.push_str(&ch);
+                    }
+                }
+            }
+            cx.notify();
+            return;
+        }
         // the find bar takes typing
         if let Some(f) = &mut self.find {
             match k {
@@ -388,8 +864,8 @@ impl Reader {
                 }
                 _ if m.control || m.alt || m.platform => {}
                 _ => {
-                    if let Some(ch) = ev.keystroke.key_char.as_ref().filter(|c| !c.chars().any(char::is_control)) {
-                        f.query.push_str(ch);
+                    if let Some(ch) = typed() {
+                        f.query.push_str(&ch);
                         let q = f.query.clone();
                         self.send(Cmd::Find(q, 0));
                     }
@@ -415,12 +891,33 @@ impl Reader {
             cx.notify();
             return;
         }
+        if let Some(v) = &mut self.versions {
+            let n = v.list.len();
+            match k {
+                "escape" | "v" => self.versions = None,
+                "left" | "k" | "up" => v.sel = v.sel.saturating_sub(1),
+                "right" | "j" | "down" => v.sel = (v.sel + 1).min(n - 1),
+                "enter" => {
+                    let (block, version) = (v.block.clone(), v.list[v.sel].id.clone());
+                    self.send(Cmd::Edit(EditCmd::Choose { block, version }));
+                }
+                _ => {}
+            }
+            cx.notify();
+            return;
+        }
         match (k, m.control, m.shift) {
-            ("q" | "w", true, _) => cx.quit(),
             ("f", true, _) => self.find = Some(Find::default()),
             ("c", true, _) => self.send(Cmd::Copy),
+            ("/", false, _) => {
+                self.ask = Some(String::new());
+                self.asked_at = self.asked.len();
+            }
             ("j", false, _) => self.mark_step(1),
             ("k", false, _) => self.mark_step(-1),
+            ("x", false, false) => self.remove_marked(),
+            ("u", false, false) => self.undo_remove(),
+            ("v", false, false) => self.compare(),
             ("space", false, false) | ("pagedown", _, _) => self.scroll_to(self.anim_to.unwrap_or(self.scroll) + vh * 0.9),
             ("space", false, true) | ("b", false, _) | ("pageup", _, _) => self.scroll_to(self.anim_to.unwrap_or(self.scroll) - vh * 0.9),
             ("down", false, _) => self.set_scroll(self.scroll + 48.0),
@@ -439,8 +936,14 @@ impl Reader {
                 self.say(if self.edits_shown { format!("Claude's edits shown ({p} of {t})") } else { "Claude's edits hidden (h shows them)".into() });
             }
             ("escape", _, _) => {
-                self.mark = None;
-                self.send(Cmd::ClearSelection);
+                // the answer being written stops first; then the mark goes
+                if self.running() {
+                    self.stop();
+                } else {
+                    self.set_mark(None);
+                    self.clicked_edit = None;
+                    self.send(Cmd::ClearSelection);
+                }
             }
             _ => return,
         }
@@ -548,6 +1051,134 @@ impl Reader {
             .text_color(t.ink)
             .child(SharedString::from(format!("Find: {}▏", f.query)))
             .child(div().text_color(t.mute).child(SharedString::from(n)))
+    }
+
+    /// ask_bar() - the line at the foot of the window: what the question is about, what is
+    /// typed, the answer's status and its Stop. Shown while open, or while an answer runs.
+    fn ask_bar(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let about = match self.focus_block() {
+            Some((id, src)) => {
+                let b = self.boxes.iter().find(|b| b.id == id);
+                let words: String = b.map(|b| b.words.chars().take(70).collect()).unwrap_or_default();
+                format!("{} · {}{}", if src == "click" { "Marked" } else { "On the reading line" }, words, if b.is_some_and(|b| b.words.chars().count() > 70) { " …" } else { "" })
+            }
+            None => "Nothing to ask about yet".into(),
+        };
+        let line = match &self.ask {
+            Some(text) if text.is_empty() => "Ask about this passage · Enter asks · Shift+Enter deeper · Esc closes▏".to_string(),
+            Some(text) => format!("{text}▏"),
+            None => String::new(),
+        };
+        let placeholder = self.ask.as_ref().is_some_and(String::is_empty);
+        let status = match (&self.offline, &self.turn_line) {
+            (Some(why), _) => Some(format!("Asking is off: {why}")),
+            (None, Some(l)) => Some(l.clone()),
+            _ => None,
+        };
+        let running = self.running();
+        div()
+            .id("askbar")
+            .absolute()
+            .left_0()
+            .bottom_0()
+            .w_full()
+            .px(px(18.0))
+            .py(px(8.0))
+            .bg(t.panel)
+            .border_t_1()
+            .border_color(t.rule)
+            .font_family("IBM Plex Sans")
+            .text_color(t.ink)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(div().text_size(px(12.0)).text_color(t.mute).child(SharedString::from(about)))
+            .when(self.ask.is_some(), |d| d.child(div().py(px(4.0)).text_size(px(16.0)).when(placeholder, |d| d.text_color(t.mute)).child(SharedString::from(line))))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(12.0))
+                    .items_center()
+                    .text_size(px(13.0))
+                    .when_some(status, |d, s| d.child(div().text_color(t.mute).child(SharedString::from(s))))
+                    .when(running, |d| {
+                        d.child(
+                            div()
+                                .id("ask-stop")
+                                .px(px(10.0))
+                                .py(px(2.0))
+                                .border_1()
+                                .border_color(t.accent)
+                                .rounded(px(4.0))
+                                .text_color(t.accent)
+                                .child("Stop (Esc)")
+                                .on_click(cx.listener(|r, _e, _w, cx| {
+                                    r.stop();
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            )
+    }
+
+    /// versions_panel() - the versions of a passage: the list, and the version selected beside
+    /// the one before it, words taken out struck through and words put in underlined
+    /// (web/versions.js).
+    fn versions_panel(&self, v: &Versions, t: &Theme) -> impl IntoElement + use<> {
+        let label = |x: &Version| -> String {
+            if x.id.is_empty() {
+                "Author's text".into()
+            } else {
+                let q = if x.question.is_empty() { String::new() } else { format!(" · “{}”", x.question.chars().take(60).collect::<String>()) };
+                format!("Claude · {}{q}", crate::edits::stamp(x.t, crate::edits::now_ms()))
+            }
+        };
+        let rows = v.list.iter().enumerate().map(|(i, x)| {
+            div()
+                .px(px(10.0))
+                .py(px(2.0))
+                .text_size(px(14.0))
+                .when(i == v.sel, |d| d.bg(t.rule))
+                .child(SharedString::from(format!("{} {}{}", if x.now { "●" } else { "○" }, label(x), if x.now { "  (shows now)" } else { "" })))
+        });
+        let b = v.sel;
+        let a = if b > 0 { b - 1 } else { (b + 1).min(v.list.len() - 1) };
+        let (before, after) = (&v.list[a], &v.list[b]);
+        let (da, db) = crate::ask::diff(&before.text, &after.text);
+        let red: Hsla = rgba(0xd0342c40).into();
+        let green: Hsla = rgba(0x2a8a4a40).into();
+        let out_hl: Vec<(std::ops::Range<usize>, HighlightStyle)> = da.into_iter().filter(|w| !w.1).map(|w| (w.0, HighlightStyle { background_color: Some(red), strikethrough: Some(StrikethroughStyle { thickness: px(1.0), color: Some(t.ink) }), ..Default::default() })).collect();
+        let in_hl: Vec<(std::ops::Range<usize>, HighlightStyle)> = db.into_iter().filter(|w| !w.1).map(|w| (w.0, HighlightStyle { background_color: Some(green), underline: Some(UnderlineStyle { thickness: px(2.0), color: Some(rgb(0x2a8a4a).into()), wavy: false }), ..Default::default() })).collect();
+        let side = |title: String, text: &str, hl: Vec<(std::ops::Range<usize>, HighlightStyle)>| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .p(px(10.0))
+                .child(div().text_size(px(11.0)).text_color(t.accent).child(SharedString::from(title)))
+                .child(div().pt(px(4.0)).text_size(px(15.0)).font_family("Source Serif 4").child(StyledText::new(SharedString::from(text.to_string())).with_highlights(hl)))
+        };
+        div()
+            .id("versions")
+            .absolute()
+            .top(px(40.0))
+            .left(px(60.0))
+            .right(px(60.0))
+            .max_h(px(self.view.1 - 140.0))
+            .overflow_y_scroll()
+            .bg(t.panel)
+            .border_1()
+            .border_color(t.accent)
+            .rounded(px(6.0))
+            .font_family("IBM Plex Sans")
+            .text_color(t.ink)
+            .child(div().px(px(10.0)).py(px(6.0)).text_size(px(13.0)).text_color(t.mute).border_b_1().border_color(t.rule).child(SharedString::from(format!("Versions of this passage · {} · ←/→ select · Enter shows it · Esc closes", v.list.len()))))
+            .children(rows)
+            .child(
+                div()
+                    .flex()
+                    .border_t_1()
+                    .border_color(t.rule)
+                    .child(side(format!("{} {}", if a < b { "BEFORE" } else { "AFTER" }, label(before)), &before.text, out_hl))
+                    .child(side(format!("{} {}", if a < b { "AFTER" } else { "BEFORE" }, label(after)), &after.text, in_hl)),
+            )
     }
 }
 
@@ -711,6 +1342,9 @@ impl Render for Reader {
             (Kind::Pdf, true) => rgb(0x2a2a2a).into(),
             _ => t.bg,
         };
+        let bar = self.ask.is_some() || self.running() || (self.turn_line.is_some() && self.turns.values().any(|t| t.result.is_some() && t.t0.elapsed().as_secs() < 8));
+        let ask_bar = bar.then(|| self.ask_bar(&t, cx));
+        let versions = self.versions.as_ref().map(|v| self.versions_panel(v, &t));
         div()
             .size_full()
             .bg(desk)
@@ -724,12 +1358,14 @@ impl Render for Reader {
             .child(page)
             .when(self.outline_open, |d| d.child(self.outline_panel(&t, cx)))
             .when_some(self.find.as_ref(), |d, f| d.child(self.find_bar(f, &t)))
+            .when_some(versions, |d, v| d.child(v))
+            .when_some(ask_bar, |d, b| d.child(b))
             .when_some(error, |d, e| d.child(e))
             .when_some(status, |d, s| {
                 d.child(
                     div()
                         .absolute()
-                        .bottom(px(10.0))
+                        .bottom(px(if bar { 96.0 } else { 10.0 }))
                         .right(px(14.0))
                         .px(px(10.0))
                         .py(px(4.0))
@@ -749,6 +1385,9 @@ impl Drop for Reader {
         if let Ok(p) = std::env::var("MARGIN_NATIVE_TRACE") {
             let _ = std::fs::write(p, trace_json(self).to_string());
         }
+        // the server thread first: its event stream ends with the window
+        self.client = None;
+        self.tx = None;
     }
 }
 
@@ -773,8 +1412,13 @@ pub fn run(args: crate::Args) -> Result<(), String> {
     // second layout, never a frame of the old one (Ev::Tile generations).
     let (w, h, scale) = crate::sys::last_size().unwrap_or((1280.0, 1000.0, args.opts.scale));
     let scheme = (!args.opts.fixed_scheme).then(crate::sys::SchemeProbe::start);
-    let opts = Opts { width_css: w, height_css: h, scale, scheme, auto_edits: args.opts.edits.is_none() && args.auto_edits != Some(false), ..args.opts.clone() };
+    // the window asks Claude through Margin unless --no-server; an --edits file is a fixed
+    // set of edits to look at, read alone
+    let margin = args.opts.edits.is_none() && !args.flags.iter().any(|f| f == "--no-server");
+    let opts = Opts { width_css: w, height_css: h, scale, scheme, auto_edits: args.opts.edits.is_none() && args.auto_edits != Some(false), margin, start_margin: margin, ..args.opts.clone() };
     let pre = std::cell::RefCell::new(Some(prespawn(path.clone(), opts.clone())));
+    let failed = std::rc::Rc::new(std::cell::Cell::new(false));
+    let failed2 = failed.clone();
     gpui_platform::application().run(move |cx: &mut App| {
         let _ = cx.text_system().add_fonts(crate::fonts::ui_fonts());
         let bounds = Bounds::centered(None, size(px(1280.0), px(1000.0)), cx);
@@ -793,16 +1437,22 @@ pub fn run(args: crate::Args) -> Result<(), String> {
             },
         );
         // A window that cannot open (no GPU presentation: Vulkan on an X server without DRI3,
-        // a broken driver) must not leave a process without a window: say why and quit.
+        // a broken driver) must not leave a process without a window: say why and quit with
+        // a failure, so that scripts and launchers see it.
+        let failed = failed2.clone();
         cx.spawn(async move |cx| {
             if let Err(e) = opened.await {
                 eprintln!("margin-native: cannot open a window: {e:#}");
                 eprintln!("margin-native: MARGIN_NATIVE_GL=1 lets wgpu try OpenGL as well");
+                failed.set(true);
                 cx.update(|cx| cx.quit());
             }
         })
         .detach();
         cx.activate(true);
     });
+    if failed.get() {
+        std::process::exit(1);
+    }
     Ok(())
 }

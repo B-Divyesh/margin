@@ -1,0 +1,4 @@
+[
+ {"id":"t1","t":1000,"tag":"rewrite","anchor":{"block":"b1ashocq"},"attrs":{},"content":"The hidden layer has 16 parameters and the output layer 5."},
+ {"id":"l1","t":1100,"tag":"note","anchor":{"block":"b1pnqzzr"},"attrs":{},"content":"<p>See <a href=\"https://example.com\">the paper</a> for details.</p>"}
+]

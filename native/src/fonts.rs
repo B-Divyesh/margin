@@ -11,7 +11,6 @@ use std::sync::Arc;
 
 pub struct Face {
     pub family: &'static str,
-    pub file: &'static str,
     pub data: &'static [u8],
     /// Weight for a static face; None for a variable font.
     pub weight: Option<f32>,
@@ -20,7 +19,7 @@ pub struct Face {
 
 macro_rules! face {
     ($fam:expr, $file:expr, $w:expr, $it:expr) => {
-        Face { family: $fam, file: $file, data: include_bytes!(concat!("../assets/fonts/", $file)), weight: $w, italic: $it }
+        Face { family: $fam, data: include_bytes!(concat!("../assets/fonts/", $file)), weight: $w, italic: $it }
     };
 }
 

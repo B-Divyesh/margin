@@ -113,7 +113,14 @@ fn element_children<'a>(doc: &'a BaseDocument, n: &'a Node) -> impl Iterator<Ite
 
 /// Does any descendant of @n match @pred? (el.querySelector)
 fn any_descendant(doc: &BaseDocument, n: &Node, pred: &dyn Fn(&Node) -> bool) -> bool {
-    element_children(doc, n).any(|c| pred(c) || any_descendant(doc, c, pred))
+    let mut stack: Vec<&Node> = element_children(doc, n).collect();
+    while let Some(c) = stack.pop() {
+        if pred(c) {
+            return true;
+        }
+        stack.extend(element_children(doc, c));
+    }
+    false
 }
 
 fn text_content(doc: &BaseDocument, n: &Node) -> String {
@@ -121,18 +128,95 @@ fn text_content(doc: &BaseDocument, n: &Node) -> String {
     write_text(doc, n, &mut s);
     s
 }
+/// write_text() - el.textContent, walked with a stack of its own: a page nested thousands of
+/// levels deep costs no call stack.
 fn write_text(doc: &BaseDocument, n: &Node, out: &mut String) {
-    match &n.data {
-        NodeData::Text(t) => out.push_str(&t.content),
-        NodeData::Element(_) | NodeData::AnonymousBlock(_) => {
-            for &c in n.children.iter() {
-                if let Some(c) = doc.get_node(c) {
-                    write_text(doc, c, out);
-                }
+    let mut stack = vec![n.id];
+    while let Some(id) = stack.pop() {
+        let Some(n) = doc.get_node(id) else { continue };
+        match &n.data {
+            NodeData::Text(t) => out.push_str(&t.content),
+            NodeData::Element(_) | NodeData::AnonymousBlock(_) => stack.extend(n.children.iter().rev().copied()),
+            _ => {}
+        }
+    }
+}
+
+/// MAX_DEPTH - deeper than this, the walks below read an element's text without looking at
+/// its style. Chrome's parser stops nesting at 512 levels; a page deeper than this cap is
+/// hostile or broken, and must not exhaust the stack.
+const MAX_DEPTH: usize = 4000;
+
+const MATHML: &str = "http://www.w3.org/1998/Math/MathML";
+
+fn is_mathml(n: &Node) -> bool {
+    n.element_data().is_some_and(|e| &*e.name.ns == MATHML)
+}
+
+/// math_italic() - the Mathematical Italic form of @c, as Chrome draws a one-letter <mi>
+/// (text-transform: math-auto; MathML Core, italic mappings). None when @c has none.
+pub fn math_italic(c: char) -> Option<char> {
+    let u = c as u32;
+    let m = match c {
+        'h' => 0x210E,
+        'a'..='z' => 0x1D44E + (u - 'a' as u32),
+        'A'..='Z' => 0x1D434 + (u - 'A' as u32),
+        '\u{131}' => 0x1D6A4,
+        '\u{237}' => 0x1D6A5,
+        '\u{391}'..='\u{3A1}' => 0x1D6E2 + (u - 0x391),
+        '\u{3F4}' => 0x1D6F3,
+        '\u{3A3}'..='\u{3A9}' => 0x1D6F4 + (u - 0x3A3),
+        '\u{2207}' => 0x1D6FB,
+        '\u{3B1}'..='\u{3C9}' => 0x1D6FC + (u - 0x3B1),
+        '\u{2202}' => 0x1D715,
+        '\u{3F5}' => 0x1D716,
+        '\u{3D1}' => 0x1D717,
+        '\u{3F0}' => 0x1D718,
+        '\u{3D5}' => 0x1D719,
+        '\u{3F1}' => 0x1D71A,
+        '\u{3D6}' => 0x1D71B,
+        _ => return None,
+    };
+    char::from_u32(m)
+}
+
+/// lang_of() - the language an element's text is in: its own lang or its nearest ancestor's;
+/// on <html>, the page's original attribute (prepare() clears it there, see engine.rs).
+fn lang_of<'a>(doc: &'a BaseDocument, n: &'a Node, root_lang: &'a str) -> &'a str {
+    let mut cur = Some(n);
+    while let Some(c) = cur {
+        if let Some(e) = c.element_data() {
+            if let Some(v) = e.attrs().iter().find(|a| AsRef::<str>::as_ref(&a.name.local) == "lang").map(|a| a.value.as_str()) {
+                return v;
+            }
+            if &*e.name.local == "html" {
+                return root_lang;
             }
         }
-        _ => {}
+        cur = c.parent.and_then(|p| doc.get_node(p));
     }
+    root_lang
+}
+
+/// turkic() - Turkish and Azerbaijani case dotted and dotless i apart (Chrome follows the
+/// element's lang: "istanbul" in lang=tr is "İSTANBUL" in upper case).
+fn turkic(lang: &str) -> bool {
+    let l = lang.trim().to_ascii_lowercase();
+    l == "tr" || l == "az" || l.starts_with("tr-") || l.starts_with("az-")
+}
+
+fn upper(s: &str, tr: bool) -> String {
+    if !tr {
+        return s.to_uppercase();
+    }
+    s.chars().map(|c| if c == 'i' { "\u{130}".to_string() } else { c.to_uppercase().collect() }).collect()
+}
+
+fn lower(s: &str, tr: bool) -> String {
+    if !tr {
+        return s.to_lowercase();
+    }
+    s.chars().map(|c| match c { 'I' => "\u{131}".to_string(), '\u{130}' => "i".to_string(), _ => c.to_lowercase().collect() }).collect()
 }
 
 /// SVG children whose text Chromium's innerText includes. Measured with the parity fixture:
@@ -144,12 +228,12 @@ const SVG_TEXT: &[&str] = &["svg", "g", "text", "tspan", "textPath", "a", "switc
 /// The rendered-text collection steps of the HTML standard, with the required line breaks
 /// written as plain newlines: the caller collapses all white space (norm()), so only where
 /// white space falls matters, not how much.
-pub fn inner_text(doc: &BaseDocument, n: &Node) -> String {
+pub fn inner_text(doc: &BaseDocument, n: &Node, root_lang: &str) -> String {
     if !rendered(doc, n) {
         return text_content(doc, n);
     }
     let mut out = String::new();
-    collect(doc, n, &mut out, false);
+    collect(doc, n, &mut out, false, root_lang, 0);
     out
 }
 
@@ -171,7 +255,11 @@ fn display(doc: &BaseDocument, n: &Node) -> Option<String> {
     Some(doc.resolved_style_value(n.id, "display"))
 }
 
-fn collect(doc: &BaseDocument, n: &Node, out: &mut String, in_svg: bool) {
+fn collect(doc: &BaseDocument, n: &Node, out: &mut String, in_svg: bool, root_lang: &str, depth: usize) {
+    if depth > MAX_DEPTH {
+        write_text(doc, n, out);
+        return;
+    }
     match &n.data {
         NodeData::Text(t) => {
             let Some(p) = n.parent.and_then(|p| doc.get_node(p)) else { return };
@@ -183,9 +271,9 @@ fn collect(doc: &BaseDocument, n: &Node, out: &mut String, in_svg: bool) {
                 return;
             }
             match doc.resolved_style_value(p.id, "text-transform").as_str() {
-                "uppercase" => out.push_str(&t.content.to_uppercase()),
-                "lowercase" => out.push_str(&t.content.to_lowercase()),
-                "capitalize" => out.push_str(&capitalize(&t.content)),
+                "uppercase" => out.push_str(&upper(&t.content, turkic(lang_of(doc, p, root_lang)))),
+                "lowercase" => out.push_str(&lower(&t.content, turkic(lang_of(doc, p, root_lang)))),
+                "capitalize" => out.push_str(&capitalize(&t.content, turkic(lang_of(doc, p, root_lang)))),
                 _ => out.push_str(&t.content),
             }
         }
@@ -197,6 +285,15 @@ fn collect(doc: &BaseDocument, n: &Node, out: &mut String, in_svg: bool) {
             }
             let Some(d) = display(doc, n) else { return };
             if d == "none" {
+                return;
+            }
+            if is_mathml(n) {
+                return collect_math(doc, n, out, root_lang, depth);
+            }
+            // The fallback content of these is not drawn when the web reader reads the page
+            // (an <object> has not failed to load yet): innerText leaves it out (measured,
+            // Chrome: "Canvas caption", not "Canvas fallback text Canvas caption").
+            if !svg && matches!(tag, "canvas" | "video" | "audio" | "iframe" | "object") {
                 return;
             }
             if tag == "br" {
@@ -238,7 +335,7 @@ fn collect(doc: &BaseDocument, n: &Node, out: &mut String, in_svg: bool) {
             }
             for &c in n.children.iter() {
                 if let Some(c) = doc.get_node(c) {
-                    collect(doc, c, out, svg);
+                    collect(doc, c, out, svg, root_lang, depth + 1);
                 }
             }
             match d.as_str() {
@@ -253,7 +350,7 @@ fn collect(doc: &BaseDocument, n: &Node, out: &mut String, in_svg: bool) {
         NodeData::AnonymousBlock(_) => {
             for &c in n.children.iter() {
                 if let Some(c) = doc.get_node(c) {
-                    collect(doc, c, out, in_svg);
+                    collect(doc, c, out, in_svg, root_lang, depth + 1);
                 }
             }
         }
@@ -261,17 +358,71 @@ fn collect(doc: &BaseDocument, n: &Node, out: &mut String, in_svg: bool) {
     }
 }
 
+/// collect_math() - innerText of a MathML element, as Chrome gives it (measured, edge3.html):
+/// the children of <math> are laid out as blocks, so every element inside it stands on a line
+/// of its own ("𝑥\n=\n2"); a one-letter <mi> is drawn in Mathematical Italic; <annotation>
+/// is not drawn. <math display="block"> is a block itself.
+fn collect_math(doc: &BaseDocument, n: &Node, out: &mut String, root_lang: &str, depth: usize) {
+    let Some(e) = n.element_data() else { return };
+    let tag = e.name.local.as_ref();
+    if matches!(tag, "annotation" | "annotation-xml") {
+        return;
+    }
+    let attr = |k: &str| e.attrs().iter().find(|a| AsRef::<str>::as_ref(&a.name.local) == k).map(|a| a.value.trim().to_ascii_lowercase());
+    let line = tag != "math" || attr("display").as_deref() == Some("block");
+    if line {
+        out.push('\n');
+    }
+    let text = text_content(doc, n);
+    let one = {
+        let t = text.trim_matches(|c: char| is_js_space(c));
+        let mut cs = t.chars();
+        match (cs.next(), cs.next()) {
+            (Some(c), None) => Some(c),
+            _ => None,
+        }
+    };
+    let italic = (tag == "mi" && attr("mathvariant").is_none_or(|v| v == "italic")).then_some(one).flatten().and_then(math_italic);
+    match italic {
+        Some(c) if doc.resolved_style_value(n.id, "visibility") == "visible" => out.push(c),
+        Some(_) => {}
+        None => {
+            for &c in n.children.iter() {
+                if let Some(c) = doc.get_node(c) {
+                    if c.is_element() && !is_mathml(c) {
+                        // HTML inside <mtext> and the like reads as HTML
+                        collect(doc, c, out, false, root_lang, depth + 1);
+                    } else if c.is_element() {
+                        if display(doc, c).as_deref() != Some("none") {
+                            collect_math(doc, c, out, root_lang, depth + 1);
+                        }
+                    } else {
+                        collect(doc, c, out, false, root_lang, depth + 1);
+                    }
+                }
+            }
+        }
+    }
+    if line {
+        out.push('\n');
+    }
+}
+
 /// capitalize() - text-transform: capitalize as Chrome applies it (measured: edge.html):
 /// "don't stop-me a.b x_y o’neill" reads "Don't Stop-Me A.B X_y O’neill". An apostrophe
 /// between two letters and an underscore do not start a word; other punctuation does.
-fn capitalize(s: &str) -> String {
+fn capitalize(s: &str, tr: bool) -> String {
     let cs: Vec<char> = s.chars().collect();
     let mut out = String::with_capacity(s.len());
     let mut start = true;
     for (i, &c) in cs.iter().enumerate() {
         if c.is_alphanumeric() {
             if start {
-                out.extend(c.to_uppercase());
+                if tr && c == 'i' {
+                    out.push('\u{130}');
+                } else {
+                    out.extend(c.to_uppercase());
+                }
                 start = false;
             } else {
                 out.push(c);
@@ -301,6 +452,8 @@ pub struct Tagger {
     /// The last child of the root read so far.
     last: Option<NodeId>,
     pub blocks: Vec<Block>,
+    /// The page's lang on <html>, which engine.rs prepare() clears there.
+    pub root_lang: String,
 }
 
 /// root_of() - main, else article, else body: the element tagBlocks() walks.
@@ -325,7 +478,7 @@ impl Tagger {
         let from = self.last.and_then(|l| kids.iter().position(|&k| k == l)).map(|i| i + 1).unwrap_or(0);
         for &k in &kids[from..] {
             if let Some(n) = doc.get_node(k) {
-                self.visit(doc, n);
+                self.visit(doc, n, 0);
             }
         }
         if let Some(&l) = kids.last() {
@@ -350,8 +503,8 @@ impl Tagger {
         self.blocks.push(Block { id, node: n.id, tag: tag.to_string(), text, section });
     }
 
-    fn visit(&mut self, doc: &BaseDocument, el: &Node) {
-        if is_skip(el) {
+    fn visit(&mut self, doc: &BaseDocument, el: &Node, depth: usize) {
+        if is_skip(el) || depth > MAX_DEPTH {
             return;
         }
         if is_atomic(el) {
@@ -365,7 +518,7 @@ impl Tagger {
                 "figure"
             };
             // el.innerText || el.textContent: an SVG element has no innerText.
-            let t = if local(el) == Some("svg") || local(el) == Some("math") { text_content(doc, el) } else { inner_text(doc, el) };
+            let t = if local(el) == Some("svg") || local(el) == Some("math") { text_content(doc, el) } else { inner_text(doc, el, &self.root_lang) };
             let t = if t.is_empty() { text_content(doc, el) } else { t };
             self.add(doc, el, tag, t);
             return;
@@ -407,7 +560,7 @@ impl Tagger {
             if nested {
                 for c in element_children(doc, el).map(|c| c.id).collect::<Vec<_>>() {
                     if let Some(c) = doc.get_node(c) {
-                        self.visit(doc, c);
+                        self.visit(doc, c, depth + 1);
                     }
                 }
             }
@@ -415,7 +568,7 @@ impl Tagger {
         }
         for c in element_children(doc, el).map(|c| c.id).collect::<Vec<_>>() {
             if let Some(c) = doc.get_node(c) {
-                self.visit(doc, c);
+                self.visit(doc, c, depth + 1);
             }
         }
     }
@@ -445,9 +598,22 @@ mod tests {
 
     #[test]
     fn capitalize_matches_chrome() {
-        assert_eq!(capitalize("don't stop-me now"), "Don't Stop-Me Now");
-        assert_eq!(capitalize("a.b x_y l'homme o\u{2019}neill"), "A.B X_y L'homme O\u{2019}neill");
-        assert_eq!(capitalize("3d-print e-mail été"), "3d-Print E-Mail Été");
+        assert_eq!(capitalize("don't stop-me now", false), "Don't Stop-Me Now");
+        assert_eq!(capitalize("a.b x_y l'homme o\u{2019}neill", false), "A.B X_y L'homme O\u{2019}neill");
+        assert_eq!(capitalize("3d-print e-mail été", false), "3d-Print E-Mail Été");
+        assert_eq!(capitalize("istanbul", true), "\u{130}stanbul");
+    }
+
+    #[test]
+    fn turkish_case_and_math_italics() {
+        assert_eq!(upper("istanbul ılık", true), "İSTANBUL ILIK");
+        assert_eq!(upper("istanbul", false), "ISTANBUL");
+        assert_eq!(lower("İSTANBUL ILIK", true), "istanbul ılık");
+        assert_eq!(math_italic('x'), Some('𝑥'));
+        assert_eq!(math_italic('h'), Some('\u{210E}'));
+        assert_eq!(math_italic('θ'), Some('𝜃'));
+        assert_eq!(math_italic('A'), Some('𝐴'));
+        assert_eq!(math_italic('+'), None);
     }
 
     #[test]

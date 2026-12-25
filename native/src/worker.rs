@@ -10,12 +10,17 @@
 //!
 //! A change to the page marks the strips of the rows it touched as stale; the window keeps
 //! drawing a stale strip until its new one arrives, so nothing flashes.
+//!
+//! Claude's edits arrive as Cmd::Edit while they stream (ui.rs turns Margin's event stream
+//! into them). The content of a streaming edit is applied once the queue of commands is
+//! empty, so a burst of pieces costs one layout, not one each.
 use crate::engine::{BlockBox, Engine, Heading, Match, Opts, ms};
 use crate::pdf::PdfDoc;
 use crate::source::{Kind, kind_of};
 use crate::tiles::{inked, TILE_CSS, Tile, tiles_in, to_packed};
 use futures::channel::mpsc::UnboundedSender;
-use std::collections::HashSet;
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
@@ -37,11 +42,38 @@ pub enum Cmd {
     /// A click (no drag) at a point in document CSS px: a gloss opens or closes, and the
     /// block under the point is reported (Ev::Block).
     Click(f32, f32),
+    /// Claude's edits (see EditCmd).
+    Edit(EditCmd),
+    /// Compose the request of a question about block @block: Ev::Ask.
+    Ask { turn: String, question: String, deep: bool, block: String, source: String },
     Quit,
 }
 
+/// EditCmd - what the window learnt about Claude's edits.
+pub enum EditCmd {
+    /// An edit starts to stream: @rec is {id, t, turn, tag, attrs, question, source}; it goes
+    /// at block @want, or at @focus, the passage the question was about.
+    Begin { rec: Value, want: Option<String>, focus: String },
+    /// Its content so far.
+    Update { id: String, content: String },
+    /// It is complete: Ev::Committed, or Ev::Dropped when it comes to nothing.
+    Commit { id: String, content: String },
+    /// It will not be finished (its turn ended without it).
+    Cancel(String),
+    /// x: remove the edit under the mark on @block (@edit: the one clicked): Ev::Removed.
+    RemoveAt { block: String, edit: Option<String> },
+    /// u: an edit brought back: Ev::Restored.
+    Restore(Value),
+    /// Margin's list of the document's edits (when it was opened through Margin).
+    Sync(Vec<Value>),
+    /// v: the versions of a passage: Ev::Versions.
+    Versions(String),
+    /// Make one version of a passage the one that shows ("" the author's): Ev::Patched.
+    Choose { block: String, version: String },
+}
+
 pub enum Ev {
-    Ready { title: String, kind: Kind, parts: usize },
+    Ready { title: String, kind: Kind },
     Layout { generation: u32, height: f32, width: f32, boxes: Vec<BlockBox>, outline: Vec<Heading>, loaded: bool, edits_total: usize, edits_placed: usize },
     /// A painted strip. Its generation is the layout generation it was painted for: the window
     /// raises the generation when it asks for another width or colour scheme, and draws only
@@ -50,7 +82,25 @@ pub enum Ev {
     Evict(Vec<u32>),
     Copied(String),
     Found { count: usize, index: usize, y: Option<f32> },
-    Block(Option<String>),
+    /// The block under a click, and the edit clicked, if any.
+    Block { block: Option<String>, edit: Option<String> },
+    /// A streaming edit is complete: its record, to store with Margin.
+    Committed(Value),
+    /// A streaming edit came to nothing and was taken out.
+    Dropped(String),
+    /// x took this edit out: store it as removed.
+    Removed(Value),
+    /// u: whether the edit brought back found its place.
+    Restored { id: String, placed: bool },
+    Versions { block: String, list: Vec<crate::edits::Version> },
+    /// Fields to store with edits: [(edit id, {pick} or {undone})].
+    Patched(Vec<(String, Value)>),
+    /// The request of a question (Cmd::Ask), for POST /api/doc/:id/ask.
+    Ask(Value),
+    /// The passages of the whole page, for POST /api/doc/:id/blocks.
+    Blocks(Vec<Value>),
+    /// What the Margin server said (client.rs).
+    Net(crate::client::Net),
     /// name, milliseconds since the worker started
     Mark(String, f64),
     /// Something the reader should know; the document is still shown.
@@ -79,14 +129,20 @@ impl Drop for Handle {
     }
 }
 
+/// DOC_STACK - the stack of every thread that walks a document (main.rs uses it too).
+pub const DOC_STACK: usize = 256 << 20;
+
 /// spawn() - open @path on a new thread; events go to @out.
 ///
 /// A panic in the document thread (Blitz is a beta; a page may hit a bug in it) ends the
 /// thread with Ev::Error, so the window says what happened instead of staying blank.
 pub fn spawn(path: PathBuf, opts: Opts, out: UnboundedSender<Ev>) -> Handle {
     let (tx, rx) = channel();
+    // Layout and style recurse with the depth of the page: 600 nested elements overflowed the
+    // 2 MB default stack. 256 MB is address space only; pages touched are the pages used.
     let thread = std::thread::Builder::new()
         .name("margin-doc".into())
+        .stack_size(DOC_STACK)
         .spawn(move || {
             let report = out.clone();
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || run(path, opts, rx, out)));
@@ -120,6 +176,10 @@ struct State {
     generation: u32,
     /// memory was given back since the last work
     trimmed: bool,
+    /// the content of streaming edits not applied yet: edit id -> content
+    dirty: HashMap<String, String>,
+    /// the passages were sent (Ev::Blocks)
+    blocks_sent: bool,
 }
 
 impl State {
@@ -141,7 +201,7 @@ fn run(path: PathBuf, opts: Opts, rx: Receiver<Cmd>, out: UnboundedSender<Ev>) {
         panic!("MARGIN_NATIVE_TEST_PANIC is set");
     }
     let t0 = Instant::now();
-    let mut st = State { out, t0, scroll: 0.0, fresh: HashSet::new(), held: HashSet::new(), matches: vec![], query: String::new(), current: 0, matched_at: 0, version: 0, buf: vec![], first_paint: false, generation: 0, trimmed: false };
+    let mut st = State { out, t0, scroll: 0.0, fresh: HashSet::new(), held: HashSet::new(), matches: vec![], query: String::new(), current: 0, matched_at: 0, version: 0, buf: vec![], first_paint: false, generation: 0, trimmed: false, dirty: HashMap::new(), blocks_sent: false };
     let mut be = match kind_of(&path) {
         Kind::Pdf => match PdfDoc::open(&path, &opts) {
             Ok(p) => Backend::Pdf(Box::new(p)),
@@ -155,22 +215,23 @@ fn run(path: PathBuf, opts: Opts, rx: Receiver<Cmd>, out: UnboundedSender<Ev>) {
     st.mark("opened");
     match &be {
         Backend::Html(e) => {
-            st.send(Ev::Ready { title: e.src.title.clone(), kind: e.src.kind, parts: e.parts_total });
+            st.send(Ev::Ready { title: e.src.title.clone(), kind: e.src.kind });
             for (k, v) in &e.timings {
                 st.send(Ev::Mark(format!("open/{k}"), *v));
             }
             if let Some(err) = &e.edits_error {
                 st.send(Ev::Notice(err.clone()));
-            } else if e.edits_from.is_some() && e.opts.edits.is_none() && e.edits.total > 0 {
-                st.send(Ev::Notice(format!("{} of Claude's edits, from Margin (h hides them)", e.edits.total)));
+            } else if e.edits_from.is_some() && e.opts.edits.is_none() && e.edits.total() > 0 {
+                st.send(Ev::Notice(format!("{} of Claude's edits, from Margin (h hides them)", e.edits.total())));
             }
         }
-        Backend::Pdf(p) => st.send(Ev::Ready { title: p.title.clone(), kind: Kind::Pdf, parts: 1 }),
+        Backend::Pdf(p) => st.send(Ev::Ready { title: p.title.clone(), kind: Kind::Pdf }),
     }
     send_layout(&be, &st);
     if loaded(&be) {
         // a page that is not cut into parts is whole from the start
         st.mark("loaded");
+        send_blocks(&be, &mut st);
     }
     loop {
         // commands first; wait only when there is nothing to do
@@ -204,7 +265,44 @@ fn run(path: PathBuf, opts: Opts, rx: Receiver<Cmd>, out: UnboundedSender<Ev>) {
             continue;
         }
         st.trimmed = false;
+        if !st.dirty.is_empty() {
+            apply_dirty(&mut be, &mut st);
+            continue;
+        }
         work(&mut be, &mut st);
+    }
+}
+
+/// apply_dirty() - lay out the content streaming edits have received since the last time.
+fn apply_dirty(be: &mut Backend, st: &mut State) {
+    let Backend::Html(e) = be else {
+        st.dirty.clear();
+        return;
+    };
+    let mut y = f32::MAX;
+    for (id, content) in std::mem::take(&mut st.dirty) {
+        if let Some(t) = e.edit_update(&id, &content) {
+            y = y.min(t);
+        }
+    }
+    if y < f32::MAX {
+        changed(be, st, Some(y));
+    }
+}
+
+/// changed() - the page changed below @y: strips there are stale, the window gets the layout.
+fn changed(be: &Backend, st: &mut State, y: Option<f32>) {
+    if let Some(y) = y {
+        st.version += 1;
+        st.stale(y, f32::MAX);
+        send_layout(be, st);
+    }
+}
+
+fn send_blocks(be: &Backend, st: &mut State) {
+    if let (Backend::Html(e), false) = (be, st.blocks_sent) {
+        st.blocks_sent = true;
+        st.send(Ev::Blocks(e.block_list()));
     }
 }
 
@@ -253,7 +351,7 @@ fn wanted(be: &Backend, st: &State) -> (Vec<u32>, Vec<u32>) {
 
 fn has_work(be: &Backend, st: &State) -> bool {
     let (vis, pre) = wanted(be, st);
-    vis.iter().chain(pre.iter()).any(|k| !st.fresh.contains(k)) || !loaded(be)
+    vis.iter().chain(pre.iter()).any(|k| !st.fresh.contains(k)) || !loaded(be) || !st.dirty.is_empty()
 }
 
 fn work(be: &mut Backend, st: &mut State) {
@@ -277,6 +375,9 @@ fn work(be: &mut Backend, st: &mut State) {
                     st.mark("loaded");
                 }
                 send_layout(be, st);
+                if loaded(be) {
+                    send_blocks(be, st);
+                }
             }
             return;
         }
@@ -321,18 +422,22 @@ fn paint(be: &mut Backend, st: &mut State, key: u32) {
     st.send(Ev::Tile(tile));
 }
 
+fn html_layout(e: &Engine, st: &State) {
+    st.send(Ev::Layout {
+        generation: st.generation,
+        height: e.height(),
+        width: e.opts.width_css,
+        boxes: e.boxes(),
+        outline: e.outline(),
+        loaded: e.loaded(),
+        edits_total: e.edits.total(),
+        edits_placed: e.edits.placed_count(),
+    })
+}
+
 fn send_layout(be: &Backend, st: &State) {
     match be {
-        Backend::Html(e) => st.send(Ev::Layout {
-            generation: st.generation,
-            height: e.height(),
-            width: e.opts.width_css,
-            boxes: e.boxes(),
-            outline: e.outline(),
-            loaded: e.loaded(),
-            edits_total: e.edits.total,
-            edits_placed: e.edits.placed_count(),
-        }),
+        Backend::Html(e) => html_layout(e, st),
         Backend::Pdf(p) => st.send(Ev::Layout { generation: st.generation, height: p.height(), width: p.view_w, boxes: vec![], outline: vec![], loaded: true, edits_total: 0, edits_placed: 0 }),
     }
 }
@@ -482,9 +587,96 @@ fn handle(c: Cmd, be: &mut Backend, st: &mut State) -> bool {
                 }
             }
             if let Backend::Html(e) = be {
-                st.send(Ev::Block(e.block_at(x, y)));
+                let (block, edit) = e.block_at(x, y);
+                st.send(Ev::Block { block, edit });
+            }
+        }
+        Cmd::Ask { turn, question, deep, block, source } => {
+            if let Backend::Html(e) = be {
+                let selection: String = e.selected_text().chars().take(1500).collect();
+                match e.ask_context(&block) {
+                    Some(ctx) => {
+                        let confidence = if source == "click" { 0.95 } else { 0.4 };
+                        st.send(Ev::Ask(serde_json::json!({
+                            "turn": turn, "question": question, "spoken": false,
+                            "focus": { "block": ctx["block"], "source": source, "confidence": confidence, "line": "", "alternatives": [] },
+                            "selection": selection, "nearby": ctx["nearby"], "position": ctx["position"], "edits": ctx["edits"], "deep": deep,
+                        })))
+                    }
+                    None => st.send(Ev::Notice("Nothing to ask about yet.".into())),
+                }
+            }
+        }
+        Cmd::Edit(c) => {
+            if let Backend::Html(e) = be {
+                edit(c, e, st);
             }
         }
     }
     true
+}
+
+/// edit() - one command about Claude's edits.
+fn edit(c: EditCmd, e: &mut Engine, st: &mut State) {
+    let y = match c {
+        EditCmd::Begin { rec, want, focus } => {
+            let id = rec["id"].as_str().unwrap_or("").to_string();
+            let y = e.edit_begin(rec, want.as_deref(), &focus);
+            if y.is_none() {
+                // no place for it in this document (a point, a block gone): nothing to show
+                st.send(Ev::Dropped(id));
+            }
+            y
+        }
+        EditCmd::Update { id, content } => {
+            st.dirty.insert(id, content);
+            None
+        }
+        EditCmd::Commit { id, content } => {
+            st.dirty.remove(&id);
+            let (rec, y) = e.edit_commit(&id, &content);
+            st.send(match rec {
+                Some(r) => Ev::Committed(r),
+                None => Ev::Dropped(id),
+            });
+            y
+        }
+        EditCmd::Cancel(id) => {
+            st.dirty.remove(&id);
+            e.edit_cancel(&id)
+        }
+        EditCmd::RemoveAt { block, edit } => match e.edit_remove_at(&block, edit.as_deref()) {
+            Ok((rec, y)) => {
+                st.send(Ev::Removed(rec));
+                y
+            }
+            Err(why) => {
+                st.send(Ev::Notice(why));
+                None
+            }
+        },
+        EditCmd::Restore(rec) => {
+            let id = rec["id"].as_str().unwrap_or("").to_string();
+            let (n, y) = e.edits_add(std::slice::from_ref(&rec), true);
+            st.send(Ev::Restored { id, placed: n > 0 });
+            y
+        }
+        EditCmd::Sync(list) => e.edits_sync(&list),
+        EditCmd::Versions(block) => {
+            let list = e.versions(&block);
+            st.send(Ev::Versions { block, list });
+            None
+        }
+        EditCmd::Choose { block, version } => {
+            let (patches, y) = e.choose(&block, &version);
+            st.send(Ev::Patched(patches));
+            y
+        }
+    };
+    if let Some(y) = y {
+        st.version += 1;
+        st.stale(y, f32::MAX);
+        // the edit's place and size, for the mark and for j and k
+        html_layout(e, st);
+    }
 }

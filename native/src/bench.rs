@@ -74,14 +74,26 @@ pub fn edits(args: &Args) -> Result<(), String> {
         return Err(err.clone());
     }
     e.resolve();
-    let mut ids: Vec<(&String, &blitz_dom::NodeId)> = e.edits.placed.iter().collect();
+    let mut ids = e.edits.placed();
     ids.sort();
-    for (id, &el) in ids {
+    for (id, el) in ids.iter().cloned() {
         let text: String = e.doc.get_node(el).map(|n| crate::blocks::norm(&n.text_content())).unwrap_or_default().chars().take(80).collect();
-        println!("{}", serde_json::json!({ "id": id, "placed": true, "shown": e.displayed(el), "text": text }));
+        let class = e.doc.get_node(el).and_then(|n| n.attr(blitz_dom::local_name!("class"))).unwrap_or("").to_string();
+        // the edit it was placed in (a note or a gloss in a rewrite that shows), if any
+        let mut up = e.doc.get_node(el).and_then(|n| n.parent);
+        let mut inside = None;
+        while let Some(p) = up {
+            let n = e.doc.get_node(p);
+            if let Some(x) = n.and_then(|n| n.attr("data-edit".into())).filter(|x| *x != id) {
+                inside = Some(x.to_string());
+                break;
+            }
+            up = n.and_then(|n| n.parent);
+        }
+        println!("{}", serde_json::json!({ "id": id, "placed": true, "shown": e.displayed(el), "class": class, "inside": inside, "text": text }));
     }
     // a click on a gloss opens its meaning in the text; a second click closes it
-    let glosses: Vec<(String, blitz_dom::NodeId)> = e.edits.placed.iter().filter(|&(_, &el)| e.doc.get_node(el).and_then(|n| n.attr(blitz_dom::local_name!("class"))).is_some_and(|c| c.contains("mg-gloss"))).map(|(k, &v)| (k.clone(), v)).collect();
+    let glosses: Vec<(String, blitz_dom::NodeId)> = e.edits.placed().into_iter().filter(|&(_, el)| e.doc.get_node(el).and_then(|n| n.attr(blitz_dom::local_name!("class"))).is_some_and(|c| c.contains("mg-gloss"))).collect();
     for (id, el) in glosses {
         let def = e.doc.get_node(el).and_then(|n| n.parent).and_then(|p| e.doc.get_node(p)).and_then(|p| {
             let i = p.children.iter().position(|&c| c == el)?;
@@ -128,7 +140,7 @@ pub fn png(args: &Args) -> Result<(), String> {
     if let Some(err) = &e.edits_error {
         eprintln!("{err}");
     }
-    eprintln!("{} {}x{} y={} height={:.0} edits placed {} of {}", out.display(), w, h, args.y, e.height(), e.edits.placed_count(), e.edits.total);
+    eprintln!("{} {}x{} y={} height={:.0} edits placed {} of {}", out.display(), w, h, args.y, e.height(), e.edits.placed_count(), e.edits.total());
     if std::env::var_os("MARGIN_NATIVE_SMAPS").is_some() {
         eprintln!("PSS with the whole page laid out: {:.1} MB; after one viewport painted: {:.1} MB", laid as f64 / 1024.0, pss_kb(None) as f64 / 1024.0);
         eprintln!("{}", smaps_top(6));

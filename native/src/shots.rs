@@ -1,6 +1,10 @@
 //! shots.rs - the real window drawn offscreen by gpui's headless GPU renderer.
 //!
 //!     margin-native shots FILE OUTDIR [--dark] [--w 1920 --h 1080] [--edits E.json]
+//!         [--interact] [--ask]
+//!
+//! --ask asks Claude through a Margin server of its own (MARGIN_BIN serve, MARGIN_CLAUDE_CMD
+//! a stand-in Claude, every MARGIN_*_DIR a scratch directory) and checks what happens.
 //!
 //! Opens the Reader view in a gpui test window backed by WgpuHeadlessRenderer (Vulkan),
 //! so no window appears on any display. Writes OUTDIR/{light,dark}-top.png and one PNG per
@@ -246,11 +250,208 @@ fn interact(cx: &mut HeadlessAppContext, win: WindowHandle<Reader>, rx: &mut Unb
     Ok(fails)
 }
 
+/// type_text() - type @text into the window, a key a character.
+fn type_text(cx: &mut HeadlessAppContext, win: WindowHandle<Reader>, rx: &mut UnboundedReceiver<Ev>, text: &str) {
+    for c in text.chars() {
+        let key = if c == ' ' { "space".to_string() } else { c.to_ascii_lowercase().to_string() };
+        let ks = gpui::Keystroke { modifiers: gpui::Modifiers { shift: c.is_ascii_uppercase(), ..Default::default() }, key, key_char: Some(c.to_string()) };
+        frame(cx, win);
+        let _ = cx.update_window(win.into(), |_, window, cx| {
+            window.dispatch_keystroke(ks, cx);
+        });
+        pump(cx, win, rx);
+    }
+}
+
+/// wait_for() - pump events and draw frames until @ok holds, at most @secs seconds.
+/// Return: whether it held.
+fn wait_for(cx: &mut HeadlessAppContext, win: WindowHandle<Reader>, rx: &mut UnboundedReceiver<Ev>, secs: f32, ok: &dyn Fn(&Reader) -> bool) -> bool {
+    let t = Instant::now();
+    while t.elapsed().as_secs_f32() < secs {
+        pump(cx, win, rx);
+        if win.read_with(cx, |r, _| ok(r)).unwrap_or(false) {
+            return true;
+        }
+        frame(cx, win);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    false
+}
+
+/// scratch_env() - the ask harness runs only against a server of its own: every Margin
+/// directory must be named, so that the user's server, store and settings are never used.
+fn scratch_env() -> Result<(), String> {
+    for k in ["MARGIN_STATE_DIR", "MARGIN_DATA_DIR", "MARGIN_CONFIG_DIR", "MARGIN_CACHE_DIR", "MARGIN_BIN", "MARGIN_CLAUDE_CMD", "MARGIN_PORT"] {
+        if std::env::var_os(k).is_none_or(|v| v.is_empty()) {
+            return Err(format!("--ask needs {k}: it starts a Margin server of its own, with a stand-in Claude, in scratch directories, on a port of its own (MARGIN_PORT=0)"));
+        }
+    }
+    // the default port is the user's server's
+    if std::env::var("MARGIN_PORT").is_ok_and(|p| p.trim() == "47821") {
+        return Err("--ask: MARGIN_PORT must not be Margin's default port (use 0)".into());
+    }
+    Ok(())
+}
+
+/// ask() - ask Claude through the Margin server as a person would, with the keyboard, and
+/// check what the window and the server do (MARGIN_CLAUDE_CMD is a stand-in Claude:
+/// test/mock-claude.js, which answers by the words of the question).
+fn ask(cx: &mut HeadlessAppContext, win: WindowHandle<Reader>, rx: &mut UnboundedReceiver<Ev>, out: &std::path::Path, h: f32, tag: &str) -> Result<usize, String> {
+    let mut fails = 0;
+    println!("asking ({tag}):");
+    let t = Instant::now();
+    let opened = wait_for(cx, win, rx, 30.0, &|r| r.doc_id.is_some() || r.offline.is_some());
+    let doc = win.read_with(cx, |r, _| r.doc_id.clone()).ok().flatten();
+    check(opened && doc.is_some(), &format!("the window opens the document in Margin ({:.0} ms; {})", t.elapsed().as_secs_f64() * 1000.0, win.read_with(cx, |r, _| r.offline.clone().unwrap_or_default()).unwrap_or_default()), &mut fails);
+    let Some(doc) = doc else { return Ok(fails) };
+    let server = crate::client::running().ok_or("the server's record is gone")?;
+    let journal = |cx: &HeadlessAppContext| win.read_with(cx, |r, _| r.journal.clone()).unwrap_or_default();
+    let has = |cx: &HeadlessAppContext, s: &str| journal(cx).iter().any(|l| l.contains(s));
+    let line = |cx: &HeadlessAppContext| win.read_with(cx, |r, _| r.turn_line.clone().unwrap_or_default()).unwrap_or_default();
+    let stored = |doc: &str| -> Vec<serde_json::Value> { server.call("GET", &format!("/api/doc/{doc}/edits"), None).ok().and_then(|v| v["edits"].as_array().cloned().or_else(|| v.as_array().cloned())).unwrap_or_default() };
+    let ask_turns = |cx: &HeadlessAppContext| win.read_with(cx, |r, _| r.turns.values().filter(|t| t.result.is_some()).count()).unwrap_or(0);
+
+    // 1. j marks the first passage; / opens the ask bar; a question; Enter
+    let _ = win.update(cx, |r, _, _| r.set_scroll(0.0));
+    key(cx, win, rx, "j");
+    key(cx, win, rx, "j");
+    let block = win.read_with(cx, |r, _| r.mark.and_then(|i| r.boxes.get(i)).map(|b| b.id.clone())).ok().flatten().unwrap_or_default();
+    key(cx, win, rx, "/");
+    check(win.read_with(cx, |r, _| r.ask.is_some()).unwrap_or(false), "/ opens the ask bar", &mut fails);
+    type_text(cx, win, rx, "Explain this passage");
+    frame(cx, win);
+    save(&cx.capture_screenshot(win.into()).map_err(|e| e.to_string())?, &out.join(format!("{tag}-ask-typed.png")))?;
+    let placed0 = win.read_with(cx, |r, _| r.edits.0).unwrap_or(0);
+    let t = Instant::now();
+    key(cx, win, rx, "enter");
+    let done = wait_for(cx, win, rx, 30.0, &|r| r.turns.values().any(|t| t.result.is_some()) && r.journal.iter().any(|l| l.starts_with("committed ")));
+    let ms = t.elapsed().as_secs_f64() * 1000.0;
+    let committed = journal(cx).iter().find(|l| l.starts_with("committed ")).cloned().unwrap_or_default();
+    check(done && committed.contains(" note ") && committed.ends_with(&block), &format!("Enter asks; the note streams in after the marked passage {block} ({ms:.0} ms: {committed})"), &mut fails);
+    wait_for(cx, win, rx, 3.0, &|r| r.edits.0 > placed0);
+    let placed1 = win.read_with(cx, |r, _| r.edits.0).unwrap_or(0);
+    check(placed1 == placed0 + 1, &format!("the window shows one edit more ({placed0} -> {placed1})"), &mut fails);
+    let note_id = committed.split_whitespace().nth(1).unwrap_or("").to_string();
+    std::thread::sleep(Duration::from_millis(300));
+    let st = stored(&doc);
+    check(st.iter().any(|e| e["id"] == note_id.as_str() && e["tag"] == "note" && e["content"].as_str().is_some_and(|c| c.contains("Mock answer to"))), &format!("Margin stores the note ({} edits stored)", st.len()), &mut fails);
+    settle(cx, win, rx, h, true);
+    frame(cx, win);
+    save(&cx.capture_screenshot(win.into()).map_err(|e| e.to_string())?, &out.join(format!("{tag}-ask-note.png")))?;
+
+    // 2. a slow answer, stopped with Esc while it streams
+    key(cx, win, rx, "/");
+    type_text(cx, win, rx, "slow please");
+    let from = journal(cx).len();
+    key(cx, win, rx, "enter");
+    let streaming = wait_for(cx, win, rx, 20.0, &|r| r.journal[from..].iter().filter(|l| l.starts_with("delta ")).count() >= 6);
+    check(streaming && win.read_with(cx, |r, _| r.running()).unwrap_or(false), "a slow answer streams into the page, piece by piece", &mut fails);
+    frame(cx, win);
+    save(&cx.capture_screenshot(win.into()).map_err(|e| e.to_string())?, &out.join(format!("{tag}-ask-streaming.png")))?;
+    let t = Instant::now();
+    key(cx, win, rx, "escape");
+    let stopped = wait_for(cx, win, rx, 10.0, &|r| !r.running());
+    let ms = t.elapsed().as_secs_f64() * 1000.0;
+    check(stopped && line(cx) == "stopped", &format!("Esc stops it ({ms:.0} ms; the bar says \"{}\")", line(cx)), &mut fails);
+    let n_turns = ask_turns(cx);
+    check(n_turns == 2, &format!("two answers are over ({n_turns})"), &mut fails);
+    // what was written before Stop stays, as in the web reader (the server ends the open op)
+    let kept = wait_for(cx, win, rx, 3.0, &|r| r.journal[from..].iter().any(|l| l.starts_with("committed ")));
+    check(kept, "the part written before Stop is kept as a note", &mut fails);
+
+    // 3. x removes the edit at the mark; u brings it back
+    let _ = win.update(cx, |r, _, _| {
+        if let Some(i) = r.boxes.iter().position(|b| b.id == block) {
+            r.mark = Some(i);
+        }
+    });
+    let before = win.read_with(cx, |r, _| r.edits.0).unwrap_or(0);
+    key(cx, win, rx, "x");
+    let removed = wait_for(cx, win, rx, 5.0, &|r| r.journal.iter().any(|l| l.starts_with("removed ")));
+    let gone = journal(cx).iter().rev().find(|l| l.starts_with("removed ")).cloned().unwrap_or_default();
+    wait_for(cx, win, rx, 2.0, &|r| r.edits.0 < before);
+    let after = win.read_with(cx, |r, _| r.edits.0).unwrap_or(0);
+    check(removed && after + 1 == before, &format!("x removes the newest edit at the mark ({gone}; {before} -> {after} shown)"), &mut fails);
+    let gone_id = gone.split_whitespace().nth(1).unwrap_or("").to_string();
+    std::thread::sleep(Duration::from_millis(300));
+    let st = stored(&doc);
+    check(!st.iter().any(|e| e["id"] == gone_id.as_str() && e["removed"] != true), "Margin marks it removed", &mut fails);
+    key(cx, win, rx, "u");
+    let back = wait_for(cx, win, rx, 5.0, &|r| r.journal.iter().any(|l| l.starts_with(&format!("restored {gone_id} true"))));
+    wait_for(cx, win, rx, 2.0, &|r| r.edits.0 == before);
+    check(back && win.read_with(cx, |r, _| r.edits.0).unwrap_or(0) == before, "u brings it back, in its place", &mut fails);
+    std::thread::sleep(Duration::from_millis(300));
+    let st = stored(&doc);
+    check(st.iter().any(|e| e["id"] == gone_id.as_str() && e["removed"] != true), "Margin has it again", &mut fails);
+
+    // 4. a rewrite, then v: the versions of the passage, before and after
+    key(cx, win, rx, "/");
+    type_text(cx, win, rx, "rewrite this");
+    key(cx, win, rx, "enter");
+    let rewritten = wait_for(cx, win, rx, 20.0, &|r| r.turns.values().filter(|t| t.result.is_some()).count() == 3) && wait_for(cx, win, rx, 3.0, &|r| r.journal.iter().any(|l| l.contains(" rewrite ")));
+    check(rewritten, "a rewrite replaces the passage", &mut fails);
+    settle(cx, win, rx, h, true);
+    key(cx, win, rx, "v");
+    let shown = wait_for(cx, win, rx, 5.0, &|r| r.versions.as_ref().is_some_and(|v| v.list.len() == 2));
+    let now_is = win.read_with(cx, |r, _| r.versions.as_ref().map(|v| v.list.iter().position(|x| x.now).unwrap_or(9))).ok().flatten();
+    check(shown && now_is == Some(1), &format!("v shows the two versions, the rewrite showing ({:?})", now_is), &mut fails);
+    frame(cx, win);
+    save(&cx.capture_screenshot(win.into()).map_err(|e| e.to_string())?, &out.join(format!("{tag}-ask-versions.png")))?;
+    key(cx, win, rx, "left");
+    key(cx, win, rx, "enter");
+    let picked = wait_for(cx, win, rx, 5.0, &|r| r.versions.as_ref().is_some_and(|v| v.list.first().is_some_and(|x| x.now)));
+    check(picked && has(cx, "patched ") && has(cx, "undone"), "Left Enter brings the author's text back (the rewrite is kept, undone)", &mut fails);
+    key(cx, win, rx, "escape");
+    check(win.read_with(cx, |r, _| r.versions.is_none()).unwrap_or(false), "Esc closes the versions", &mut fails);
+
+    // 5. a drawing: Claude's accent colour, the script and handler of the mock taken out
+    key(cx, win, rx, "/");
+    type_text(cx, win, rx, "draw it");
+    key(cx, win, rx, "enter");
+    let drawn = wait_for(cx, win, rx, 20.0, &|r| r.turns.values().filter(|t| t.result.is_some()).count() == 4 && r.journal.iter().any(|l| l.starts_with("committed ") && l.contains(" draw ")));
+    let drawn_id = journal(cx).iter().rev().find(|l| l.starts_with("committed ") && l.contains(" draw ")).and_then(|l| l.split_whitespace().nth(1).map(String::from)).unwrap_or_default();
+    check(drawn && !drawn_id.is_empty(), "a drawing is added", &mut fails);
+    settle(cx, win, rx, h, true);
+    for _ in 0..10 {
+        frame(cx, win);
+        pump(cx, win, rx);
+    }
+    let img = cx.capture_screenshot(win.into()).map_err(|e| e.to_string())?;
+    let accent = accent_pixels(&img);
+    save(&img, &out.join(format!("{tag}-ask-draw.png")))?;
+    check(accent > 60, &format!("the drawing's arrow is in Claude's colour ({accent} px of it on screen)"), &mut fails);
+    std::thread::sleep(Duration::from_millis(300));
+    let st = stored(&doc);
+    let svg = st.iter().find(|e| e["id"] == drawn_id.as_str()).and_then(|e| e["content"].as_str()).unwrap_or("").to_string();
+    // stored as Claude wrote it, as the web reader stores it; cleaned where it is shown
+    // (sanitize.rs; the stand-in's drawing carries a <script> and an onload handler)
+    check(svg.contains("<svg") && svg.contains("var(--mg-accent)"), "Margin stores the drawing as written", &mut fails);
+
+    // 6. a reply without tags becomes a note
+    key(cx, win, rx, "/");
+    type_text(cx, win, rx, "raw");
+    let from = journal(cx).len();
+    key(cx, win, rx, "enter");
+    let rawed = wait_for(cx, win, rx, 20.0, &|r| r.turns.values().filter(|t| t.result.is_some()).count() == 5) && wait_for(cx, win, rx, 3.0, &|r| r.journal[from..].iter().any(|l| l.starts_with("committed ") && l.contains(" note ")));
+    check(rawed, "a reply without tags becomes a note", &mut fails);
+    println!("journal of the window ({} lines):", journal(cx).len());
+    for l in journal(cx).iter().filter(|l| !l.starts_with("delta ")) {
+        println!("    {l}");
+    }
+    Ok(fails)
+}
+
 pub fn shots(args: &Args) -> Result<(), String> {
     let path = PathBuf::from(args.pos.get(1).ok_or("missing FILE")?);
     let out = PathBuf::from(args.pos.get(2).ok_or("missing OUTDIR")?);
     std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
-    let opts = args.opts.clone();
+    let mut opts = args.opts.clone();
+    let asking = args.flags.iter().any(|f| f == "--ask");
+    if asking {
+        scratch_env()?;
+        opts.margin = true;
+        opts.start_margin = true;
+    }
     let (w, h) = (opts.width_css, opts.height_css);
     // --pre-dark, --pre-light, --pre-w W: start the document thread with another scheme or
     // width than the window has, as a real start does when the guess is wrong
@@ -335,6 +536,19 @@ pub fn shots(args: &Args) -> Result<(), String> {
     let others = crate::bench::others_running();
     if others > 0 {
         println!("  WARNING: {others} other margin-native process(es) running: Pss splits shared pages with them and reads low");
+    }
+
+    if asking {
+        let fails = ask(&mut cx, win, &mut rx, &out, h, tag);
+        // the server this harness started stops with it (its directories are scratch ones)
+        let stop = crate::client::state_dir().and_then(|d| std::fs::read_to_string(d.join("server.json")).ok()).and_then(|r| serde_json::from_str::<serde_json::Value>(&r).ok()).and_then(|v| v["pid"].as_i64());
+        let fails = fails?;
+        println!("PSS of the window after asking: {}", crate::bench::mem());
+        if let Some(pid) = stop {
+            unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+        }
+        println!("asking: {fails} failed");
+        return if fails > 0 { Err(format!("{fails} asking checks failed")) } else { Ok(()) };
     }
 
     // figure-heavy places: five figures spread over the page

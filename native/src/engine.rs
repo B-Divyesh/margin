@@ -16,7 +16,8 @@ use blitz_html::{HtmlDocument, HtmlProvider};
 use blitz_traits::shell::{ColorScheme, Viewport};
 use peniko::kurbo::Rect;
 use peniko::{Color, Fill};
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use serde_json::{Value, json};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -42,14 +43,25 @@ pub struct Opts {
     /// The desktop's colour scheme, being asked (sys.rs); open() waits for it after reading
     /// the file, so that the page is laid out once, in the scheme the window will have.
     pub scheme: Option<std::sync::Arc<crate::sys::SchemeProbe>>,
+    /// The window opens the document through the Margin server (client.rs), to ask Claude.
+    pub margin: bool,
+    /// ... and starts `margin serve` when no server runs.
+    pub start_margin: bool,
 }
 
 /// SCHEME_WAIT - how long the document thread and the window wait for the desktop's answer.
 pub const SCHEME_WAIT: std::time::Duration = std::time::Duration::from_millis(150);
 
+/// FIRST_PART, NEXT_PART - the page is inserted in parts: the first of about 24 KB of
+/// markup, then parts that double in size (24, 48, 96 KB ...). Each part costs a layout of
+/// the page so far, so equal parts made the whole open quadratic (a 1.7 MB page took 42.6 s
+/// in 70 parts); doubling keeps it within about twice one whole layout.
+pub const FIRST_PART: usize = 24 * 1024;
+pub const NEXT_PART: usize = 24 * 1024;
+
 impl Default for Opts {
     fn default() -> Self {
-        Self { width_css: 1920.0, height_css: 1080.0, scale: 2.0, dark: false, chunked: true, edits: None, auto_edits: false, fixed_scheme: false, scheme: None }
+        Self { width_css: 1920.0, height_css: 1080.0, scale: 2.0, dark: false, chunked: true, edits: None, auto_edits: false, fixed_scheme: false, scheme: None, margin: false, start_margin: false }
     }
 }
 
@@ -61,7 +73,7 @@ pub struct Heading {
     pub y: f32,
 }
 
-/// BlockBox - where a block is, in document CSS pixels.
+/// BlockBox - where a block is, in document CSS pixels: the version of it that shows.
 #[derive(Clone, Debug)]
 pub struct BlockBox {
     pub id: String,
@@ -70,6 +82,8 @@ pub struct BlockBox {
     pub y: f32,
     pub w: f32,
     pub h: f32,
+    /// its first words, for the ask bar
+    pub words: String,
 }
 
 pub struct Engine {
@@ -157,7 +171,7 @@ impl Engine {
         timings.push(("read".into(), ms(t)));
 
         let t = Instant::now();
-        let chunks = if opts.chunked { source::split(&src.html, 24 * 1024, 24 * 1024) } else { None };
+        let chunks = if opts.chunked { source::split(&src.html, FIRST_PART, NEXT_PART) } else { None };
         let mut vals = BTreeSet::new();
         svgfix::values(&src.html, &mut vals);
         let head = svgfix::head_of(&src.html).to_string();
@@ -183,12 +197,12 @@ impl Engine {
         let net = LocalNet::new();
         let t = Instant::now();
         let scheme = if opts.dark { ColorScheme::Dark } else { ColorScheme::Light };
-        let colors = svgfix::probe(&head, &vals, scheme, net.clone());
+        let colors = svgfix::probe(&head, &vals, scheme, if opts.dark { "dark" } else { "light" }, net.clone());
         timings.push(("svg-colour-probe".into(), ms(t)));
 
         // A page the source cut cannot split (implied end tags, a stray tag) is parsed whole
         // and cut in the DOM instead (detach_parts()).
-        let cut_in_dom = opts.chunked && chunks.is_none() && src.html.len() > 48 * 1024;
+        let cut_in_dom = opts.chunked && chunks.is_none() && src.html.len() > 2 * FIRST_PART;
         let (first, rest) = match chunks {
             Some(c) => (c.first, c.rest.into_iter().map(Part::Html).collect::<Vec<_>>()),
             None => (src.html.clone(), vec![]),
@@ -237,12 +251,14 @@ impl Engine {
         let t = Instant::now();
         e.prepare();
         if cut_in_dom {
-            e.detach_parts(24 * 1024, 24 * 1024);
+            e.detach_parts(FIRST_PART, NEXT_PART);
         }
         e.timings.push(("prepare".into(), ms(t)));
         let t = Instant::now();
         e.resolve();
         if e.measure_tone() {
+            // Claude's palette takes the other tone on this page: its colours in drawings too
+            e.recolor();
             e.resolve();
         }
         e.timings.push(("first-layout".into(), ms(t)));
@@ -260,6 +276,9 @@ impl Engine {
         let html = self.doc.query_selector("html").ok().flatten();
         let head = self.doc.query_selector("head").ok().flatten();
         self.container = blocks::root_of(&self.doc);
+        if let Some(h) = html {
+            self.tagger.root_lang = self.doc.get_node(h).and_then(|n| n.attr(local_name!("lang"))).unwrap_or("").to_string();
+        }
         let mut m = self.doc.mutate();
         if let Some(h) = html {
             m.clear_attribute(h, QualName::new(None, ns!(), local_name!("lang")));
@@ -288,15 +307,20 @@ impl Engine {
         }
         // the size of a subtree's markup, roughly: its text and 32 bytes a node
         fn size(doc: &BaseDocument, id: NodeId) -> usize {
-            let Some(n) = doc.get_node(id) else { return 0 };
-            let own = match &n.data {
-                blitz_dom::NodeData::Text(t) => t.content.len(),
-                _ => 32,
-            };
-            own + n.children.iter().map(|&c| size(doc, c)).sum::<usize>()
+            let mut total = 0;
+            let mut stack = vec![id];
+            while let Some(id) = stack.pop() {
+                let Some(n) = doc.get_node(id) else { continue };
+                total += match &n.data {
+                    blitz_dom::NodeData::Text(t) => t.content.len(),
+                    _ => 32,
+                };
+                stack.extend(n.children.iter().copied());
+            }
+            total
         }
         let mut groups: Vec<Vec<NodeId>> = vec![];
-        let (mut acc, mut cur, mut keeping) = (0usize, vec![], true);
+        let (mut acc, mut cur, mut keeping, mut want) = (0usize, vec![], true, part);
         for k in kids {
             acc += size(&self.doc, k);
             if keeping {
@@ -307,9 +331,10 @@ impl Engine {
                 continue;
             }
             cur.push(k);
-            if acc >= part {
+            if acc >= want {
                 groups.push(std::mem::take(&mut cur));
                 acc = 0;
+                want *= 2;
             }
         }
         if !cur.is_empty() {
@@ -381,9 +406,10 @@ impl Engine {
     fn after_part(&mut self) {
         let Some(root) = self.container.or_else(|| blocks::root_of(&self.doc)) else { return };
         self.container = Some(root);
-        let range = self.tagger.tag(&self.doc, root);
+        self.tagger.tag(&self.doc, root);
         let last = self.pending.is_empty();
-        if self.edits.apply(&mut self.doc, &self.tagger, range, last, &self.colors) {
+        if !self.edits.apply(&mut self.doc, &self.tagger, last, &self.colors).is_empty() {
+            self.label_cells();
             self.resolve();
         }
     }
@@ -524,10 +550,27 @@ impl Engine {
             return;
         }
         self.opts.dark = dark;
-        let scheme = self.scheme();
-        self.colors = svgfix::probe(&self.head, &self.vals, scheme, self.net.clone());
         let vp = self.viewport();
         self.doc.set_viewport(vp);
+        self.recolor();
+        self.resolve();
+        if self.measure_tone() {
+            self.recolor();
+            self.resolve();
+        }
+    }
+
+    /// tone() - the tone of Claude's palette on this page (data-mg-tone on <html>).
+    fn tone(&self) -> String {
+        self.doc.query_selector("html").ok().flatten().and_then(|h| self.doc.get_node(h)).and_then(|n| n.attr("data-mg-tone".into())).unwrap_or("light").to_string()
+    }
+
+    /// recolor() - resolve the SVG colours again for the scheme and tone now, and write them
+    /// into every SVG attribute that holds one (svgfix.rs).
+    fn recolor(&mut self) {
+        let scheme = self.scheme();
+        let tone = self.tone();
+        self.colors = svgfix::probe(&self.head, &self.vals, scheme, &tone, self.net.clone());
         let mut sets = vec![];
         for name in svgfix::COLOR_ATTRS {
             let sel = format!("[data-mg-{name}]");
@@ -540,18 +583,23 @@ impl Engine {
                 }
             }
         }
-        let html = self.doc.query_selector("html").ok().flatten();
-        {
-            let mut m = self.doc.mutate();
-            for (id, name, c) in sets {
-                m.set_attribute(id, QualName::new(None, ns!(), (*name).into()), &c);
-            }
-            let _ = html;
+        let mut m = self.doc.mutate();
+        for (id, name, c) in sets {
+            m.set_attribute(id, QualName::new(None, ns!(), (*name).into()), &c);
         }
-        self.resolve();
-        if self.measure_tone() {
-            self.resolve();
+    }
+
+    /// learn_colors() - resolve the colour values of drawing @svg that are new (a drawing
+    /// Claude has just written).
+    fn learn_colors(&mut self, svg: &str) {
+        let mut v = BTreeSet::new();
+        svgfix::values(svg, &mut v);
+        if v.iter().all(|x| self.vals.contains(x)) {
+            return;
         }
+        self.vals.extend(v);
+        let tone = self.tone();
+        self.colors = svgfix::probe(&self.head, &self.vals, self.scheme(), &tone, self.net.clone());
     }
 
     /// displayed() - @node and all its ancestors have a display other than none.
@@ -576,13 +624,18 @@ impl Engine {
     }
 
     /// boxes() - every block with its box, in document order.
+    ///
+    /// A rewritten passage is where its rewrite shows (web/doc.js #visibleEl()): j and k stop
+    /// there, and a click on the rewrite marks the passage.
     pub fn boxes(&self) -> Vec<BlockBox> {
+        let shown = self.edits.shown_versions();
         self.tagger
             .blocks
             .iter()
             .filter_map(|b| {
-                let (x, y, w, h) = self.abs_rect(b.node)?;
-                (h > 0.0).then(|| BlockBox { id: b.id.clone(), tag: b.tag.clone(), x, y, w, h })
+                let node = shown.get(&b.node).copied().unwrap_or(b.node);
+                let (x, y, w, h) = self.abs_rect(node)?;
+                (h > 0.0).then(|| BlockBox { id: b.id.clone(), tag: b.tag.clone(), x, y, w, h, words: b.text.chars().take(90).collect() })
             })
             .collect()
     }
@@ -641,8 +694,11 @@ impl Engine {
             return out;
         }
         let Some(root) = self.container else { return out };
-        fn walk(doc: &BaseDocument, id: NodeId, q: &str, out: &mut Vec<Match>) {
-            let Some(n) = doc.get_node(id) else { return };
+        // document order, with a stack of its own (a deep page costs no call stack)
+        let doc: &BaseDocument = &self.doc;
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            let Some(n) = doc.get_node(id) else { continue };
             if n.flags.is_inline_root() {
                 let visible = n.primary_styles().is_none_or(|s| s.get_inherited_box().visibility == style::computed_values::visibility::T::Visible);
                 if let (true, Some(tl)) = (visible, n.element_data().and_then(|e| e.inline_layout_data.as_ref())) {
@@ -654,15 +710,10 @@ impl Engine {
                     }
                 }
             }
-            let kids: Vec<NodeId> = match n.layout_children.borrow().as_ref() {
-                Some(k) => k.iter().copied().collect(),
-                None => return,
-            };
-            for c in kids {
-                walk(doc, c, q, out);
+            if let Some(k) = n.layout_children.borrow().as_ref() {
+                stack.extend(k.iter().rev().copied());
             }
         }
-        walk(&self.doc, root, q, &mut out);
         out
     }
 
@@ -692,19 +743,30 @@ impl Engine {
         self.match_y(m)
     }
 
-    /// block_at() - the block under a point in document CSS px.
-    pub fn block_at(&mut self, x: f32, y: f32) -> Option<String> {
+    /// block_at() - the block under a point in document CSS px, and the edit there, if any.
+    /// A note or a rewrite stands for the block it belongs to (web/doc.js #blockOf()).
+    pub fn block_at(&mut self, x: f32, y: f32) -> (Option<String>, Option<String>) {
         self.doc.set_viewport_scroll(Point { x: 0.0, y: self.ui_scroll });
-        let hit = self.doc.hit(x, y - self.ui_scroll as f32)?;
+        let Some(hit) = self.doc.hit(x, y - self.ui_scroll as f32) else { return (None, None) };
         let mut id = Some(hit.node_id);
         let by_node: HashMap<NodeId, &str> = self.tagger.blocks.iter().map(|b| (b.node, b.id.as_str())).collect();
+        let mut edit: Option<String> = None;
         while let Some(n) = id {
             if let Some(b) = by_node.get(&n) {
-                return Some(b.to_string());
+                return (Some(b.to_string()), edit);
             }
-            id = self.doc.get_node(n).and_then(|n| n.parent);
+            let node = self.doc.get_node(n);
+            if edit.is_none() {
+                edit = node.and_then(|n| n.attr("data-edit".into())).filter(|e| self.edits.has(e)).map(str::to_string);
+                if let Some(e) = &edit {
+                    if let Some(b) = self.edits.edit_block(e) {
+                        return (Some(b), edit);
+                    }
+                }
+            }
+            id = node.and_then(|n| n.parent);
         }
-        None
+        (None, edit)
     }
 
     /// toggle_gloss_at() - a click at (@x, @y), document CSS px, on a gloss opens its meaning
@@ -718,6 +780,18 @@ impl Engine {
         let mut id = Some(hit.node_id);
         while let Some(i) = id {
             let Some(n) = self.doc.get_node(i) else { return false };
+            // "Expand: ..." opens and closes what Claude left out
+            if n.element_data().is_some_and(|e| &*e.name.local == "summary") {
+                if let Some(d) = n.parent.filter(|&p| self.doc.get_node(p).is_some_and(|p| class(p, "mg-expand"))) {
+                    let is_open = self.doc.get_node(d).and_then(|p| p.attr("open".into())).is_some();
+                    let name = QualName::new(None, ns!(), "open".into());
+                    let mut m = self.doc.mutate();
+                    if is_open { m.clear_attribute(d, name) } else { m.set_attribute(d, name, "") }
+                    drop(m);
+                    self.resolve();
+                    return true;
+                }
+            }
             if class(n, "mg-gloss") && !class(n, "mg-off") {
                 let is_open = n.attr("data-open".into()).is_some();
                 let mut m = self.doc.mutate();
@@ -742,32 +816,171 @@ impl Engine {
         false
     }
 
-    /// insert_note() - a note by Claude after block @id, as a live edit would add it.
+    /// insert_note() - a note by Claude after block @id, as a live edit adds it (bench).
     /// Return: whether it was placed. The caller resolves.
     pub fn insert_note(&mut self, id: &str, html: &str) -> bool {
-        let n = self.edits.placed_count();
-        self.edits.push(crate::edits::Edit {
-            id: format!("live{n}"),
-            t: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as f64).unwrap_or(0.0),
-            tag: "note".into(),
-            block: Some(id.to_string()),
-            prev: None,
-            next: None,
-            section: None,
-            phrase: String::new(),
-            content: html.to_string(),
-            pick: 0.0,
-            undone: 0.0,
-        });
-        let len = self.tagger.blocks.len();
-        self.edits.apply(&mut self.doc, &self.tagger, len..len, false, &self.colors) && self.edits.placed_count() > n
+        let n = self.edits.total();
+        let e = json!({ "id": format!("live{n}"), "t": crate::edits::now_ms() as u64, "tag": "note", "anchor": self.anchor_for(id), "attrs": {}, "content": "" });
+        let Some(edit) = crate::edits::Edit::from_json(&e) else { return false };
+        if self.edits.begin_live(&mut self.doc, &self.tagger, edit).is_none() {
+            return false;
+        }
+        self.edits.commit(&mut self.doc, &format!("live{n}"), html, &self.colors).is_some()
     }
 
-    /// toggle_edits() - hide Claude's edits, or show them again (key h).
+    /// set_edits_shown() - hide Claude's edits, or show them again (key h).
     pub fn set_edits_shown(&mut self, shown: bool) {
         if self.edits.set_shown(&mut self.doc, shown) {
             self.resolve();
         }
+    }
+
+    // -------------------------------------------------------------------- live edits
+
+    /// top_of() - where the change at block @node starts: the top of the block or of the
+    /// version of it that shows, document CSS px. Strips below it are painted again.
+    fn top_of(&self, node: NodeId) -> f32 {
+        let shown = self.edits.visible_el(&self.doc, node);
+        let y = [node, shown].iter().filter_map(|&n| self.abs_rect(n)).filter(|r| r.3 > 0.0).map(|r| r.1).fold(f32::MAX, f32::min);
+        // a block that is not laid out (hidden, folded away): paint everything again
+        if y == f32::MAX { 0.0 } else { y - 24.0 }
+    }
+
+    /// changed() - lay out after a change of Claude's edits that started at @tops (the values
+    /// top_of() gave before the change). Return: the y below which strips are stale.
+    fn changed(&mut self, tops: Vec<f32>) -> Option<f32> {
+        if tops.is_empty() {
+            return None;
+        }
+        self.label_cells();
+        self.resolve();
+        Some(tops.into_iter().fold(f32::MAX, f32::min).max(0.0))
+    }
+
+    /// anchor_for() - a durable anchor for block @id: its id, its neighbours and its section
+    /// (web/doc.js anchorFor()).
+    pub fn anchor_for(&self, id: &str) -> Value {
+        let bs = &self.tagger.blocks;
+        match bs.iter().position(|b| b.id == id) {
+            Some(i) => json!({ "block": id, "prev": i.checked_sub(1).map(|p| bs[p].id.clone()), "next": bs.get(i + 1).map(|n| n.id.clone()), "section": bs[i].section }),
+            None => json!({ "block": id }),
+        }
+    }
+
+    /// edit_begin() - an edit starts to stream: {id, t, turn, tag, attrs, question, source},
+    /// placed at block @want, or at @focus when @want is not a block of this page.
+    /// Return: the y below which the page changed.
+    pub fn edit_begin(&mut self, mut rec: Value, want: Option<&str>, focus: &str) -> Option<f32> {
+        let known = |id: &str| self.tagger.blocks.iter().any(|b| b.id == id);
+        let at = want.filter(|w| known(w)).unwrap_or(focus).to_string();
+        rec["anchor"] = self.anchor_for(&at);
+        let e = crate::edits::Edit::from_json(&rec)?;
+        let node = self.edits.begin_live(&mut self.doc, &self.tagger, e)?;
+        let top = self.top_of(node);
+        self.changed(vec![top])
+    }
+
+    /// edit_update() - the content of a streaming edit so far.
+    pub fn edit_update(&mut self, id: &str, content: &str) -> Option<f32> {
+        let node = self.edits.update(&mut self.doc, id, content)?;
+        let top = self.top_of(node);
+        self.changed(vec![top])
+    }
+
+    /// edit_commit() - a streaming edit is complete. Return: its record to store (None when it
+    /// came to nothing and was taken out), and the y below which the page changed.
+    pub fn edit_commit(&mut self, id: &str, content: &str) -> (Option<Value>, Option<f32>) {
+        if content.contains("<svg") {
+            self.learn_colors(content);
+        }
+        let tops: Vec<f32> = self.edits.edit_block(id).and_then(|b| self.tagger.blocks.iter().find(|x| x.id == b).map(|x| x.node)).map(|n| vec![self.top_of(n)]).unwrap_or_default();
+        let colors = self.colors.clone();
+        match self.edits.commit(&mut self.doc, id, content, &colors) {
+            Some((e, _)) => (Some(e.to_json()), self.changed(tops)),
+            None => (None, self.changed(tops)),
+        }
+    }
+
+    /// edit_cancel() - take out an edit that will not be finished.
+    pub fn edit_cancel(&mut self, id: &str) -> Option<f32> {
+        let tops: Vec<f32> = self.edits.edit_block(id).and_then(|b| self.tagger.blocks.iter().find(|x| x.id == b).map(|x| x.node)).map(|n| vec![self.top_of(n)]).unwrap_or_default();
+        self.edits.cancel(&mut self.doc, id)?;
+        self.changed(tops)
+    }
+
+    /// edit_remove_at() - x: remove the edit under the mark on block @block (@clicked: the one
+    /// the reader clicked). Return: Ok((its record, y)), or Err(what to tell the reader).
+    pub fn edit_remove_at(&mut self, block: &str, clicked: Option<&str>) -> Result<(Value, Option<f32>), String> {
+        let Some(id) = self.edits.edit_at(block, clicked) else { return Err("No edit at the marked passage.".into()) };
+        if self.edits.is_writing(&id) {
+            return Err("This edit is still being written. Esc stops it.".into());
+        }
+        let node = self.tagger.blocks.iter().find(|b| b.id == block).map(|b| b.node);
+        let tops: Vec<f32> = node.map(|n| vec![self.top_of(n)]).unwrap_or_default();
+        let (e, _) = self.edits.remove(&mut self.doc, &id).ok_or("No edit at the marked passage.")?;
+        Ok((e.to_json(), self.changed(tops)))
+    }
+
+    /// edits_add() - stored edits to show: brought back by the reader (@restored), or found in
+    /// Margin's store and not here yet. Return: (how many were placed, y).
+    pub fn edits_add(&mut self, list: &[Value], restored: bool) -> (usize, Option<f32>) {
+        let before = self.edits.placed_count();
+        for v in list {
+            if let Some(e) = crate::edits::Edit::from_json(v) {
+                if e.tag == "draw" {
+                    self.learn_colors(&e.content);
+                }
+                self.edits.add(e, restored);
+            }
+        }
+        let last = self.loaded();
+        let colors = self.colors.clone();
+        let nodes = self.edits.apply(&mut self.doc, &self.tagger, last, &colors);
+        let tops: Vec<f32> = nodes.iter().map(|&n| self.top_of(n)).collect();
+        (self.edits.placed_count().saturating_sub(before), self.changed(tops))
+    }
+
+    /// edits_sync() - Margin's list of the document's edits: those not here are added, those
+    /// no longer there (removed in another window) are taken out. Live edits stay.
+    pub fn edits_sync(&mut self, list: &[Value]) -> Option<f32> {
+        let keep: HashSet<String> = list.iter().filter(|e| e["removed"] != true).filter_map(|e| e["id"].as_str().map(String::from)).collect();
+        let gone = self.edits.keep_only(&mut self.doc, &keep);
+        let mut tops: Vec<f32> = gone.iter().map(|&n| self.top_of(n)).collect();
+        let have = self.edits.ids();
+        let new: Vec<Value> = list.iter().filter(|e| e["removed"] != true && e["id"].as_str().is_some_and(|i| !have.contains(i))).cloned().collect();
+        let (_, y) = self.edits_add(&new, false);
+        tops.extend(y);
+        if tops.is_empty() { None } else { self.changed(tops) }
+    }
+
+    /// versions() - the versions of passage @block, oldest first (key v).
+    pub fn versions(&self, block: &str) -> Vec<crate::edits::Version> {
+        self.edits.versions(&self.doc, &self.tagger, block)
+    }
+
+    /// choose() - make @version ("" the author's) the version of passage @block that shows.
+    /// Return: [(edit id, fields to store)], and the y below which the page changed.
+    pub fn choose(&mut self, block: &str, version: &str) -> (Vec<(String, Value)>, Option<f32>) {
+        let tops: Vec<f32> = self.tagger.blocks.iter().find(|b| b.id == block).map(|b| vec![self.top_of(b.node)]).unwrap_or_default();
+        let out = self.edits.choose(&mut self.doc, block, version);
+        let y = if out.is_empty() { None } else { self.changed(tops) };
+        (out, y)
+    }
+
+    /// ask_context() - what Claude is told about block @id with a question: the block, its
+    /// neighbours, its section, the edits near it (web/doc.js context()).
+    pub fn ask_context(&self, id: &str) -> Option<Value> {
+        let bs = &self.tagger.blocks;
+        let i = bs.iter().position(|b| b.id == id)?;
+        let slim = |b: &blocks::Block| json!({ "id": b.id, "tag": b.tag, "text": b.text });
+        let near: Vec<&blocks::Block> = bs[i.saturating_sub(3)..(i + 4).min(bs.len())].iter().filter(|b| b.id != id).collect();
+        let ids: HashSet<&str> = std::iter::once(id).chain(near.iter().map(|b| b.id.as_str())).collect();
+        Some(json!({ "block": slim(&bs[i]), "nearby": near.iter().map(|b| slim(b)).collect::<Vec<_>>(), "position": bs[i].section, "edits": self.edits.near(&ids) }))
+    }
+
+    /// block_list() - the passages, for Margin's copy of the document (web: blockList()).
+    pub fn block_list(&self) -> Vec<Value> {
+        self.tagger.blocks.iter().map(|b| json!({ "id": b.id, "tag": b.tag, "text": b.text.chars().take(1200).collect::<String>(), "section": b.section })).collect()
     }
 }
 
