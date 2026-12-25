@@ -229,6 +229,11 @@ double click.
 | `--markdown` | Where nothing opens Markdown yet, let Margin open it on double click. |
 | `--remove` | Take everything out again, the lines written to `mimeapps.list` included. Notes are kept. |
 
+When `native/` is built (section 13.1), the script also installs `margin-native` and a second
+desktop entry, **Margin Native**. That entry lists no file types, so it never changes what opens
+a file; it is offered in application launchers such as fuzzel. Started from one, with no file,
+the native window opens the document read last.
+
 A desktop entry that lists a file type can become what opens that type: when the type has no
 default, and also when only a parent type has one. Markdown is a kind of plain text; GIO
 follows that relation and `xdg-mime` does not. The script therefore reads what opens each
@@ -4206,6 +4211,13 @@ Source files
     target/release/margin-native FILE             # .html .htm .md .markdown .txt .pdf
     target/release/margin-native FILE --dark      # or --light; without either it follows the system
     target/release/margin-native FILE --no-server # read only: no ask bar, edits from the store
+    target/release/margin-native                  # no FILE: the document read last (as from a launcher)
+
+With no FILE the window opens the document read most recently, by either reader: the same rule as
+`GET /api/recent`, read from `<data>/docs/*/meta.json` so the window does not wait for a server.
+When there is none, or the file cannot be opened, the error is printed and, when no terminal
+shows it (a launcher started the window), also sent as a desktop notification with `notify-send`.
+`scripts/install.sh` (section 1.4) installs the command and its launcher entry.
 
 | Key | Action |
 |-----|--------|

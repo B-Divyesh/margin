@@ -7,7 +7,8 @@
 #   scripts/install.sh --remove     take everything out again
 #
 # Written: $BIN/margin, $DATA/applications/margin.desktop, $DATA/icons/hicolor/scalable/apps/margin.svg and
-# $DATA/icons/hicolor/<n>x<n>/apps/margin.png (16 to 512 px, drawn by design/logo.py),
+# $DATA/icons/hicolor/<n>x<n>/apps/margin.png (16 to 512 px, drawn by design/logo.py); when native/ is built,
+# also $BIN/margin-native and $DATA/applications/margin-native.desktop (README, section 13),
 # with a copy install $DATA/margin/eyes/, and, only where needed, lines in $CONF/mimeapps.list (below).
 # Nothing outside the home directory is touched. MARGIN_BIN names a binary other than target/release/margin.
 #
@@ -26,6 +27,8 @@ DATA=${XDG_DATA_HOME:-$HOME/.local/share}
 CONF=${XDG_CONFIG_HOME:-$HOME/.config}
 bin=${MARGIN_BIN:-$here/target/release/margin}
 desktop=$DATA/applications/margin.desktop
+nbin=${MARGIN_NATIVE_BIN:-$here/native/target/release/margin-native}
+ndesktop=$DATA/applications/margin-native.desktop
 icon=$DATA/icons/hicolor/scalable/apps/margin.svg
 sizes="16 22 24 32 48 64 128 256 512"
 list=$CONF/mimeapps.list
@@ -72,7 +75,7 @@ unpin() {
 }
 
 if [ "$mode" = remove ]; then
-	rm -f "$BIN/margin" "$desktop" "$icon"
+	rm -f "$BIN/margin" "$desktop" "$icon" "$BIN/margin-native" "$ndesktop"
 	for n in $sizes; do rm -f "$DATA/icons/hicolor/${n}x$n/apps/margin.png"; done
 	rm -rf "$DATA/margin/eyes"
 	unpin
@@ -144,8 +147,33 @@ for t in $all; do
 done
 [ -n "$dropped" ] && write_entry "$kept"
 
+# margin-native, when it is built. Its entry lists no file types, so it never changes what opens a file: it is
+# offered in application launchers (fuzzel, rofi, a desktop's menu), and started with no file it opens the
+# document read last.
+if [ -x "$nbin" ]; then
+	rm -f "$BIN/margin-native"
+	if [ "$mode" = link ]; then ln -s "$nbin" "$BIN/margin-native"; else install -m 755 "$nbin" "$BIN/margin-native"; fi
+	cat > "$ndesktop" <<END
+[Desktop Entry]
+Type=Application
+Name=Margin Native
+GenericName=Document reader
+Comment=Margin's reader without a browser; with no file, the document read last
+Keywords=margin;native;markdown;html;pdf;text;document;reader;claude;
+Exec=$BIN/margin-native %f
+Icon=margin
+Terminal=false
+Categories=Office;Viewer;
+StartupWMClass=margin-native
+END
+	refresh
+else
+	rm -f "$ndesktop"
+fi
+
 echo "installed: $BIN/margin"
 echo "           $desktop"
+[ -x "$nbin" ] && echo "           $BIN/margin-native, $ndesktop"
 echo "Open with: Margin is offered for:${kept:- no file type}"
 for p in $pinned; do echo "           ${p%%=*} still opens with ${p#*=}: written as \"$p\" to $list"; done
 for t in $dropped; do

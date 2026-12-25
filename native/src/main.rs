@@ -1,6 +1,7 @@
 //! margin-native - Margin's reader without a browser.
 //!
 //!     margin-native FILE [--edits EDITS.json|--no-edits] [--dark|--light]   open a window
+//!     margin-native                                                 open the document read last
 //!     margin-native blocks FILE                                     block ids, one JSON line each
 //!     margin-native bench FILE [options]                            Phase 0 gate measurements
 //!     margin-native png FILE OUT.png [--y CSS_PX] [options]         one viewport, engine only
@@ -115,6 +116,8 @@ fn main() {
     let deep = |f: fn(&Args) -> Result<(), String>, args: Args| -> Result<(), String> {
         std::thread::Builder::new().name("margin-cmd".into()).stack_size(worker::DOC_STACK).spawn(move || f(&args)).map_err(|e| e.to_string())?.join().unwrap_or_else(|_| Err("the command panicked".into()))
     };
+    // a window was asked for (not one of the commands that only print or write files)
+    let window = !matches!(args.pos.first().map(String::as_str), Some("blocks" | "bench" | "png" | "edits" | "shots"));
     let r = match args.pos.first().map(String::as_str) {
         Some("blocks") => deep(bench::blocks, args),
         Some("bench") => deep(bench::bench, args),
@@ -123,10 +126,31 @@ fn main() {
         #[cfg(feature = "shots")]
         Some("shots") => shots::shots(&args),
         Some(_) => ui::run(args),
-        None => Err("usage: margin-native FILE [--edits EDITS.json] [--dark|--light] [--no-server]".into()),
+        // No FILE, as from an application launcher: the document read last.
+        None => match store::recent() {
+            Some(p) => {
+                let mut args = args;
+                args.pos.push(p.to_string_lossy().into_owned());
+                ui::run(args)
+            }
+            None => Err("no document has been read yet; open one with: margin-native FILE".into()),
+        },
     };
     if let Err(e) = r {
         eprintln!("margin-native: {e}");
+        if window { tell_desktop(&e); }
         std::process::exit(1);
     }
+}
+
+/// tell_desktop() - show @msg as a desktop notification when a window was asked for on a desktop
+/// and no terminal shows standard error, as when an application launcher or a file manager started
+/// the reader. Never in a headless run (GPUI_HEADLESS) or without a display. Nothing happens if
+/// notify-send is missing.
+fn tell_desktop(msg: &str) {
+    use std::io::IsTerminal;
+    let var = |k: &str| std::env::var_os(k).is_some_and(|v| !v.is_empty());
+    if std::io::stderr().is_terminal() || var("GPUI_HEADLESS") || !(var("WAYLAND_DISPLAY") || var("DISPLAY")) { return; }
+    let _ = std::process::Command::new("notify-send").args(["-a", "Margin", "Margin", msg])
+        .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
 }
