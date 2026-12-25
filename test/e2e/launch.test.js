@@ -10,6 +10,7 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { startBrowser, FIXTURES, ROOT, sleep } from './harness.js';
@@ -20,7 +21,7 @@ const QUIET = ['--class=margin', '--no-first-run', '--no-default-browser-check',
 	'--disable-features=Translate,MediaRouter,OptimizationHints,SpareRendererForSitePerProcess'];
 const NEVER = ['--use-fake-ui-for-media-stream', '--auto-accept-camera-and-microphone-capture', '--remote-debugging', '--no-sandbox', '--disable-web-security', '--disable-gpu', '--incognito', '--kiosk', '--enable-automation'];
 const SAMPLE = path.join(FIXTURES, 'sample.html'), PRD = path.join(FIXTURES, 'prd.md'), LESSON = path.join(FIXTURES, 'lesson.md');
-let dir, env, browser, hypr, fake;
+let dir, env, browser, hypr, fake, wayland;
 const run = (args, o = {}) => spawnSync(BIN, args, { env, encoding: 'utf8', timeout: 15e3, ...o });
 /** calls() - the argument list of every start of the stand-in browser, in order. */
 const calls = () => { try { return fs.readFileSync(path.join(dir, 'browser.log'), 'utf8').split('----\n').filter(Boolean).map(c => c.trim().split('\n')); } catch { return []; } };
@@ -54,7 +55,7 @@ before(async () => {
 	env = { ...process.env, MARGIN_DATA_DIR: path.join(dir, 'data'), MARGIN_STATE_DIR: path.join(dir, 'state'), MARGIN_CACHE_DIR: path.join(dir, 'cache'), MARGIN_CONFIG_DIR: path.join(dir, 'config'), MARGIN_PORT: '0',
 		MARGIN_CLAUDE_CMD: `node ${path.join(ROOT, 'test/mock-claude.js')}`, XDG_RUNTIME_DIR: hypr.rt, HYPRLAND_INSTANCE_SIGNATURE: 'gone_since_the_compositor_restarted' };
 	if (process.env.MARGIN_E2E_DISK) env.MARGIN_WEB_DIR = path.join(ROOT, 'web'); else delete env.MARGIN_WEB_DIR;
-	delete env.MARGIN_TOKEN; delete env.MARGIN_NO_BROWSER; delete env.MARGIN_OPENER;
+	delete env.MARGIN_TOKEN; delete env.MARGIN_NO_BROWSER; delete env.MARGIN_OPENER; delete env.MARGIN_ENGINE; delete env.MARGIN_NATIVE;
 	browser = await startBrowser({});
 });
 after(async () => { await browser?.close(); run(['stop']); await hypr?.stop(); await sleep(200); fs.rmSync(dir, { recursive: true, force: true }); });
@@ -454,6 +455,70 @@ test('after an update: the running server still finds the eye-tracking files, an
 		assert.equal(r.status, 0, r.stderr); await started(n + 1);
 		assert.equal(port().pid, second.pid, 'with a window open the server is left alone');
 	} finally { await page?.close(); margin('stop'); }
+});
+
+/**
+ * nativeEnv() - the launcher's environment for the native engine: a stand-in Wayland socket,
+ * notify-send and margin-native replaced by scripts that record their calls. @over: more.
+ */
+async function nativeEnv(over = {}) {
+	const bin = path.join(dir, 'bin');
+	fs.writeFileSync(path.join(bin, 'notify-send'), `#!/bin/sh\nprintf '%s\\n' "$*" >> ${path.join(dir, 'notify.log')}\n`, { mode: 0o755 });
+	fs.writeFileSync(path.join(bin, 'margin-native'), `#!/bin/bash\nprintf '%s\\n' "$@" >> ${path.join(dir, 'native.log')}\nprintf R >&"$MARGIN_READY_FD"\n`, { mode: 0o755 });
+	const sock = path.join(hypr.rt, 'wayland-margin-test');
+	if (!wayland) await new Promise(ok => { wayland = net.createServer().listen(sock, ok); });
+	const e = { ...env, PATH: `${bin}:${env.PATH}`, WAYLAND_DISPLAY: 'wayland-margin-test', MARGIN_NATIVE: path.join(bin, 'margin-native'), ...over };
+	for (const k of Object.keys(e)) if (e[k] === undefined) delete e[k];
+	return e;
+}
+const doc = name => { const p = path.join(dir, name); fs.writeFileSync(p, `# ${name}\n\nA document for the native engine.\n`); return p; };
+const lines = f => { try { return fs.readFileSync(path.join(dir, f), 'utf8').split('\n').filter(Boolean); } catch { return []; } };
+
+test('--native FILE: margin-native opens the document, the launcher waits for its ready byte, and no browser starts', async () => {
+	const n = calls().length, a = doc('native-a.md');
+	const r = run(['--native', a], { env: await nativeEnv() });
+	assert.equal(r.status, 0, r.stderr);
+	assert.deepEqual(lines('native.log'), [a], 'margin-native was given the document');
+	assert.equal((await started(n)).length, n, 'no web window');
+	// MARGIN_ENGINE chooses it too; --web overrides it
+	const b = doc('native-b.md');
+	assert.equal(run([b], { env: await nativeEnv({ MARGIN_ENGINE: 'native' }) }).status, 0);
+	assert.deepEqual(lines('native.log'), [a, b]);
+	const c = doc('native-c.md');
+	assert.equal(run(['--web', c], { env: await nativeEnv({ MARGIN_ENGINE: 'native' }) }).status, 0);
+	assert.equal(decodeURIComponent(appUrl((await started(n + 1))[n]).split('&doc=')[1]), c, '--web: the browser window');
+	assert.equal(lines('native.log').length, 2);
+	assert.match(run(['x.md'], { env: await nativeEnv({ MARGIN_ENGINE: 'gpu' }) }).stderr, /MARGIN_ENGINE=gpu: expected auto, native or web/);
+});
+
+test('native fallbacks: no display, or margin-native failing before it is ready, open the web window and say why', async () => {
+	let n = calls().length;
+	// no display: the web window, with the reason printed; margin-native is not started
+	const a = doc('fallback-a.md');
+	let r = run(['--native', a], { env: await nativeEnv({ WAYLAND_DISPLAY: undefined, DISPLAY: undefined }) });
+	assert.equal(r.status, 0, r.stderr);
+	assert.match(r.stderr, /no display to open a native window on .*; opening the web window/);
+	assert.equal(decodeURIComponent(appUrl((await started(n + 1))[n]).split('&doc=')[1]), a);
+	assert.ok(!lines('native.log').includes(a), 'margin-native was not started');
+	n += 1;
+	// MARGIN_NATIVE=/bin/false: it exits 1 before ready, and the web window opens at once
+	const b = doc('fallback-b.md');
+	const t0 = Date.now();
+	r = run([b], { env: await nativeEnv({ MARGIN_ENGINE: 'native', MARGIN_NATIVE: '/bin/false' }) });
+	assert.equal(r.status, 0, r.stderr);
+	assert.ok(Date.now() - t0 < 3000, `at once (${Date.now() - t0} ms)`);
+	assert.match(r.stderr, /fallback-b\.md: margin-native ended before its window was ready \(exit status: 1\); opening the web window/);
+	assert.equal(decodeURIComponent(appUrl((await started(n + 1))[n]).split('&doc=')[1]), b);
+	// no terminal on standard error (a pipe here): the reason went to notify-send as well
+	assert.ok(lines('notify.log').some(l => l.includes('fallback-b.md: margin-native ended before its window was ready')), lines('notify.log').join('\n'));
+	// auto: quietly the web window when margin-native is missing
+	n += 1;
+	const c = doc('fallback-c.md');
+	r = run([c], { env: await nativeEnv({ MARGIN_ENGINE: 'auto', MARGIN_NATIVE: path.join(dir, 'missing') }) });
+	assert.equal(r.status, 0, r.stderr);
+	assert.equal(r.stderr, '');
+	assert.equal(decodeURIComponent(appUrl((await started(n + 1))[n]).split('&doc=')[1]), c);
+	wayland?.close(); wayland = null;
 });
 
 test('margin stop ends the server and removes its record', async () => {

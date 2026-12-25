@@ -16,6 +16,7 @@ mod connections;
 mod crash;
 mod gazerec;
 mod http;
+mod native;
 mod ops;
 mod policy;
 mod prompt;
@@ -47,6 +48,8 @@ const HELP: &str = "margin - read a document; ask about what you are looking at;
 USAGE
     margin [FILE ...]        open the reader; one window per FILE (.html, .md, .txt)
     margin -- FILE           the same for a name that starts with \"-\"
+    margin --native FILE     open FILE in margin-native, Margin's window without a browser
+    margin --web FILE        open FILE in the browser window (the default)
     margin serve [--port N]  run the server in the foreground
     margin stop              stop the running server
     margin status            server, browser profile, window class, open windows
@@ -61,6 +64,9 @@ FILES
 ENVIRONMENT
     MARGIN_NO_BROWSER=1   print the address instead of opening a window
     MARGIN_PORT           port for `margin serve` (default 47821; 0 picks a free port)
+    MARGIN_ENGINE         web, native or auto (native when a display and margin-native are
+                          there); --native and --web override it, it overrides window.engine
+    MARGIN_NATIVE         the margin-native executable to run
 ";
 
 /// say() - print a line on standard output.
@@ -137,7 +143,8 @@ fn outdated(port: u16, token: &str) -> bool {
 /// program knows neither the page list nor the launch path: its window opens at "/" as it
 /// did then, and the reader is told how to get the current server.
 /// Return: false when a name could not be opened.
-fn launch(files: &[String]) -> Result<bool, String> {
+fn launch(files: &[String], flag: Option<native::Engine>) -> Result<bool, String> {
+    let engine = native::engine(flag)?;
     let mut docs: Vec<PathBuf> = Vec::new();
     let mut all = true;
     for f in files {
@@ -174,6 +181,15 @@ fn launch(files: &[String]) -> Result<bool, String> {
         shell::open_window(url, port)
     };
     if docs.is_empty() { window(&base, "start page")?; }
+    // the native engine: margin-native, or the reason the web window opens instead (native.rs)
+    let native_exe = match engine {
+        native::Engine::Web => None,
+        _ if print_only => None,
+        e => match native::display().and_then(|_| native::find()) {
+            Ok(exe) => Some(exe),
+            Err(why) => { if e == native::Engine::Native { native::tell(&format!("{why}; opening the web window")); } None }
+        },
+    };
     for d in &docs {
         let path = d.to_string_lossy();
         if let Some(page) = open_now.iter().find(|p| p["path"].as_str() == Some(&*path)) {
@@ -181,6 +197,12 @@ fn launch(files: &[String]) -> Result<bool, String> {
             let place = shell::hypr_windows().and_then(|ws| ws.into_iter().find(|w| w.own() && w.title == title)).map(|w| format!(" on workspace {}", w.workspace)).unwrap_or_default();
             say(format_args!("{path}: already open{place}"));
             continue;
+        }
+        if let Some(exe) = &native_exe {
+            match native::open(exe, d, &util::dirs().state.join("native.log")) {
+                Ok(()) => continue,
+                Err(why) => native::tell(&format!("{path}: {why}; opening the web window")),
+            }
         }
         window(&format!("{base}&doc={}", server::percent_encode(&path)), &path)?;
     }
@@ -241,9 +263,18 @@ fn main() {
         _ => {
             // Everything after "--" is a file name, whatever it starts with.
             let split = args.iter().position(|a| a == "--").unwrap_or(args.len());
-            match args[..split].iter().find(|a| a.starts_with('-')) {
+            let mut flag = None;
+            let mut opts: Vec<String> = vec![];
+            for a in &args[..split] {
+                match a.as_str() {
+                    "--native" => flag = Some(native::Engine::Native),
+                    "--web" => flag = Some(native::Engine::Web),
+                    _ => opts.push(a.clone()),
+                }
+            }
+            match opts.iter().find(|a| a.starts_with('-')) {
                 Some(f) => Err(format!("unknown option {f}\n\n{HELP}")),
-                None => launch(&args[..split].iter().chain(args.iter().skip(split + 1)).cloned().collect::<Vec<_>>()),
+                None => launch(&opts.into_iter().chain(args.iter().skip(split + 1).cloned()).collect::<Vec<_>>(), flag),
             }
         }
     };
