@@ -453,8 +453,16 @@ export class DocView {
 
 	lineAt(id, y) {            // for code: the text of the line at viewport y
 		const b = this.byId.get(id); if (!b || b.tag !== 'code') return '';
-		const rows = b.el.querySelectorAll('tr');
-		if (rows.length) { for (const tr of rows) { const r = tr.getBoundingClientRect(); if (y >= r.top && y <= r.bottom) return norm(tr.textContent); } return ''; }
+		// Annotated code is a table (tr) or a grid of code lines (.c), kernel-doc lines (.kd) and notes (.nt); a line
+		// is returned with its own note. Where a note stands under its line (a narrow window), y on the note means that line.
+		const at = e => { const r = e.getBoundingClientRect(); return y >= r.top && y <= r.bottom; };
+		const rows = b.el.querySelectorAll('tr, .lines > .c, .lines > .kd');
+		if (rows.length) {
+			const row = [...rows].find(at) || [...b.el.querySelectorAll('.lines > .nt')].find(at)?.previousElementSibling;
+			if (!row) return '';
+			const nt = row.nextElementSibling?.matches('.nt') ? row.nextElementSibling.textContent : '';
+			return norm(row.textContent + ' ' + nt);
+		}
 		const pre = b.el.matches('pre') ? b.el : b.el.querySelector('pre'); if (!pre) return '';
 		const r = pre.getBoundingClientRect(), cs = this.win.getComputedStyle(pre);
 		const lh = parseFloat(cs.lineHeight) || parseFloat(cs.fontSize) * 1.5;

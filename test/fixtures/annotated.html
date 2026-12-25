@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Annotated code</title>
+<style>
+body { font: 16px/1.5 serif; max-width: 860px; margin: 24px auto; }
+.code { font: 14px/20px monospace; margin: 16px 0; }
+.code .cap { font-weight: bold; }
+/* the course document's layout contract: notes beside their lines on a wide page ... */
+.side .lines { display: grid; grid-template-columns: max-content 1fr; column-gap: 24px; }
+.side .lines > .c, .side .lines > .kd { grid-column: 1; white-space: pre; }
+.side .lines > .nt { grid-column: 2; }
+/* ... and each note under its line on a narrow one */
+.stacked .lines { display: block; }
+.stacked .lines > .c, .stacked .lines > .kd { white-space: pre; }
+.stacked .lines > .nt { padding-left: 2ch; font-style: italic; }
+</style>
+</head>
+<body>
+<h1>Annotated code</h1>
+<p>Three ways a page shows code with notes: a grid with the notes beside the lines, the same grid with each note under its line, and the older table.</p>
+<div class="code ann py side" id="side"><div class="cap">Python, side by side</div><div class="scroll"><div class="lines"><div class="kd">forward() - one layer</div><div class="nt">kernel-doc line</div><div class="c has">a = 1</div><div class="nt">set a</div><div class="c">b = 2</div></div></div></div>
+<p>Between the blocks.</p>
+<div class="code ann py stacked" id="stacked"><div class="cap">Python, stacked</div><div class="scroll"><div class="lines"><div class="c has">x = w @ h</div><div class="nt">multiply the weights by the input</div><div class="c">y = x + b</div></div></div></div>
+<p>Between the blocks again.</p>
+<table class="code ann" id="table"><tr><td>z = 3</td><td>an old table row</td></tr><tr><td>q = z * 2</td><td>twice z</td></tr></table>
+<p>And plain code.</p>
+<pre id="pre">first = 1
+second = 2</pre>
+</body>
+</html>
