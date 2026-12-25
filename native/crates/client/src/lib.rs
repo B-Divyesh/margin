@@ -1,4 +1,4 @@
-//! client.rs - margin-native as a page of the Margin server.
+//! margin-client - margin-native as a page of the Margin server.
 //!
 //! The window asks Claude through the server, as the web reader does. This module finds the
 //! server the way the `margin` launcher does (src/main.rs): the state directory holds
@@ -17,8 +17,10 @@
 //! event stream also tells the server a page is open, so it does not stop while the window is.
 //! When the stream ends (the server stopped or was replaced), the thread finds the server
 //! again, opens the document again and hands its edits to the window, which keeps what it
-//! has and adds or takes out the difference (worker.rs EditCmd::Sync).
-use crate::worker::Ev;
+//! has and adds or takes out the difference (margin-doc worker.rs EditCmd::Sync).
+//!
+//! What the thread hears goes out as Net on a channel of its own; the window reads it beside
+//! the document thread's events. No gpui and no document here.
 use futures::channel::mpsc::UnboundedSender;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -27,7 +29,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
-/// Net - what the window hears from the server (Ev::Net).
+/// Net - what the window hears from the server.
 #[derive(Debug)]
 pub enum Net {
     /// The document is open in Margin: its id, the server's port, its stored edits.
@@ -174,9 +176,9 @@ impl Drop for Client {
     }
 }
 
-/// start() - open @path through the Margin server on a thread; what it hears goes to @out as
-/// Ev::Net. @spawn: start a server when none runs.
-pub fn start(path: PathBuf, spawn: bool, out: UnboundedSender<Ev>) -> Client {
+/// start() - open @path through the Margin server on a thread; what it hears goes to @out.
+/// @spawn: start a server when none runs.
+pub fn start(path: PathBuf, spawn: bool, out: UnboundedSender<Net>) -> Client {
     let (tx, rx) = channel();
     let _ = std::thread::Builder::new().name("margin-net".into()).spawn(move || run(path, spawn, rx, out));
     Client { tx }
@@ -189,13 +191,13 @@ struct Session {
     stream_end: Receiver<()>,
 }
 
-fn send(out: &UnboundedSender<Ev>, n: Net) {
-    let _ = out.unbounded_send(Ev::Net(n));
+fn send(out: &UnboundedSender<Net>, n: Net) {
+    let _ = out.unbounded_send(n);
 }
 
 /// open() - find the server, open the document, subscribe to its events.
 /// Return: the session and the document's stored edits.
-fn open(path: &std::path::Path, spawn: bool, out: &UnboundedSender<Ev>) -> Result<(Session, Vec<Value>), String> {
+fn open(path: &std::path::Path, spawn: bool, out: &UnboundedSender<Net>) -> Result<(Session, Vec<Value>), String> {
     let server = attach(spawn)?;
     let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let r = server.call("POST", "/api/open", Some(&json!({ "path": real.to_string_lossy() })))?;
@@ -207,7 +209,7 @@ fn open(path: &std::path::Path, spawn: bool, out: &UnboundedSender<Ev>) -> Resul
 
 /// subscribe() - read the document's event stream on a thread. Return: a channel that
 /// receives () when the stream ends.
-fn subscribe(server: &Server, doc: &str, out: UnboundedSender<Ev>) -> Result<Receiver<()>, String> {
+fn subscribe(server: &Server, doc: &str, out: UnboundedSender<Net>) -> Result<Receiver<()>, String> {
     let mut s = TcpStream::connect_timeout(&([127, 0, 0, 1], server.port).into(), Duration::from_millis(800)).map_err(|e| e.to_string())?;
     write!(s, "GET /api/doc/{doc}/events HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nx-margin-token: {}\r\nAccept: text/event-stream\r\n\r\n", server.port, server.token).map_err(|e| e.to_string())?;
     // the server writes a beat every 20 s; 60 s of silence is a dead server
@@ -240,7 +242,7 @@ fn subscribe(server: &Server, doc: &str, out: UnboundedSender<Ev>) -> Result<Rec
                     data.push_str(d.strip_prefix(' ').unwrap_or(d));
                 } else if l.is_empty() && !data.is_empty() {
                     if let Ok(v) = serde_json::from_str::<Value>(&data) {
-                        if out.unbounded_send(Ev::Net(Net::Event(v))).is_err() {
+                        if out.unbounded_send(Net::Event(v)).is_err() {
                             break;
                         }
                     }
@@ -253,7 +255,7 @@ fn subscribe(server: &Server, doc: &str, out: UnboundedSender<Ev>) -> Result<Rec
     Ok(end_rx)
 }
 
-fn run(path: PathBuf, spawn: bool, rx: Receiver<Req>, out: UnboundedSender<Ev>) {
+fn run(path: PathBuf, spawn: bool, rx: Receiver<Req>, out: UnboundedSender<Net>) {
     let mut sess: Option<Session> = None;
     let mut retry = Instant::now();
     let mut said_offline = false;
@@ -338,7 +340,7 @@ fn unreachable(e: &str) -> bool {
 }
 
 /// handle() - one request.
-fn handle(s: &Session, r: Req, out: &UnboundedSender<Ev>) -> Flow {
+fn handle(s: &Session, r: Req, out: &UnboundedSender<Net>) -> Flow {
     let doc = &s.doc;
     let fail = |what: &str, e: String| send(out, Net::Failed(what.into(), e));
     // what must reach Margin is kept when it cannot be sent now

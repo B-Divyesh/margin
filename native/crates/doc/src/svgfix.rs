@@ -232,8 +232,8 @@ mod tests {
         let dark = probe("<html><head></head>", &v, ColorScheme::Dark, "dark", net);
         // design/tokens.json color.light.accent #733ab9, color.dark.accent #c3a5f9 (tokens.rs)
         let rgb = |c: u32| format!("rgb({}, {}, {})", c >> 16, (c >> 8) & 0xff, c & 0xff);
-        assert_eq!(light["var(--mg-accent)"], rgb(crate::tokens::LIGHT.accent));
-        assert_eq!(dark["var(--mg-accent)"], rgb(crate::tokens::DARK.accent));
+        assert_eq!(light["var(--mg-accent)"], rgb(margin_proto::tokens::LIGHT.accent));
+        assert_eq!(dark["var(--mg-accent)"], rgb(margin_proto::tokens::DARK.accent));
     }
 
     #[test]

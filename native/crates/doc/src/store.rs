@@ -29,7 +29,12 @@ fn data_dir() -> Option<PathBuf> {
 /// edits_path() - Margin's edits file for the document at @real (a canonical path), if
 /// there is one.
 pub fn edits_path(real: &Path) -> Option<PathBuf> {
-    let p = data_dir()?.join("docs").join(short_id(&real.to_string_lossy())).join("edits.json");
+    edits_path_in(None, real)
+}
+
+/// edits_path_in() - edits_path() in the data directory @data, or in data_dir() when None.
+pub fn edits_path_in(data: Option<PathBuf>, real: &Path) -> Option<PathBuf> {
+    let p = data.or_else(data_dir)?.join("docs").join(short_id(&real.to_string_lossy())).join("edits.json");
     p.is_file().then_some(p)
 }
 

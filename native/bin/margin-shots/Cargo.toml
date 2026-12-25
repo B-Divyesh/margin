@@ -1,0 +1,27 @@
+[package]
+name = "margin-shots"
+description = "margin-native's window drawn by gpui's headless renderer: shots, the checks of each feature, and the bench."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "margin-shots"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+margin-proto.workspace = true
+margin-client.workspace = true
+margin-doc.workspace = true
+margin-shell.workspace = true
+margin-reader.workspace = true
+# gpui's headless GPU renderer (WgpuHeadlessRenderer) and HeadlessAppContext
+gpui = { workspace = true, features = ["test-support"] }
+gpui_platform = { workspace = true, features = ["test-support"] }
+futures.workspace = true
+libc.workspace = true
+serde_json.workspace = true
+image.workspace = true
+png.workspace = true

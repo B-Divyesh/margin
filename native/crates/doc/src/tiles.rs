@@ -1,10 +1,9 @@
-//! tiles.rs - painted strips of the page, as gpui images.
+//! tiles.rs - painted strips of the page, as packed bytes.
 //!
 //! The page is cut into horizontal strips TILE_CSS high and the window wide. A strip is
-//! painted once (Blitz paint + vello_cpu raster) and drawn by gpui with paint_image() until
-//! the page under it changes; scrolling only moves strips.
-use gpui::RenderImage;
-use smallvec::SmallVec;
+//! painted once (Blitz paint + vello_cpu raster) and drawn by the window with paint_image()
+//! until the page under it changes; scrolling only moves strips. A strip crosses threads as
+//! bytes: the window (margin-reader strips.rs) makes the gpui image from them.
 use std::sync::Arc;
 
 /// Height of a strip in CSS px (512 physical px at scale 2).
@@ -16,8 +15,8 @@ pub const TILE_CSS: f32 = 256.0;
 /// @y to @y + @h over the whole window width, is the single colour @fill. The course
 /// document's text column is 60 % of a 1920 px window, so this saves 40 % of the pixels.
 ///
-/// A strip travels and waits packed (run-length coded, pack()); the window unpacks it into
-/// @image only while it is on screen, so only the strips in view cost their full size.
+/// A strip travels and waits packed (run-length coded, pack()); the window unpacks it into an
+/// image only while it is on screen, so only the strips in view cost their full size.
 #[derive(Clone)]
 pub struct Tile {
     pub key: u32,
@@ -31,22 +30,12 @@ pub struct Tile {
     /// size of the image in physical px
     pub px: (u32, u32),
     pub packed: Option<Arc<Vec<u32>>>,
-    pub image: Option<Arc<RenderImage>>,
 }
 
 impl Tile {
-    /// bytes() - memory held for the pixels: packed plus unpacked.
+    /// bytes() - memory held for the packed pixels.
     pub fn bytes(&self) -> usize {
-        self.packed.as_ref().map(|p| p.len() * 4).unwrap_or(0) + self.image.as_ref().map(|_| (self.px.0 * self.px.1 * 4) as usize).unwrap_or(0)
-    }
-
-    /// unpacked() - the image of the strip, made from the packed pixels if need be.
-    pub fn unpacked(&mut self) -> Option<Arc<RenderImage>> {
-        if self.image.is_none() {
-            let p = self.packed.as_ref()?;
-            self.image = Some(image_of(unpack_bytes(p, (self.px.0 * self.px.1) as usize), self.px.0, self.px.1));
-        }
-        self.image.clone()
+        self.packed.as_ref().map(|p| p.len() * 4).unwrap_or(0)
     }
 }
 
@@ -137,16 +126,6 @@ pub fn unpack_bytes(p: &[u32], n: usize) -> Vec<u8> {
         }
     }
     out
-}
-
-/// image_from_packed() - the image of packed pixels @w x @h (any thread).
-pub fn image_from_packed(p: &[u32], w: u32, h: u32) -> Arc<RenderImage> {
-    image_of(unpack_bytes(p, (w * h) as usize), w, h)
-}
-
-fn image_of(bytes: Vec<u8>, w: u32, h: u32) -> Arc<RenderImage> {
-    let buf = image::RgbaImage::from_raw(w, h, bytes).expect("buffer of w*h*4 bytes");
-    Arc::new(RenderImage::new(SmallVec::from_elem(image::Frame::new(buf), 1)))
 }
 
 /// inked() - the columns [x0, x1) of an RGBA strip that hold any pixel other than @bg,

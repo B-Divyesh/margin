@@ -1,0 +1,13 @@
+[package]
+name = "margin-proto"
+description = "What margin-native shares with Margin's server and web reader: design tokens, the ask turn, Claude's event kinds."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+serde_json.workspace = true

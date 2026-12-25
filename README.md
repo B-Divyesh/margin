@@ -4192,22 +4192,24 @@ in the own profile, and they are separate again after a change of this setting.
   a confirmation is answered in the web reader. Its cold start fails the 300 ms gate.
 
 Source files
-: `native/src/*.rs`; `native/README.md` is its full description (design, block-id parity,
-  measured gates, keys). It is a Cargo workspace of its own with its own `Cargo.lock`; the
-  server crate does not depend on it.
+: `native/crates/*/src/*.rs`, `native/bin/*/src/*.rs`; `native/README.md` is its full
+  description (design, crates, block-id parity, measured gates, keys). It is a Cargo workspace
+  of its own with its own `Cargo.lock`; the server crate does not depend on it. Only shell,
+  reader and the two binaries use gpui.
 
-    native/src/  main.rs      commands: window, blocks, edits, png, bench, shots
-                 worker.rs    document thread: read, split, lay out, paint strips
-                 engine.rs    Blitz document, colour scheme, fonts
-                 ui.rs        gpui window: strips, mark, outline, find, ask bar, versions
-                 client.rs    the Margin server: server.json, open, events, ask, edits
-                 ask.rs       turn state, status text, word difference
-                 edits.rs     Claude's edits placed as web/doc.js places them
+    native/crates/proto/    design tokens; the ask bar's turn state and status text
+    native/crates/client/   the Margin server: server.json, open, events, ask, edits
+    native/crates/doc/      document thread: read, split, lay out (Blitz), paint strips;
+                            block ids; Claude's edits placed as web/doc.js places them
+    native/crates/shell/    process set-up, theme, the gpui application and window
+    native/crates/reader/   gpui window: strips, mark, outline, find, ask bar, versions
+    native/bin/margin-native/   commands: window, blocks, edits, png
+    native/bin/margin-shots/    headless window checks (interact, ask) and the bench
 
 ### 13.1 Build and run
 
     cd native
-    cargo build --release                         # gpui, Blitz and wgpu: 8.5 min cold on 3 jobs
+    ./x build                                     # under the build lock; 16 min cold at -j2
     target/release/margin-native FILE             # .html .htm .md .markdown .txt .pdf
     target/release/margin-native FILE --dark      # or --light; without either it follows the system
     target/release/margin-native FILE --no-server # read only: no ask bar, edits from the store
@@ -4244,7 +4246,7 @@ from the window counts as the reader's own.
 
 ### 13.2 The end-to-end check
 
-`shots --ask` drives the real window, drawn by gpui's headless renderer, against a Margin
+`margin-shots --ask` (`native/x shots ask`) drives the real window, drawn by gpui's headless renderer, against a Margin
 server of its own with `test/mock-claude.js` as Claude. It refuses to run unless every Margin
 directory and the port are named, so the reader's server, store and settings are never used:
 
@@ -4253,7 +4255,7 @@ directory and the port are named, so the reader's server, store and settings are
     MARGIN_PORT=0 MARGIN_STATE_DIR=$S/state MARGIN_DATA_DIR=$S/data \
     MARGIN_CONFIG_DIR=$S/config MARGIN_CACHE_DIR=$S/cache \
     MARGIN_BIN=$R/target/release/margin MARGIN_CLAUDE_CMD="node $R/test/mock-claude.js" \
-    GPUI_HEADLESS=1 target/release/margin-native shots $R/test/fixtures/sample.html $S/out \
+    GPUI_HEADLESS=1 target/release/margin-shots $R/test/fixtures/sample.html $S/out \
         --w 1280 --h 900 --ask
 
 Warning: run `shots` only with `GPUI_HEADLESS=1` and with the display variables unset, as

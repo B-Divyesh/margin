@@ -1,5 +1,5 @@
-//! ui.rs - the window: painted strips of the page, the passage mark, outline, find, selection,
-//! and the ask bar.
+//! margin-reader - the Reader view: painted strips of the page, the passage mark, outline,
+//! find, selection, the versions and the ask bar.
 //!
 //! Keys (as in Margin's web reader where they exist):
 //!
@@ -18,99 +18,59 @@
 //!     h                  hide Claude's edits, or show them again
 //!     Ctrl+Q, Ctrl+W     quit (also while a bar or panel is open)
 //!
-//! The page itself is never drawn here: strips arrive from the document thread (worker.rs)
-//! as images and are placed with paint_image(). Everything else is gpui: the mark is a quad,
-//! the outline, the find bar, the ask bar and the versions are elements, measured and
-//! coloured by the design tokens (tokens.rs).
-use crate::ask::{self, Op, Turn};
-use crate::client::{self, Net, Req};
-use crate::edits::Version;
-use crate::engine::{BlockBox, Heading, Opts, SCHEME_WAIT};
-use crate::source::Kind;
-use crate::tiles::{TILE_CSS, Tile};
-use crate::tokens as tok;
-use crate::worker::{self, Cmd, EditCmd, Ev};
+//! The page itself is never drawn here: strips arrive from the document thread (margin-doc
+//! worker.rs) as packed bytes, become images while they are on screen (strips.rs) and are
+//! placed with paint_image(). Everything else is gpui: the mark is a quad, the outline, the
+//! find bar, the ask bar and the versions are elements, measured and coloured by the design
+//! tokens (margin-proto tokens.rs, margin-shell theme.rs).
+//!
+//! The window hears two sources: the document thread (Ev) and the Margin server (Net, from
+//! margin-client), each on a channel of its own (Event).
+pub mod strips;
+
 use futures::StreamExt;
-use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender};
+use futures::channel::mpsc::UnboundedReceiver;
 use gpui::{
-    App, Bounds, BoxShadow, ClipboardItem, Context, Corners, FocusHandle, FontWeight, HighlightStyle, Hsla, IndentAdjustment, KeyDownEvent, LineFragment, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Render, ScrollDelta, ScrollEvent, ScrollHandle, SharedString,
-    StrikethroughStyle, StyledText, TextRun, UnderlineStyle, Window, WindowAppearance, WindowBounds, WindowOptions, canvas, div, fill, font, point, prelude::*, px, rgb, size,
+    App, Bounds, ClipboardItem, Context, Corners, FocusHandle, FontWeight, HighlightStyle, Hsla, IndentAdjustment, KeyDownEvent, LineFragment, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Render, ScrollDelta, ScrollEvent, ScrollHandle, SharedString,
+    StrikethroughStyle, StyledText, TextRun, UnderlineStyle, Window, WindowAppearance, canvas, div, fill, font, point, prelude::*, px, rgb, size,
 };
+use margin_client::{self as client, Net, Req};
+use margin_doc::edits::Version;
+use margin_doc::engine::{BlockBox, Heading, Opts, SCHEME_WAIT};
+use margin_doc::outline::{heading_number, outline_width};
+use margin_doc::source::Kind;
+use margin_doc::tiles::TILE_CSS;
+use margin_doc::worker::{self, Cmd, EditCmd, Ev};
+use margin_proto::ask::{self, Op, Turn};
+use margin_proto::tokens as tok;
+use margin_shell::theme::{Theme, raised, theme, ty};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Instant;
+use strips::Strip;
 
-/// Theme - the colours of the window's own elements: design/tokens.json (tokens.rs) for the
-/// interface, and the page's default ground where no strip is drawn.
-pub struct Theme {
-    /// the ground of a page without colours of its own (engine.rs paints the same)
-    pub bg: Hsla,
-    pub chrome: Hsla,
-    pub raised: Hsla,
-    pub hover: Hsla,
-    pub press: Hsla,
-    pub rule: Hsla,
-    pub ink: Hsla,
-    pub ink2: Hsla,
-    pub accent: Hsla,
-    pub mark: Hsla,
-    pub shade1: Hsla,
-    pub shade2: Hsla,
+/// Event - what the window hears: the document thread, or the Margin server.
+pub enum Event {
+    Doc(Ev),
+    Net(Net),
 }
 
-pub fn theme(dark: bool) -> Theme {
-    let c = tok::colors(dark);
-    let h = |v: u32| -> Hsla { rgb(v).into() };
-    let black = |a: f32| -> Hsla { gpui::Rgba { r: 0.0, g: 0.0, b: 0.0, a }.into() };
-    Theme {
-        bg: h(if dark { 0x121212 } else { 0xffffff }),
-        chrome: h(c.chrome),
-        raised: h(c.raised),
-        hover: h(c.hover),
-        press: h(c.press),
-        rule: h(c.rule),
-        ink: h(c.ink),
-        ink2: h(c.ink2),
-        accent: h(c.accent),
-        mark: h(c.mark),
-        shade1: black(c.shade1),
-        shade2: black(c.shade2),
+/// Inbox - the window's two channels, for a harness that delivers the events itself
+/// (Reader::new() with @pump false).
+pub struct Inbox {
+    pub doc: UnboundedReceiver<Ev>,
+    pub net: Option<UnboundedReceiver<Net>>,
+}
+
+impl Inbox {
+    /// try_recv() - an event that is waiting, the document thread's first; None when none is.
+    pub fn try_recv(&mut self) -> Option<Event> {
+        if let Ok(e) = self.doc.try_recv() {
+            return Some(Event::Doc(e));
+        }
+        self.net.as_mut().and_then(|n| n.try_recv().ok()).map(Event::Net)
     }
-}
-
-/// raised() - the shadow of a panel above the page (tokens shadow.raised:
-/// 0 1px 2px shade-1, 0 8px 24px shade-2).
-fn raised(t: &Theme) -> Vec<BoxShadow> {
-    let s = |y: f32, blur: f32, color: Hsla| BoxShadow { color, offset: point(px(0.0), px(y)), blur_radius: px(blur), spread_radius: px(0.0), inset: false };
-    vec![s(1.0, 2.0, t.shade1), s(tok::S2, tok::S6, t.shade2)]
-}
-
-/// ty() - set @d in the type style @t of the interface face (tokens type).
-fn ty<E: Styled>(d: E, t: tok::Type) -> E {
-    d.font_family(tok::UI_FACE).text_size(px(t.size)).line_height(px(t.line)).font_weight(FontWeight(t.weight))
-}
-
-/// heading_number() - split a heading into its number and its title: "3.2 Second step"
-/// into ("3.2", "Second step"), "4. Results" into ("4.", "Results"), "A.1 Proofs" into
-/// ("A.1", "Proofs").
-///
-/// Return: None for a heading without a number ("Part I. Basics", "A tour").
-pub fn heading_number(text: &str) -> Option<(&str, &str)> {
-    let (num, rest) = text.trim().split_once(char::is_whitespace)?;
-    let rest = rest.trim_start();
-    if rest.is_empty() || num.len() > 12 {
-        return None;
-    }
-    // digits and dots, a digit first ("1.", "2.3.4"); or a capital letter and a dot, then
-    // digits and dots ("A.", "B.2")
-    let digits = |s: &str| s.chars().all(|c| c.is_ascii_digit() || c == '.') && !s.contains("..");
-    let ok = match num.as_bytes() {
-        [d, ..] if d.is_ascii_digit() => digits(num),
-        [l, b'.', ..] if l.is_ascii_uppercase() => digits(&num[2..]),
-        _ => false,
-    };
-    ok.then_some((num, rest))
 }
 
 /// OutlineFit - the outline panel measured for its entries: the width that shows the longest
@@ -160,14 +120,6 @@ fn entry_type(level: u8) -> tok::Type {
     if level <= 2 { tok::T_STRONG } else { tok::T_UI }
 }
 
-/// outline_width() - the panel width for entries that ask for @want px in a window @view_w
-/// wide: @want within [width.side-min, 40 % of the window], never wider than the window.
-pub fn outline_width(want: f32, view_w: f32) -> f32 {
-    let lo = tok::W_SIDE_MIN;
-    let hi = (view_w * 0.4).max(lo);
-    want.clamp(lo, hi).min(view_w).ceil()
-}
-
 #[derive(Default)]
 pub struct Find {
     pub query: String,
@@ -196,14 +148,13 @@ pub struct Trace {
 pub struct Pre {
     pub handle: worker::Handle,
     pub rx: UnboundedReceiver<Ev>,
-    pub tx: UnboundedSender<Ev>,
     pub opts: Opts,
 }
 
 /// prespawn() - start laying out @path for a window of @opts' size before gpui is up.
 pub fn prespawn(path: PathBuf, opts: Opts) -> Pre {
     let (tx, rx) = futures::channel::mpsc::unbounded();
-    Pre { handle: worker::spawn(path, opts.clone(), tx.clone()), rx, tx, opts }
+    Pre { handle: worker::spawn(path, opts.clone(), tx), rx, opts }
 }
 
 pub struct Reader {
@@ -212,7 +163,7 @@ pub struct Reader {
     path: PathBuf,
     pub title: String,
     pub kind: Kind,
-    pub tiles: HashMap<u32, Tile>,
+    pub tiles: HashMap<u32, Strip>,
     pub height: f32,
     page_w: f32,
     pub scroll: f32,
@@ -267,7 +218,7 @@ pub struct Reader {
     asked_at: usize,
     /// the edit the reader clicked last: x takes that one
     clicked_edit: Option<String>,
-    /// the server thread (client.rs), when the window talks to Margin
+    /// the server thread (margin-client), when the window talks to Margin
     client: Option<client::Client>,
     /// the document's id in Margin, once it is open there
     pub doc_id: Option<String>,
@@ -283,8 +234,6 @@ pub struct Reader {
     pub versions: Option<Versions>,
     /// what happened with Claude's edits, one line each (the ask harness reads it)
     pub journal: Vec<String>,
-    /// the sender into the window's event queue, for the server thread
-    tx: Option<UnboundedSender<Ev>>,
 }
 
 impl Reader {
@@ -293,8 +242,8 @@ impl Reader {
     ///
     /// @pre: a document thread started before the window (prespawn()), so that the page is
     /// laid out while gpui brings up the GPU; it is told the real window size here.
-    pub fn new(path: PathBuf, opts: Opts, pre: Option<Pre>, window: &mut Window, cx: &mut Context<Self>, pump: bool) -> (Self, Option<UnboundedReceiver<Ev>>) {
-        let t0 = *crate::START.get_or_init(Instant::now);
+    pub fn new(path: PathBuf, opts: Opts, pre: Option<Pre>, window: &mut Window, cx: &mut Context<Self>, pump: bool) -> (Self, Option<Inbox>) {
+        let t0 = *margin_shell::START.get_or_init(Instant::now);
         let vs = window.viewport_size();
         let scale = window.scale_factor();
         let fixed = opts.fixed_scheme;
@@ -303,7 +252,7 @@ impl Reader {
         let asked = if fixed { None } else { pre.as_ref().and_then(|p| p.opts.scheme.as_ref()).and_then(|s| s.wait(SCHEME_WAIT)) };
         let dark = if fixed { opts.dark } else { asked.unwrap_or_else(|| matches!(window.appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark)) };
         let mut generation = 0;
-        let (handle, rx, tx) = match pre {
+        let (handle, rx) = match pre {
             Some(p) => {
                 let (w, h): (f32, f32) = (vs.width.into(), vs.height.into());
                 let pre_dark = if fixed { p.opts.dark } else { p.opts.scheme.as_ref().and_then(|s| s.wait(SCHEME_WAIT)).unwrap_or(p.opts.dark) };
@@ -318,19 +267,31 @@ impl Reader {
                 if dark != pre_dark {
                     let _ = p.handle.tx.send(Cmd::Dark(dark, generation));
                 }
-                (p.handle, p.rx, p.tx)
+                (p.handle, p.rx)
             }
             None => {
                 let opts = Opts { width_css: vs.width.into(), height_css: vs.height.into(), scale, dark, ..opts.clone() };
                 let (tx, rx) = futures::channel::mpsc::unbounded();
-                (worker::spawn(path.clone(), opts, tx.clone()), rx, tx)
+                (worker::spawn(path.clone(), opts, tx), rx)
             }
         };
         let opts = Opts { width_css: vs.width.into(), height_css: vs.height.into(), scale, dark, ..opts };
-        let rx = if pump {
+        // the window is a page of the Margin server: open the document there (PDF: no); what
+        // the server says comes on a channel of its own
+        let (client, net) = if opts.margin && margin_doc::source::kind_of(&path) != Kind::Pdf {
+            let (tx, rx) = futures::channel::mpsc::unbounded();
+            (Some(client::start(path.clone(), opts.start_margin, tx)), Some(rx))
+        } else {
+            (None, None)
+        };
+        let inbox = if pump {
             cx.spawn_in(window, async move |this, cx| {
-                let mut rx = rx;
-                while let Some(ev) = rx.next().await {
+                let doc = rx.map(Event::Doc);
+                let mut all = match net {
+                    Some(net) => futures::stream::select(doc, net.map(Event::Net)).boxed(),
+                    None => doc.boxed(),
+                };
+                while let Some(ev) = all.next().await {
                     if this.update(cx, |r, cx| r.on_event(ev, cx)).is_err() {
                         break;
                     }
@@ -339,7 +300,7 @@ impl Reader {
             .detach();
             None
         } else {
-            Some(rx)
+            Some(Inbox { doc: rx, net })
         };
         cx.observe_window_appearance(window, move |r: &mut Reader, window, cx| {
             if fixed {
@@ -356,8 +317,6 @@ impl Reader {
         .detach();
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        // the window is a page of the Margin server: open the document there (PDF: no)
-        let client = (opts.margin && crate::source::kind_of(&path) != Kind::Pdf).then(|| client::start(path.clone(), opts.start_margin, tx.clone()));
         let r = Reader {
             focus,
             handle: Some(handle),
@@ -411,9 +370,8 @@ impl Reader {
             removed: vec![],
             versions: None,
             journal: vec![],
-            tx: Some(tx),
         };
-        (r, rx)
+        (r, inbox)
     }
 
     /// new_gen() - the page is laid out again for another width or scheme: drop every strip.
@@ -438,7 +396,17 @@ impl Reader {
         self.journal.push(line);
     }
 
-    pub fn on_event(&mut self, ev: Ev, cx: &mut Context<Self>) {
+    /// on_event() - one event from either source.
+    pub fn on_event(&mut self, ev: Event, cx: &mut Context<Self>) {
+        match ev {
+            Event::Doc(ev) => self.on_doc(ev, cx),
+            Event::Net(n) => self.on_net(n),
+        }
+        cx.notify();
+    }
+
+    /// on_doc() - an event of the document thread.
+    fn on_doc(&mut self, ev: Ev, cx: &mut Context<Self>) {
         match ev {
             Ev::Ready { title, kind } => {
                 self.title = title;
@@ -462,7 +430,7 @@ impl Reader {
             }
             Ev::Tile(t) => {
                 if t.generation == self.generation {
-                    self.tiles.insert(t.key, t);
+                    self.tiles.insert(t.key, Strip::new(t));
                 }
             }
             Ev::Evict(keys) => {
@@ -560,9 +528,7 @@ impl Reader {
                     self.send(Cmd::Edit(EditCmd::Versions(v.block.clone())));
                 }
             }
-            Ev::Net(n) => self.on_net(n),
         }
-        cx.notify();
     }
 
     // ---------------------------------------------------------------- Margin
@@ -695,7 +661,7 @@ impl Reader {
                         if let Some(i) = self.boxes.iter().position(|x| x.id == b) {
                             self.set_mark(Some(i));
                         }
-                        let caption = crate::edits::strip_tags(&content);
+                        let caption = margin_doc::edits::strip_tags(&content);
                         if !caption.trim().is_empty() {
                             self.turn_line = Some(caption.trim().to_string());
                         }
@@ -1361,7 +1327,7 @@ impl Reader {
         let about = match self.focus_block() {
             Some((id, src)) => {
                 let b = self.boxes.iter().find(|b| b.id == id);
-                let words: String = b.map(|b| crate::ask::shown_words(&b.tag, &b.words).chars().take(70).collect()).unwrap_or_default();
+                let words: String = b.map(|b| ask::shown_words(&b.tag, &b.words).chars().take(70).collect()).unwrap_or_default();
                 format!("{} · {}{}", if src == "click" { "Marked" } else { "On the reading line" }, words, if b.is_some_and(|b| b.words.chars().count() > 70) { " …" } else { "" })
             }
             None => "Nothing to ask about yet".into(),
@@ -1461,7 +1427,7 @@ impl Reader {
                 "Author's text".into()
             } else {
                 let q = if x.question.is_empty() { String::new() } else { format!(" · “{}”", x.question.chars().take(60).collect::<String>()) };
-                format!("Claude · {}{q}", crate::edits::stamp(x.t, crate::edits::now_ms()))
+                format!("Claude · {}{q}", margin_doc::edits::stamp(x.t, margin_doc::edits::now_ms()))
             }
         };
         let rows = v.list.iter().enumerate().map(|(i, x)| {
@@ -1478,7 +1444,7 @@ impl Reader {
         let b = v.sel;
         let a = if b > 0 { b - 1 } else { (b + 1).min(v.list.len() - 1) };
         let (before, after) = (&v.list[a], &v.list[b]);
-        let (da, db) = crate::ask::diff(&before.text, &after.text);
+        let (da, db) = margin_doc::diff::diff(&before.text, &after.text);
         let c = tok::colors(self.dark);
         let (del, ins): (Hsla, Hsla) = (rgb(c.del).into(), rgb(c.ins).into());
         let out_hl: Vec<(std::ops::Range<usize>, HighlightStyle)> = da.into_iter().filter(|w| !w.1).map(|w| (w.0, HighlightStyle { background_color: Some(del), strikethrough: Some(StrikethroughStyle { thickness: px(tok::L_HAIR), color: Some(t.ink) }), ..Default::default() })).collect();
@@ -1535,7 +1501,7 @@ impl Render for Reader {
             // the next start lays the page out at this size from the first frame (sys.rs); a
             // tiling compositor resizes rarely, so the file is written on each change
             if self.remember_size {
-                crate::sys::save_size(v.0, v.1, v.2);
+                margin_doc::sys::save_size(v.0, v.1, v.2);
                 self.size_saved = true;
             }
             self.view = v;
@@ -1576,7 +1542,7 @@ impl Render for Reader {
         // A strip about to enter the window (a third of a strip above, one strip below) is
         // unpacked on the background executor, so that render() itself rarely unpacks; one
         // that is in view and not ready is unpacked here, so nothing is ever left blank.
-        let mut draw: Vec<Tile> = vec![];
+        let mut draw: Vec<Strip> = vec![];
         let t_unpack = Instant::now();
         let mut unpacked = false;
         let (ahead0, ahead1) = (scroll - TILE_CSS / 3.0, scroll + vh + TILE_CSS);
@@ -1605,7 +1571,7 @@ impl Render for Reader {
             let Some(packed) = tl.packed.clone() else { continue };
             let mine = packed.clone();
             let (w, h) = tl.px;
-            let job = cx.background_spawn(async move { crate::tiles::image_from_packed(&packed, w, h) });
+            let job = cx.background_spawn(async move { strips::image_from_packed(&packed, w, h) });
             cx.spawn(async move |this, cx| {
                 let img = job.await;
                 let _ = this.update(cx, |r, _cx| {
@@ -1746,7 +1712,6 @@ impl Drop for Reader {
         }
         // the server thread first: its event stream ends with the window
         self.client = None;
-        self.tx = None;
     }
 }
 
@@ -1760,7 +1725,7 @@ pub fn trace_json(r: &Reader) -> serde_json::Value {
 }
 
 /// run() - open a window on the file named on the command line.
-pub fn run(args: crate::Args) -> Result<(), String> {
+pub fn run(args: margin_doc::cmd::Args) -> Result<(), String> {
     let path = PathBuf::from(args.pos.first().ok_or("missing FILE")?);
     if !path.exists() {
         return Err(format!("{}: no such file", path.display()));
@@ -1769,84 +1734,20 @@ pub fn run(args: crate::Args) -> Result<(), String> {
     // (the compositor picks it; the window asks for 1280x1000 CSS px when there is none) and
     // in the desktop's colour scheme, asked on a thread now (sys.rs). A wrong guess costs a
     // second layout, never a frame of the old one (Ev::Tile generations).
-    let (w, h, scale) = crate::sys::last_size().unwrap_or((1280.0, 1000.0, args.opts.scale));
-    let scheme = (!args.opts.fixed_scheme).then(crate::sys::SchemeProbe::start);
+    let (w, h, scale) = margin_doc::sys::last_size().unwrap_or((1280.0, 1000.0, args.opts.scale));
+    let scheme = (!args.opts.fixed_scheme).then(margin_doc::sys::SchemeProbe::start);
     // the window asks Claude through Margin unless --no-server; an --edits file is a fixed
     // set of edits to look at, read alone
     let margin = args.opts.edits.is_none() && !args.flags.iter().any(|f| f == "--no-server");
     let opts = Opts { width_css: w, height_css: h, scale, scheme, auto_edits: args.opts.edits.is_none() && args.auto_edits != Some(false), margin, start_margin: margin, ..args.opts.clone() };
-    let pre = std::cell::RefCell::new(Some(prespawn(path.clone(), opts.clone())));
-    let failed = std::rc::Rc::new(std::cell::Cell::new(false));
-    let failed2 = failed.clone();
-    gpui_platform::application().run(move |cx: &mut App| {
-        let _ = cx.text_system().add_fonts(crate::fonts::ui_fonts());
-        let bounds = Bounds::centered(None, size(px(1280.0), px(1000.0)), cx);
-        let title = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let opened = cx.open_window(
-            WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), app_id: Some("margin-native".into()), titlebar: Some(gpui::TitlebarOptions { title: Some(format!("{title} · Margin").into()), ..Default::default() }), ..Default::default() },
-            {
-                let (path, opts, pre) = (path.clone(), opts.clone(), pre.borrow_mut().take());
-                move |window, cx| {
-                    cx.new(|cx| {
-                        let mut r = Reader::new(path, opts, pre, window, cx, true).0;
-                        r.remember_size = true;
-                        r
-                    })
-                }
-            },
-        );
-        // A window that cannot open (no GPU presentation: Vulkan on an X server without DRI3,
-        // a broken driver) must not leave a process without a window: say why and quit with
-        // a failure, so that scripts and launchers see it.
-        let failed = failed2.clone();
-        cx.spawn(async move |cx| {
-            if let Err(e) = opened.await {
-                eprintln!("margin-native: cannot open a window: {e:#}");
-                eprintln!("margin-native: MARGIN_NATIVE_GL=1 lets wgpu try OpenGL as well");
-                failed.set(true);
-                cx.update(|cx| cx.quit());
-            }
+    let pre = prespawn(path.clone(), opts.clone());
+    let title = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let window = margin_shell::app::AppWindow { app_id: "margin-native", title: format!("{title} · Margin"), fonts: margin_doc::fonts::ui_fonts() };
+    margin_shell::app::run(window, move |window, cx| {
+        cx.new(|cx| {
+            let mut r = Reader::new(path, opts, Some(pre), window, cx, true).0;
+            r.remember_size = true;
+            r
         })
-        .detach();
-        cx.activate(true);
-    });
-    if failed.get() {
-        std::process::exit(1);
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn heading_numbers_are_split_from_titles() {
-        assert_eq!(heading_number("3.2 Second step: the rule"), Some(("3.2", "Second step: the rule")));
-        assert_eq!(heading_number("4. Results"), Some(("4.", "Results")));
-        assert_eq!(heading_number("10.12  Two spaces"), Some(("10.12", "Two spaces")));
-        assert_eq!(heading_number("A.1 Proofs"), Some(("A.1", "Proofs")));
-        assert_eq!(heading_number("B. Glossary"), Some(("B.", "Glossary")));
-        // not numbers: words, a part, a year in a title, a number alone
-        assert_eq!(heading_number("Part I. Basics"), None);
-        assert_eq!(heading_number("A tour of the code"), None);
-        assert_eq!(heading_number("I/O and memory"), None);
-        assert_eq!(heading_number("1..2 ranges"), None);
-        assert_eq!(heading_number("7."), None);
-        assert_eq!(heading_number("A title without a number"), None);
-    }
-
-    #[test]
-    fn the_outline_fits_its_entries_within_limits() {
-        // what the entries ask, while it is within [280, 40 % of the window]
-        assert_eq!(outline_width(390.0, 1280.0), 390.0);
-        assert_eq!(outline_width(390.4, 1920.0), 391.0);
-        // never narrower than width.side-min
-        assert_eq!(outline_width(150.0, 1920.0), tok::W_SIDE_MIN);
-        // never wider than 40 % of the window, the longest entries wrap
-        assert_eq!(outline_width(700.0, 1280.0), 512.0);
-        // a narrow window: side-min wins over 40 %, the window wins over side-min
-        assert_eq!(outline_width(500.0, 600.0), tok::W_SIDE_MIN);
-        assert_eq!(outline_width(500.0, 200.0), 200.0);
-    }
+    })
 }

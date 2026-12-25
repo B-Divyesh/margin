@@ -1,0 +1,48 @@
+#!/usr/bin/env python3
+"""memlog - log the memory of a build in a systemd slice and scope, once a second.
+
+    memlog SLICE_DIR SCOPE OUT      (native-plan 3.3: the first cold build without LTO)
+
+SLICE_DIR is the slice's cgroup directory (on this machine
+/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/build.slice); SCOPE names a scope
+in it, as given to ``systemd-run --scope --unit=SCOPE``. Each second appends to OUT: seconds
+since start, the slice's memory.current and its peak since start (a write to memory.peak
+resets it for this reader alone, kernel 6.12 and later), the scope's memory.current and
+memory.peak, all in MB, and the oom_kill counts of slice and scope. It stops 5 s after the
+scope has gone, and prints the peaks.
+"""
+import os, sys, time
+
+slice_dir, scope, out = sys.argv[1], sys.argv[2], sys.argv[3]
+sc = os.path.join(slice_dir, scope if scope.endswith(".scope") else scope + ".scope")
+peak_fd = os.open(os.path.join(slice_dir, "memory.peak"), os.O_RDWR)
+os.write(peak_fd, b"reset")
+
+
+def read(path, key=None):
+    try:
+        text = open(path).read()
+    except OSError:
+        return None
+    if key is None:
+        return int(text.split()[0])
+    return next((int(l.split()[1]) for l in text.splitlines() if l.startswith(key + " ")), 0)
+
+
+mb = lambda b: f"{b / 1048576:.0f}" if b is not None else "-"
+t0, seen, gone_at, top = time.monotonic(), False, None, [0, 0]
+with open(out, "a") as f:
+    f.write("seconds\tslice_mb\tslice_peak_mb\tscope_mb\tscope_peak_mb\tslice_oom_kill\tscope_oom_kill\n")
+    while True:
+        slice_peak = int(os.pread(peak_fd, 64, 0).split()[0])
+        scope_peak = read(sc + "/memory.peak")
+        seen |= scope_peak is not None
+        top = [max(top[0], slice_peak), max(top[1], scope_peak or 0)]
+        f.write(f"{time.monotonic() - t0:.0f}\t{mb(read(slice_dir + '/memory.current'))}\t{mb(slice_peak)}\t{mb(read(sc + '/memory.current'))}\t{mb(scope_peak)}\t{read(slice_dir + '/memory.events', 'oom_kill')}\t{read(sc + '/memory.events', 'oom_kill')}\n")
+        f.flush()
+        if seen and scope_peak is None:
+            gone_at = gone_at or time.monotonic()
+            if time.monotonic() - gone_at > 5:
+                break
+        time.sleep(1)
+print(f"memlog: slice peak {top[0] / 1048576:.0f} MB, scope peak {top[1] / 1048576:.0f} MB")

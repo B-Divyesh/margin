@@ -1,7 +1,7 @@
 //! tokens.rs - the design tokens (design/tokens.json) that the window's own elements use.
 //!
 //! The outline, the find bar, the ask bar, the versions and the status line are drawn by gpui
-//! (ui.rs), not by the page, so they take their lengths, type and colours from here. The values
+//! (margin-reader, margin-shell), not by the page, so they take their lengths, type and colours from here. The values
 //! are copied as constants; the unit test below reads design/tokens.json and fails when one of
 //! them differs from it. Lengths are logical px.
 
@@ -117,7 +117,7 @@ mod tests {
     use serde_json::Value;
 
     fn tokens() -> Value {
-        serde_json::from_str(include_str!("../../design/tokens.json")).expect("design/tokens.json parses")
+        serde_json::from_str(include_str!("../../../../design/tokens.json")).expect("design/tokens.json parses")
     }
 
     fn num(v: &Value, path: &[&str]) -> f32 {

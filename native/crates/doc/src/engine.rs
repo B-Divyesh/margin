@@ -38,12 +38,15 @@ pub struct Opts {
     pub edits: Option<std::path::PathBuf>,
     /// Without --edits, read the edits Margin stored for this document (store::edits_path()).
     pub auto_edits: bool,
+    /// Margin's data directory for auto_edits; None: the one the environment names
+    /// (store.rs data_dir()). The parity tests name a scratch one.
+    pub data_dir: Option<std::path::PathBuf>,
     /// --dark or --light was given: do not follow the system's colour scheme.
     pub fixed_scheme: bool,
     /// The desktop's colour scheme, being asked (sys.rs); open() waits for it after reading
     /// the file, so that the page is laid out once, in the scheme the window will have.
     pub scheme: Option<std::sync::Arc<crate::sys::SchemeProbe>>,
-    /// The window opens the document through the Margin server (client.rs), to ask Claude.
+    /// The window opens the document through the Margin server (margin-client), to ask Claude.
     pub margin: bool,
     /// ... and starts `margin serve` when no server runs.
     pub start_margin: bool,
@@ -66,7 +69,7 @@ pub const MAX_PART: usize = 512 * 1024;
 
 impl Default for Opts {
     fn default() -> Self {
-        Self { width_css: 1920.0, height_css: 1080.0, scale: 2.0, dark: false, chunked: true, edits: None, auto_edits: false, fixed_scheme: false, scheme: None, margin: false, start_margin: false }
+        Self { width_css: 1920.0, height_css: 1080.0, scale: 2.0, dark: false, chunked: true, edits: None, auto_edits: false, data_dir: None, fixed_scheme: false, scheme: None, margin: false, start_margin: false }
     }
 }
 
@@ -190,7 +193,7 @@ impl Engine {
         }
 
         // A bad edits file is reported, not fatal: the document opens without the edits.
-        let edits_from = opts.edits.clone().or_else(|| opts.auto_edits.then(|| crate::store::edits_path(&src.path)).flatten());
+        let edits_from = opts.edits.clone().or_else(|| opts.auto_edits.then(|| crate::store::edits_path_in(opts.data_dir.clone(), &src.path)).flatten());
         let (edits, edits_error) = match &edits_from {
             Some(p) => match Edits::load(p) {
                 Ok(e) => (e, None),

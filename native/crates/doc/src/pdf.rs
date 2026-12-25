@@ -89,6 +89,6 @@ impl PdfDoc {
         let (w, h) = (pix.width() as u32, pix.height() as u32);
         let rgba: Vec<u8> = pix.data_as_u8_slice().to_vec();
         let (cw, ch) = (pw * self.zoom, ph * self.zoom);
-        Some(Tile { key, generation: 0, x: ((self.view_w - cw) / 2.0).max(0.0), y: self.tops[i], w: cw, h: ch, fill: 0, px: (w, h), packed: Some(to_packed(&rgba, w, h, 0, w)), image: None })
+        Some(Tile { key, generation: 0, x: ((self.view_w - cw) / 2.0).max(0.0), y: self.tops[i], w: cw, h: ch, fill: 0, px: (w, h), packed: Some(to_packed(&rgba, w, h, 0, w)) })
     }
 }

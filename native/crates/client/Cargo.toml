@@ -1,0 +1,15 @@
+[package]
+name = "margin-client"
+description = "margin-native as a page of the Margin server: requests and the document's event stream."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+futures.workspace = true
+libc.workspace = true
+serde_json.workspace = true

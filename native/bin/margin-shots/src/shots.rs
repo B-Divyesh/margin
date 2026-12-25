@@ -1,6 +1,6 @@
 //! shots.rs - the real window drawn offscreen by gpui's headless GPU renderer.
 //!
-//!     margin-native shots FILE OUTDIR [--dark] [--w 1920 --h 1080] [--edits E.json]
+//!     margin-shots FILE OUTDIR [--dark] [--w 1920 --h 1080] [--edits E.json]
 //!         [--interact] [--ask]
 //!
 //! --ask asks Claude through a Margin server of its own (MARGIN_BIN serve, MARGIN_CLAUDE_CMD
@@ -10,12 +10,10 @@
 //! so no window appears on any display. Writes OUTDIR/{light,dark}-top.png and one PNG per
 //! figure-heavy place, then scrolls 240 frames and reports the time gpui spends per frame
 //! building the scene (window.draw) and the time to render it on the GPU with read-back.
-use crate::Args;
-use crate::bench::pss_kb;
-use crate::ui::Reader;
-use crate::worker::Ev;
-use futures::channel::mpsc::UnboundedReceiver;
 use gpui::{AppContext, HeadlessAppContext, WindowHandle, px, size};
+use margin_doc::cmd::Args;
+use margin_doc::mem::{gpu_kb, mem, others_running, pss_kb, rollup, smaps_anon, smaps_top};
+use margin_reader::{Inbox, Reader};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -23,9 +21,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-fn pump(cx: &mut HeadlessAppContext, win: WindowHandle<Reader>, rx: &mut UnboundedReceiver<Ev>) -> usize {
+fn pump(cx: &mut HeadlessAppContext, win: WindowHandle<Reader>, rx: &mut Inbox) -> usize {
     let mut n = 0;
-    while let Ok(ev) = rx.try_recv() {
+    while let Some(ev) = rx.try_recv() {
         n += 1;
         let _ = win.update(cx, |r, _w, cx| r.on_event(ev, cx));
     }
@@ -41,15 +39,15 @@ fn covered(r: &Reader, vh: f32) -> bool {
     if r.height <= 0.0 {
         return false;
     }
-    if r.kind == crate::source::Kind::Pdf {
+    if r.kind == margin_doc::source::Kind::Pdf {
         // pages are keyed by page number; one page on screen is enough here
         return r.tiles.values().any(|t| t.y < r.scroll + vh && t.y + t.h > r.scroll);
     }
-    let need = crate::tiles::tiles_in(r.scroll, r.scroll + vh, r.height);
+    let need = margin_doc::tiles::tiles_in(r.scroll, r.scroll + vh, r.height);
     need.clone().all(|k| r.tiles.contains_key(&k)) && !need.is_empty()
 }
 
-fn settle(cx: &mut HeadlessAppContext, win: WindowHandle<Reader>, rx: &mut UnboundedReceiver<Ev>, vh: f32, need_loaded: bool) {
+fn settle(cx: &mut HeadlessAppContext, win: WindowHandle<Reader>, rx: &mut Inbox, vh: f32, need_loaded: bool) {
     let t = Instant::now();
     let mut quiet = Instant::now();
     while t.elapsed() < Duration::from_secs(20) {
@@ -89,7 +87,7 @@ fn pct(v: &mut [f64], p: f64) -> f64 {
     v[((v.len() - 1) as f64 * p).round() as usize]
 }
 
-fn key(cx: &mut HeadlessAppContext, win: WindowHandle<Reader>, rx: &mut UnboundedReceiver<Ev>, k: &'static str) {
+fn key(cx: &mut HeadlessAppContext, win: WindowHandle<Reader>, rx: &mut Inbox, k: &'static str) {
     frame(cx, win);
     let _ = cx.update_window(win.into(), |_, window, cx| {
         window.dispatch_keystroke(gpui::Keystroke::parse(k).expect("keystroke"), cx);
@@ -119,7 +117,7 @@ fn pct_or(v: &[f64], p: f64) -> f64 {
 /// color.dark.accent) in a capture.
 fn accent_pixels(img: &image::RgbaImage) -> usize {
     let near = |[r, g, b, _]: [u8; 4], c: u32, d: u8| r.abs_diff((c >> 16) as u8) < d && g.abs_diff((c >> 8) as u8) < d && b.abs_diff(c as u8) < d;
-    img.pixels().filter(|p| near(p.0, crate::tokens::LIGHT.accent, 12) || near(p.0, crate::tokens::DARK.accent, 10)).count()
+    img.pixels().filter(|p| near(p.0, margin_proto::tokens::LIGHT.accent, 12) || near(p.0, margin_proto::tokens::DARK.accent, 10)).count()
 }
 
 /// scrim_check() - how far the page shows through the scrim beside the outline: the pixels of
@@ -157,7 +155,7 @@ fn check(ok: bool, what: &str, fails: &mut usize) {
 }
 
 /// interact() - use the window as a person would: keys, wheel, mouse drag, clipboard.
-fn interact(cx: &mut HeadlessAppContext, win: WindowHandle<Reader>, rx: &mut UnboundedReceiver<Ev>, out: &std::path::Path, h: f32, tag: &str) -> Result<usize, String> {
+fn interact(cx: &mut HeadlessAppContext, win: WindowHandle<Reader>, rx: &mut Inbox, out: &std::path::Path, h: f32, tag: &str) -> Result<usize, String> {
     use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, ScrollDelta, ScrollEvent, point};
     let mut fails = 0;
     let read = |cx: &HeadlessAppContext, f: &dyn Fn(&Reader) -> String| win.read_with(cx, |r, _| f(r)).unwrap_or_default();
@@ -198,8 +196,8 @@ fn interact(cx: &mut HeadlessAppContext, win: WindowHandle<Reader>, rx: &mut Unb
     // of the window
     let (vw, _, scale) = win.read_with(cx, |r, _| r.view()).unwrap_or((0.0, 0.0, 2.0));
     let (pw, want) = win.read_with(cx, |r, _| r.outline_fit.as_ref().map(|f| (f.width, f.want))).ok().flatten().unwrap_or((0.0, 0.0));
-    let cap = (vw * 0.4).max(crate::tokens::W_SIDE_MIN);
-    check(pw >= crate::tokens::W_SIDE_MIN && pw <= cap + 1.0 && (pw >= want || pw >= cap), &format!("the outline is {pw:.0} px wide: its longest entry asks {want:.0} px, the limits are {:.0}-{cap:.0} px", crate::tokens::W_SIDE_MIN), &mut fails);
+    let cap = (vw * 0.4).max(margin_proto::tokens::W_SIDE_MIN);
+    check(pw >= margin_proto::tokens::W_SIDE_MIN && pw <= cap + 1.0 && (pw >= want || pw >= cap), &format!("the outline is {pw:.0} px wide: its longest entry asks {want:.0} px, the limits are {:.0}-{cap:.0} px", margin_proto::tokens::W_SIDE_MIN), &mut fails);
     // the page beside it is under a scrim: nothing there reads as content
     let (n, off, most) = scrim_check(&shot, pw, scale);
     check(n > 1000 && off == 0, &format!("the page beside the outline is under the scrim: {off} of {n} pixels differ from it by more than 12 of 255 (largest difference {most})"), &mut fails);
@@ -318,7 +316,7 @@ fn interact(cx: &mut HeadlessAppContext, win: WindowHandle<Reader>, rx: &mut Unb
 }
 
 /// type_text() - type @text into the window, a key a character.
-fn type_text(cx: &mut HeadlessAppContext, win: WindowHandle<Reader>, rx: &mut UnboundedReceiver<Ev>, text: &str) {
+fn type_text(cx: &mut HeadlessAppContext, win: WindowHandle<Reader>, rx: &mut Inbox, text: &str) {
     for c in text.chars() {
         let key = if c == ' ' { "space".to_string() } else { c.to_ascii_lowercase().to_string() };
         let ks = gpui::Keystroke { modifiers: gpui::Modifiers { shift: c.is_ascii_uppercase(), ..Default::default() }, key, key_char: Some(c.to_string()) };
@@ -332,7 +330,7 @@ fn type_text(cx: &mut HeadlessAppContext, win: WindowHandle<Reader>, rx: &mut Un
 
 /// wait_for() - pump events and draw frames until @ok holds, at most @secs seconds.
 /// Return: whether it held.
-fn wait_for(cx: &mut HeadlessAppContext, win: WindowHandle<Reader>, rx: &mut UnboundedReceiver<Ev>, secs: f32, ok: &dyn Fn(&Reader) -> bool) -> bool {
+fn wait_for(cx: &mut HeadlessAppContext, win: WindowHandle<Reader>, rx: &mut Inbox, secs: f32, ok: &dyn Fn(&Reader) -> bool) -> bool {
     let t = Instant::now();
     while t.elapsed().as_secs_f32() < secs {
         pump(cx, win, rx);
@@ -363,7 +361,7 @@ fn scratch_env() -> Result<(), String> {
 /// ask() - ask Claude through the Margin server as a person would, with the keyboard, and
 /// check what the window and the server do (MARGIN_CLAUDE_CMD is a stand-in Claude:
 /// test/mock-claude.js, which answers by the words of the question).
-fn ask(cx: &mut HeadlessAppContext, win: WindowHandle<Reader>, rx: &mut UnboundedReceiver<Ev>, out: &std::path::Path, h: f32, tag: &str) -> Result<usize, String> {
+fn ask(cx: &mut HeadlessAppContext, win: WindowHandle<Reader>, rx: &mut Inbox, out: &std::path::Path, h: f32, tag: &str) -> Result<usize, String> {
     let mut fails = 0;
     println!("asking ({tag}):");
     let t = Instant::now();
@@ -371,7 +369,7 @@ fn ask(cx: &mut HeadlessAppContext, win: WindowHandle<Reader>, rx: &mut Unbounde
     let doc = win.read_with(cx, |r, _| r.doc_id.clone()).ok().flatten();
     check(opened && doc.is_some(), &format!("the window opens the document in Margin ({:.0} ms; {})", t.elapsed().as_secs_f64() * 1000.0, win.read_with(cx, |r, _| r.offline.clone().unwrap_or_default()).unwrap_or_default()), &mut fails);
     let Some(doc) = doc else { return Ok(fails) };
-    let server = crate::client::running().ok_or("the server's record is gone")?;
+    let server = margin_client::running().ok_or("the server's record is gone")?;
     let journal = |cx: &HeadlessAppContext| win.read_with(cx, |r, _| r.journal.clone()).unwrap_or_default();
     let has = |cx: &HeadlessAppContext, s: &str| journal(cx).iter().any(|l| l.contains(s));
     let line = |cx: &HeadlessAppContext| win.read_with(cx, |r, _| r.turn_line.clone().unwrap_or_default()).unwrap_or_default();
@@ -505,7 +503,7 @@ fn ask(cx: &mut HeadlessAppContext, win: WindowHandle<Reader>, rx: &mut Unbounde
     // 7. the server stops and the window starts another: it opens the document there again
     // and its edits stay as they are
     let shown = win.read_with(cx, |r, _| r.edits.0).unwrap_or(0);
-    let pid = crate::client::state_dir().and_then(|d| std::fs::read_to_string(d.join("server.json")).ok()).and_then(|r| serde_json::from_str::<serde_json::Value>(&r).ok()).and_then(|v| v["pid"].as_i64());
+    let pid = margin_client::state_dir().and_then(|d| std::fs::read_to_string(d.join("server.json")).ok()).and_then(|r| serde_json::from_str::<serde_json::Value>(&r).ok()).and_then(|v| v["pid"].as_i64());
     if let Some(pid) = pid {
         unsafe { libc::kill(pid as i32, libc::SIGTERM) };
     }
@@ -561,15 +559,15 @@ pub fn shots(args: &Args) -> Result<(), String> {
     let t_app = t.elapsed().as_secs_f64() * 1000.0;
     cx.allow_parking();
     cx.update(|app| {
-        let _ = app.text_system().add_fonts(crate::fonts::ui_fonts());
+        let _ = app.text_system().add_fonts(margin_doc::fonts::ui_fonts());
     });
     println!("PSS with gpui and the GPU renderer up: {:.1} MB", mb());
     // as in the real window: the page is laid out while the GPU comes up
-    let pre = crate::ui::prespawn(path.clone(), pre_opts.clone());
+    let pre = margin_reader::prespawn(path.clone(), pre_opts.clone());
     if (pre_opts.dark, pre_opts.width_css) != (opts.dark, opts.width_css) {
         println!("document thread started at {} CSS px, {}; the window is {w} CSS px, {}", pre_opts.width_css, if pre_opts.dark { "dark" } else { "light" }, if opts.dark { "dark" } else { "light" });
     }
-    let slot: Rc<RefCell<Option<UnboundedReceiver<Ev>>>> = Rc::default();
+    let slot: Rc<RefCell<Option<Inbox>>> = Rc::default();
     let s2 = slot.clone();
     let win = cx
         .open_window(size(px(w), px(h)), move |window, app| {
@@ -594,7 +592,7 @@ pub fn shots(args: &Args) -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(1));
     }
     let ft = frame(&mut cx, win);
-    let since = crate::START.get().map(|s| s.elapsed().as_secs_f64() * 1000.0).unwrap_or(0.0);
+    let since = margin_shell::START.get().map(|s| s.elapsed().as_secs_f64() * 1000.0).unwrap_or(0.0);
     let generation = win.read_with(&cx, |r, _| r.generation).unwrap_or(0);
     println!("first frame with the whole first screen (layout generation {generation}): {since:.0} ms after the process started ({:.0} ms after the window opened; scene {ft:.2} ms)", t.elapsed().as_secs_f64() * 1000.0);
     if let Some(e) = win.read_with(&cx, |r, _| r.error.clone()).ok().flatten() {
@@ -608,24 +606,24 @@ pub fn shots(args: &Args) -> Result<(), String> {
     // as a real window: drawn, nothing read back to the CPU yet
     std::thread::sleep(Duration::from_millis(300));
     pump(&mut cx, win, &mut rx);
-    println!("PSS with the page loaded and the first screen drawn (no read-back yet): {}", crate::bench::mem());
-    println!("  {}", crate::bench::rollup());
+    println!("PSS with the page loaded and the first screen drawn (no read-back yet): {}", mem());
+    println!("  {}", rollup());
     let img = cx.capture_screenshot(win.into()).map_err(|e| e.to_string())?;
     save(&img, &out.join(format!("{tag}-top.png")))?;
     // the shot's read-back image (3840 x 2160 x 4 bytes) is the harness's, not the window's
-    println!("  with the harness's read-back image of that shot still held: {}", crate::bench::mem());
+    println!("  with the harness's read-back image of that shot still held: {}", mem());
     drop(img);
-    let others = crate::bench::others_running();
+    let others = others_running();
     if others > 0 {
-        println!("  WARNING: {others} other margin-native process(es) running: Pss splits shared pages with them and reads low");
+        println!("  WARNING: {others} other margin-native or margin-shots process(es) running: Pss splits shared pages with them and reads low");
     }
 
     if asking {
         let fails = ask(&mut cx, win, &mut rx, &out, h, tag);
         // the server this harness started stops with it (its directories are scratch ones)
-        let stop = crate::client::state_dir().and_then(|d| std::fs::read_to_string(d.join("server.json")).ok()).and_then(|r| serde_json::from_str::<serde_json::Value>(&r).ok()).and_then(|v| v["pid"].as_i64());
+        let stop = margin_client::state_dir().and_then(|d| std::fs::read_to_string(d.join("server.json")).ok()).and_then(|r| serde_json::from_str::<serde_json::Value>(&r).ok()).and_then(|v| v["pid"].as_i64());
         let fails = fails?;
-        println!("PSS of the window after asking: {}", crate::bench::mem());
+        println!("PSS of the window after asking: {}", mem());
         if let Some(pid) = stop {
             unsafe { libc::kill(pid as i32, libc::SIGTERM) };
         }
@@ -707,19 +705,19 @@ pub fn shots(args: &Args) -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(300));
         pump(&mut cx, win, &mut rx);
         frame(&mut cx, win);
-        println!("PSS after the interaction checks (outline, find, selection used): {}", crate::bench::mem());
-        println!("  {}", crate::bench::rollup());
+        println!("PSS after the interaction checks (outline, find, selection used): {}", mem());
+        println!("  {}", rollup());
         if fails > 0 {
             return Err(format!("{fails} interaction checks failed"));
         }
     }
     std::thread::sleep(Duration::from_millis(300));
     pump(&mut cx, win, &mut rx);
-    println!("PSS after scrolling: {}; strips held by the window: {} ({:.1} MB); GPU driver memory (DRM fdinfo, not in PSS): {:.1} MB", crate::bench::mem(), held.0, held.1 as f64 / 1048576.0, crate::bench::gpu_kb() as f64 / 1024.0);
-    println!("  {}", crate::bench::rollup());
+    println!("PSS after scrolling: {}; strips held by the window: {} ({:.1} MB); GPU driver memory (DRM fdinfo, not in PSS): {:.1} MB", mem(), held.0, held.1 as f64 / 1048576.0, gpu_kb() as f64 / 1024.0);
+    println!("  {}", rollup());
     if std::env::var_os("MARGIN_NATIVE_SMAPS").is_some() {
-        println!("{}", crate::bench::smaps_top(14));
-        println!("{}", crate::bench::smaps_anon());
+        println!("{}", smaps_top(14));
+        println!("{}", smaps_anon());
     }
     Ok(())
 }

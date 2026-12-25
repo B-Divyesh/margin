@@ -3707,7 +3707,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "margin-native"
+name = "margin-client"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "libc",
+ "serde_json",
+]
+
+[[package]]
+name = "margin-doc"
 version = "0.1.0"
 dependencies = [
  "anyrender",
@@ -3717,18 +3726,74 @@ dependencies = [
  "blitz-paint",
  "blitz-traits",
  "futures",
- "gpui",
- "gpui_platform",
  "hayro",
- "image",
  "libc",
+ "margin-proto",
  "parley",
  "peniko",
  "png 0.17.16",
  "pulldown-cmark",
  "serde_json",
- "smallvec",
  "stylo",
+]
+
+[[package]]
+name = "margin-native"
+version = "0.1.0"
+dependencies = [
+ "margin-doc",
+ "margin-reader",
+ "margin-shell",
+]
+
+[[package]]
+name = "margin-proto"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
+name = "margin-reader"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "gpui",
+ "image",
+ "margin-client",
+ "margin-doc",
+ "margin-proto",
+ "margin-shell",
+ "serde_json",
+ "smallvec",
+]
+
+[[package]]
+name = "margin-shell"
+version = "0.1.0"
+dependencies = [
+ "gpui",
+ "gpui_platform",
+ "libc",
+ "margin-proto",
+]
+
+[[package]]
+name = "margin-shots"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "gpui",
+ "gpui_platform",
+ "image",
+ "libc",
+ "margin-client",
+ "margin-doc",
+ "margin-proto",
+ "margin-reader",
+ "margin-shell",
+ "png 0.17.16",
+ "serde_json",
 ]
 
 [[package]]

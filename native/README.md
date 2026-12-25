@@ -2,9 +2,11 @@ margin-native
 =============
 
 :Date: 25 December 2026
-:Source files: native/src/*.rs, native/tests/parity.rs, native/tests/parity/*,
+:Source files: native/crates/{proto,client,doc,shell,reader}/src/*.rs,
+               native/bin/{margin-native,margin-shots}/src/*.rs,
+               native/crates/doc/tests/parity.rs, native/tests/parity/*,
                native/tests/parity/fixtures/*.html, native/tests/edits/*.edits.json,
-               native/tests/tools/*.py
+               native/tests/tools/*.py, native/x, native/tools/*, native/Cargo.toml
 :Status: prototype. Reads HTML, Markdown, text and PDF; shows Claude's edits and asks
          Claude through the Margin server (section 5.2).
 
@@ -27,7 +29,7 @@ CPU-painted images. This is the main cost of the design (section 7.3).
 
 ::
 
-    process start ──┬── document thread (worker.rs)            ── gpui main thread (ui.rs)
+    process start ──┬── document thread (doc: worker.rs)       ── gpui main thread (reader)
                     │   read, split at h2 (source.rs)           start gpui, Vulkan device
                     │   SVG colours, fonts, parse (engine.rs)   open window
                     │   lay out the first part                  │
@@ -38,7 +40,7 @@ CPU-painted images. This is the main cost of the design (section 7.3).
                blocks: ids, edits (blocks.rs, edits.rs)     keys, wheel, mouse, clipboard
                     ▲                                           │ ask, stop, x, u, v
                     │ Cmd::Edit (begin, update, commit)         ▼
-                    └──────────────────────────────────── server thread (client.rs)
+                    └──────────────────────────────────── server thread (client)
                                                             POST /api/doc/:id/ask ...
                                                             GET /api/doc/:id/events (SSE)
 
@@ -48,9 +50,12 @@ CPU-painted images. This is the main cost of the design (section 7.3).
 ::
 
     cd native
-    cargo build --release                  # 8.5 min cold on 3 jobs, 3.5-4 min for the crate alone
+    ./x build                              # the workspace, under the build lock (2.2)
     target/release/margin-native FILE      # .html .htm .md .markdown .txt .pdf
     target/release/margin-native FILE --edits path/to/edits.json --dark
+
+A cold build takes 16 min at ``-j2``; a one-line change in a crate of this workspace is
+rebuilt and linked in seconds (section 7.5).
 
 Note: the window opens its document through the Margin server, and starts ``margin
 serve`` when none runs (section 5.2). ``--no-server`` reads without it.
@@ -71,7 +76,7 @@ Options:
     Do not open the document through the Margin server: no ask bar answers, edits are
     read from Margin's store only. ``--edits FILE`` implies it.
 ``--w``, ``--h``, ``--scale``
-    Size of the offscreen window of the ``bench``, ``png`` and ``shots`` commands.
+    Size of the offscreen window of ``png`` and of margin-shots.
 
 Environment:
 
@@ -86,7 +91,7 @@ Environment:
     ``$XDG_STATE_HOME/margin``), and the program started as ``MARGIN_BIN serve`` when no
     server runs (default ``margin`` on the PATH). Section 5.2.
 
-Commands for measurement and tests (no window on the desktop):
+Commands without a window (``margin-native CMD``; margin-doc ``cmd.rs``):
 
 ``blocks FILE``
     Every block as a JSON line ``{id, tag, text}``.
@@ -96,17 +101,118 @@ Commands for measurement and tests (no window on the desktop):
     sees, from the computed style.
 ``png FILE OUT [--y N]``
     One viewport painted by the engine alone.
-``bench FILE``
+
+Measurement and test harness (``margin-shots``, a binary of its own since M0; before it
+these were ``margin-native bench`` and ``margin-native shots``):
+
+``margin-shots bench FILE``
     The gates measured on the document thread (section 7).
-``shots FILE OUTDIR [--interact] [--ask] [--pre-dark|--pre-light] [--pre-w W]``
+``margin-shots FILE OUTDIR [--interact] [--ask] [--pre-dark|--pre-light] [--pre-w W]``
     The real Reader view in a gpui window drawn by gpui's headless Vulkan renderer:
     PNGs, frame timing, memory, and with ``--interact`` the key, wheel, mouse and clipboard
     checks of section 9. ``--ask`` asks Claude through a Margin server of its own with a
     stand-in Claude (section 9). ``--pre-*`` start the document thread with another scheme
     or width than the window has, as a start with a wrong guess does (section 3.4).
+    ``margin-shots shots FILE OUTDIR`` is the same.
 
-Warning: ``shots`` and ``bench`` must run with ``GPUI_HEADLESS=1`` and without
-``WAYLAND_DISPLAY``/``DISPLAY`` when a desktop is running; they never open a window.
+Warning: margin-shots must run with ``GPUI_HEADLESS=1`` and without
+``WAYLAND_DISPLAY``/``DISPLAY`` when a desktop is running; it never opens a window then.
+``native/x shots`` runs it so (2.2).
+
+2.1 Crates
+~~~~~~~~~~
+
+Key points:
+
+- native/ is a Cargo workspace of seven packages: four libraries without gpui, two with
+  it, and two binaries.
+- Unit and parity tests live in the crates without gpui; no test binary links gpui.
+- The window is checked by margin-shots, one binary that holds every headless suite.
+
+Layers; a crate uses only crates of lower layers (``Cargo.toml`` of each)::
+
+    layer 3   margin-native      margin-shots                  gpui
+    layer 2   margin-reader                                    gpui
+    layer 1   margin-shell                                     gpui
+              margin-doc         margin-client                 no gpui
+    layer 0   margin-proto                                     no gpui
+
+====================  ===========================================================  ====  ==========
+Package               Holds                                                        gpui  Tests
+====================  ===========================================================  ====  ==========
+``crates/proto``      design tokens (``tokens.rs``), turn state and status text    no    5 unit
+                      of the ask bar (``ask.rs``), ``now_ms()``
+``crates/client``     the Margin server: server.json, open, events, ask, edits     no    1 unit
+``crates/doc``        the document thread and all that needs no window:            no    28 unit,
+                      ``engine``, ``worker``, ``blocks``, ``edits``,                     9 parity
+                      ``sanitize``, ``source``, ``svgfix``, ``fold``, ``fonts``,
+                      ``net``, ``pdf``, ``store``, ``sys``, ``tiles``,
+                      ``outline``, ``diff``, ``cmd`` (blocks, edits, png),
+                      ``mem`` (/proc)
+``crates/shell``      process set-up (``init()``: start time, GL probe, malloc),   yes   none
+                      theme from the tokens, the gpui application and window
+``crates/reader``     the Reader view: strips, mark, outline, find, selection,     yes   none
+                      versions, ask bar
+``bin/margin-native`` the command line: window, ``blocks``, ``edits``, ``png``     yes   none
+``bin/margin-shots``  the headless window suites and the bench                     yes   none
+====================  ===========================================================  ====  ==========
+
+Two seams keep the crates without gpui free of it:
+
+``margin-client`` sends its own events
+    The server thread sends ``Net`` on a channel of its own (``start(path, spawn,
+    UnboundedSender<Net>)``). The window reads it beside the document thread's ``Ev``
+    (reader ``Event``, ``Inbox``); before M0 the client sent ``worker::Ev::Net``.
+A strip is bytes
+    margin-doc's ``Tile`` holds the packed pixels only. margin-reader keeps it in a
+    ``Strip`` (``strips.rs``) with its gpui ``RenderImage``, made while the strip is in
+    view and dropped when it leaves, as before.
+
+``native/x deps`` fails when a crate other than shell, reader and the binaries (or the
+later eyes, term and work) depends on gpui (``cargo tree -e normal -i gpui``).
+
+2.2 Profile, native/x and the build lock
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The release profile (``native/Cargo.toml``) has no LTO, so a change compiles one crate
+and relinks; the dependencies keep their machine code::
+
+    [profile.release]
+    opt-level = 3            # strip packing and Blitz paths are hot
+    lto = false              # thin LTO made every change re-generate code for 529 crates
+    debug = false            # symbols stay; stripping is the packager's
+    incremental = true       # Cargo applies it to workspace members only
+    codegen-units = 16       # dependencies and margin-doc
+
+    [profile.release.package.margin-reader]
+    codegen-units = 256      # and margin-shell: the crates that change most
+
+Every build goes through ``native/x``::
+
+    native/x build [ARGS]      cargo build --release --workspace ARGS (--bin NAME: one binary)
+    native/x test [ARGS]       cargo test --release --workspace ARGS
+    native/x shots SUITE|ARGS  build margin-shots and run it headless: no display, scratch
+                               Margin directories, port 0; SUITE is interact or ask
+    native/x deps              fail when a crate other than the UI crates depends on gpui
+    native/x times             the build log
+
+``native/x``:
+
+- takes ``flock`` on ``$MARGIN_BUILD_LOCK`` (default ``$XDG_RUNTIME_DIR/margin-build.lock``);
+  ``scripts/cargo-locked`` takes the same lock for the root crate;
+- refuses to start with less than 1.0 GB free on the target directory's disk;
+- runs without ``RUSTC_WRAPPER`` (sccache caches neither binaries nor incremental units);
+- always passes ``--release --workspace``, so ``--bin`` changes neither the package set
+  nor the features (gpui is built once, 7.5);
+- runs 3 jobs unless told otherwise (``X_JOBS=N`` or ``-jN``);
+- appends date, command, crates compiled, seconds, exit status and the target directory's
+  size to ``$CARGO_TARGET_DIR/build-times.tsv``;
+- with ``MARGIN_RSS_LOG=FILE`` runs every rustc under ``tools/rss-wrap``, which logs its
+  peak memory (``os.wait4()``'s ``ru_maxrss``). ``tools/memlog`` samples a cgroup's
+  memory every second (7.5).
+
+Note: worktrees share one target directory through ``CARGO_TARGET_DIR``; the lock keeps
+two builds from replacing each other's binaries.
 
 3. Design
 ---------
@@ -752,7 +858,7 @@ renderer that can share the wgpu device) is the fallback toolkit.
 
 ::
 
-    cargo test --release                      # 33 unit tests, 9 integration tests
+    native/x test                             # 34 unit tests, 9 parity tests; no gpui in any
     node native/tests/tools/mg-style.mjs --check   # mg_style.css is web/doc.js STYLE
 
     # block id parity: web ids from the web reader in a headless browser
@@ -761,8 +867,9 @@ renderer that can share the wgpu device) is the fallback toolkit.
     python3 native/tests/parity/compare.py OUTDIR test/fixtures/sample.html ...
 
     # the window used as a person would, offscreen
-    GPUI_HEADLESS=1 target/release/margin-native shots ../test/fixtures/sample.html shots/sample \
-        --interact --edits tests/edits/sample.edits.json
+    native/x shots interact
+    # which runs, with no display and scratch Margin directories:
+    #   margin-shots ../test/fixtures/sample.html OUT --interact --edits tests/edits/sample.edits.json
 
 ``--interact`` output (program output)::
 
@@ -794,10 +901,10 @@ The find count is 9: 7 visible blocks and Claude's rewrite (2) hold "layer"; the
 original of the rewritten block holds one more and is ``display: none`` while the rewrite
 shows, so find skips it.
 
-``MARGIN_NATIVE_TEST_PANIC=1`` makes the document thread panic at open; ``shots`` then
+``MARGIN_NATIVE_TEST_PANIC=1`` makes the document thread panic at open; margin-shots then
 saves ``{tag}-error.png`` (the message box) and fails.
 
-Asking, end to end: ``shots --ask`` starts a Margin server of its own (one with the ask,
+Asking, end to end: ``margin-shots --ask`` (``native/x shots ask``) starts a Margin server of its own (one with the ask,
 stop and edits API of section 5.2) with test/mock-claude.js as Claude, and types questions
 as a person would. It refuses to run unless every Margin directory and the port are named, so that
 the user's server, store and settings are never used::
@@ -806,7 +913,7 @@ the user's server, store and settings are never used::
     MARGIN_PORT=0 MARGIN_STATE_DIR=$S/state MARGIN_DATA_DIR=$S/data \
     MARGIN_CONFIG_DIR=$S/config MARGIN_CACHE_DIR=$S/cache \
     MARGIN_BIN=path/to/margin MARGIN_CLAUDE_CMD="node test/mock-claude.js" \
-    GPUI_HEADLESS=1 target/release/margin-native shots ../test/fixtures/sample.html $S/out \
+    GPUI_HEADLESS=1 target/release/margin-shots ../test/fixtures/sample.html $S/out \
         --w 1280 --h 900 --ask
 
 Program output (light)::

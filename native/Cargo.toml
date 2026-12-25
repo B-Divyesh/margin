@@ -1,24 +1,34 @@
-[package]
-name = "margin-native"
+# margin-native's workspace (native-plan section 2.2). A workspace of its own: the root
+# crate's release profile (opt-level "z", fat LTO, panic = "abort") would break the document
+# thread's catch_unwind and slow these builds.
+#
+#     crates/proto    margin-proto    design tokens, the ask turn and Claude's event kinds  pure
+#     crates/client   margin-client   the Margin server: requests, event stream              pure
+#     crates/doc      margin-doc      Blitz and hayro on the document thread, edits, ids     pure
+#     crates/shell    margin-shell    process set-up, theme, the gpui application            gpui
+#     crates/reader   margin-reader   the Reader view: strips, mark, outline, find, ask bar  gpui
+#     bin/margin-native               the window                                             gpui
+#     bin/margin-shots                headless checks and the bench                          gpui
+#
+# Only shell, reader and the binaries depend on gpui (native/x deps checks it). Their tests
+# are off (test = false, doctest = false): every test binary would link gpui, wgpu and Stylo.
+# The pure crates hold the tests. Build with native/x, always --release --workspace.
+[workspace]
+resolver = "3"
+members = ["crates/*", "bin/*"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
-description = "Margin's reader without a browser: Blitz documents in a gpui window."
 license = "MIT"
 publish = false
 
-# A workspace of its own: the root crate is not touched.
-[workspace]
-
-[[bin]]
-name = "margin-native"
-path = "src/main.rs"
-
-[features]
-default = ["shots"]
-# gpui's headless GPU renderer (WgpuHeadlessRenderer): PNG shots and the gate harness.
-shots = ["gpui/test-support", "gpui_platform/test-support"]
-
-[dependencies]
+[workspace.dependencies]
+margin-proto = { path = "crates/proto" }
+margin-client = { path = "crates/client" }
+margin-doc = { path = "crates/doc" }
+margin-shell = { path = "crates/shell" }
+margin-reader = { path = "crates/reader" }
 gpui = { version = "=0.3.0" }
 gpui_platform = { version = "=0.3.0", features = ["wayland", "x11"] }
 blitz-dom = { version = "=0.3.0-beta.8", default-features = false, features = ["svg", "woff", "system-fonts", "text-transform-icu", "floats"] }
@@ -49,3 +59,10 @@ lto = false
 debug = false
 incremental = true
 codegen-units = 16
+
+# The UI crates change most often: more, smaller units recompile less per change.
+[profile.release.package.margin-reader]
+codegen-units = 256
+
+[profile.release.package.margin-shell]
+codegen-units = 256

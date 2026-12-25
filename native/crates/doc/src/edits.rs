@@ -984,9 +984,7 @@ pub fn byline(tag: &str, t: f64) -> String {
     format!("{who} · {}", stamp(t, now_ms()))
 }
 
-pub fn now_ms() -> f64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as f64).unwrap_or(0.0)
-}
+pub use margin_proto::now_ms;
 
 fn local(t_ms: f64) -> libc::tm {
     let secs = (t_ms / 1000.0) as libc::time_t;

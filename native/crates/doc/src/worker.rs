@@ -11,8 +11,8 @@
 //! A change to the page marks the strips of the rows it touched as stale; the window keeps
 //! drawing a stale strip until its new one arrives, so nothing flashes.
 //!
-//! Claude's edits arrive as Cmd::Edit while they stream (ui.rs turns Margin's event stream
-//! into them). The content of a streaming edit is applied once the queue of commands is
+//! Claude's edits arrive as Cmd::Edit while they stream (margin-reader turns Margin's event
+//! stream into them). The content of a streaming edit is applied once the queue of commands is
 //! empty, so a burst of pieces costs one layout, not one each.
 use crate::engine::{BlockBox, Engine, Heading, Match, Opts, ms};
 use crate::pdf::PdfDoc;
@@ -99,8 +99,6 @@ pub enum Ev {
     Ask(Value),
     /// The passages of the whole page, for POST /api/doc/:id/blocks.
     Blocks(Vec<Value>),
-    /// What the Margin server said (client.rs).
-    Net(crate::client::Net),
     /// name, milliseconds since the worker started
     Mark(String, f64),
     /// Something the reader should know; the document is still shown.
@@ -129,7 +127,7 @@ impl Drop for Handle {
     }
 }
 
-/// DOC_STACK - the stack of every thread that walks a document (main.rs uses it too).
+/// DOC_STACK - the stack of every thread that walks a document (cmd.rs uses it too).
 pub const DOC_STACK: usize = 256 << 20;
 
 /// spawn() - open @path on a new thread; events go to @out.
@@ -406,7 +404,7 @@ fn paint(be: &mut Backend, st: &mut State, key: u32) {
                 Some((x0, x1)) => (Some(to_packed(rows, w_phys, h_phys, x0, x1)), x0 as f32 / scale, (x1 - x0) as f32 / scale, (x1 - x0, h_phys)),
                 None => (None, 0.0, 0.0, (0, 0)),
             };
-            Tile { key, generation: st.generation, x, y, w, h: h_phys as f32 / scale, fill: bg, px, packed, image: None }
+            Tile { key, generation: st.generation, x, y, w, h: h_phys as f32 / scale, fill: bg, px, packed }
         }
         Backend::Pdf(p) => match p.render(key) {
             Some(t) => Tile { generation: st.generation, ..t },

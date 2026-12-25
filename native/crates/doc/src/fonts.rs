@@ -1,6 +1,6 @@
 //! fonts.rs - the fonts compiled into margin-native, and the font context of a document.
 //!
-//! Four families (assets/fonts/OFL.txt): Source Serif 4, IBM Plex Sans, IBM Plex Mono and
+//! Four families (native/assets/fonts/OFL.txt): Source Serif 4, IBM Plex Sans, IBM Plex Mono and
 //! JetBrains Mono. They are registered under their family names, so a page that names them
 //! (or loads them from Google Fonts, which net.rs answers with an empty sheet) gets them
 //! without a network request. System fonts stay available for every other family and as
@@ -19,7 +19,7 @@ pub struct Face {
 
 macro_rules! face {
     ($fam:expr, $file:expr, $w:expr, $it:expr) => {
-        Face { family: $fam, data: include_bytes!(concat!("../assets/fonts/", $file)), weight: $w, italic: $it }
+        Face { family: $fam, data: include_bytes!(concat!("../../../assets/fonts/", $file)), weight: $w, italic: $it }
     };
 }
 

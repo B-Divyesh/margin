@@ -3,8 +3,12 @@
 //!
 //! The expected ids in tests/parity/web/ were written by tests/parity/web-ids.mjs from
 //! Margin's web reader in a headless browser.
+//!
+//! The commands (blocks, png, edits) run in this process, as the margin-doc library
+//! (cmd.rs), one at a time: no test here starts margin-native, and none links gpui.
+use margin_doc::cmd::{self, Args};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::sync::Mutex;
 
 fn ids_of(lines: &str, key: &str) -> Vec<String> {
     lines
@@ -17,12 +21,56 @@ fn ids_of(lines: &str, key: &str) -> Vec<String> {
         .collect()
 }
 
-fn here() -> &'static Path {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+/// here() - the native/ directory: the paths in these tests are relative to it.
+fn here() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
+/// Status, Output - what a command gave, as std::process::Output gave it from margin-native.
+struct Status(bool);
+
+impl Status {
+    fn success(&self) -> bool {
+        self.0
+    }
+}
+
+struct Output {
+    status: Status,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+/// run() - margin-native @args, in this process, with paths under native/ found from here().
 fn run(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_margin-native")).args(args).current_dir(here()).output().expect("margin-native runs")
+    run_in(args, None)
+}
+
+/// run_in() - run() with Margin's data directory at @data (MARGIN_DATA_DIR of the command).
+fn run_in(args: &[&str], data: Option<&Path>) -> Output {
+    // the engine of one document at a time, as in margin-native's process
+    static ONE: Mutex<()> = Mutex::new(());
+    static INIT: std::sync::Once = std::sync::Once::new();
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    INIT.call_once(margin_doc::init);
+    let words = args.iter().map(|a| if !a.starts_with('-') && here().join(a).exists() { here().join(a).to_string_lossy().into_owned() } else { a.to_string() });
+    let mut a = Args::parse(words);
+    a.opts.data_dir = data.map(Path::to_path_buf);
+    let r = cmd::deep(move || {
+        let (mut out, mut err) = (vec![], vec![]);
+        let r = match a.pos.first().map(String::as_str) {
+            Some("blocks") => cmd::blocks(&a, &mut out),
+            Some("png") => cmd::png(&a, &mut err),
+            Some("edits") => cmd::edits(&a, &mut out),
+            c => Err(format!("not a command: {c:?}")),
+        };
+        if let Err(e) = r {
+            err.extend(format!("margin-native: {e}\n").bytes());
+            return Ok(Output { status: Status(false), stdout: out, stderr: err });
+        }
+        Ok(Output { status: Status(true), stdout: out, stderr: err })
+    });
+    r.unwrap_or_else(|e| Output { status: Status(false), stdout: vec![], stderr: e.into_bytes() })
 }
 
 /// A directory of its own under the system's temporary directory, removed when dropped.
@@ -196,11 +244,7 @@ fn margin_stored_edits_are_found_by_path() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::copy(here().join("tests/edits/sample.edits.json"), dir.join("edits.json")).unwrap();
     let png = tmp.0.join("page.png");
-    let out = Command::new(env!("CARGO_BIN_EXE_margin-native"))
-        .args(["png", doc.to_str().unwrap(), png.to_str().unwrap(), "--w", "800", "--h", "600", "--scale", "1", "--auto-edits"])
-        .env("MARGIN_DATA_DIR", &tmp.0)
-        .output()
-        .expect("margin-native runs");
+    let out = run_in(&["png", doc.to_str().unwrap(), png.to_str().unwrap(), "--w", "800", "--h", "600", "--scale", "1", "--auto-edits"], Some(&tmp.0));
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success() && err.contains("edits placed 7 of 7"), "{err}");
 }

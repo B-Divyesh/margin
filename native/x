@@ -16,6 +16,7 @@
 # units), and appends a line to $CARGO_TARGET_DIR/build-times.tsv (default native/target):
 # date, command, the crates compiled, seconds, exit status, bytes in the target directory.
 # MARGIN_RSS_LOG=FILE runs every rustc under tools/rss-wrap, which logs its peak memory.
+# Cargo runs 3 jobs (X_JOBS=N, or -jN among ARGS, changes it): more do not fit in build.slice.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 target=${CARGO_TARGET_DIR:-$here/target}
@@ -37,10 +38,13 @@ locked() {
 	else
 		export RUSTC_WRAPPER=
 	fi
+	# 3 jobs unless the command names its own (native-plan 3.3: the cold build ran at -j2)
+	local jobs=(-j "${X_JOBS:-3}") a
+	for a in "$@"; do case $a in -j* | --jobs*) jobs=() ;; esac; done
 	local err; err=$(mktemp)
 	local t0=$EPOCHREALTIME st=0
 	# cargo's standard error goes to the terminal and to $err, where the crates compiled are read
-	{ (cd "$here" && cargo "$cmd" --release --workspace "$@") 2>&1 1>&3 | tee "$err" 1>&2; st=${PIPESTATUS[0]}; } 3>&1
+	{ (cd "$here" && cargo "$cmd" --release --workspace "${jobs[@]}" "$@") 2>&1 1>&3 | tee "$err" 1>&2; st=${PIPESTATUS[0]}; } 3>&1
 	local secs; secs=$(awk "BEGIN { printf \"%.1f\", $EPOCHREALTIME - $t0 }")
 	local built; built=$(sed -n 's/^ *Compiling \([^ ]*\) .*/\1/p' "$err" | paste -sd, -)
 	rm -f "$err"
@@ -102,7 +106,7 @@ times)
 	column -t -s $'\t' "$target/build-times.tsv"
 	;;
 *)
-	sed -n '2,19s/^# \{0,1\}//p' "$0"
+	sed -n '2,20s/^# \{0,1\}//p' "$0"
 	exit 2
 	;;
 esac

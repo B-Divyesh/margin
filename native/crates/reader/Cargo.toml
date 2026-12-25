@@ -1,0 +1,23 @@
+[package]
+name = "margin-reader"
+description = "The Reader view: painted strips, the passage mark, outline, find, versions and the ask bar."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# gpui crates have no tests of their own (native-plan 3.6): margin-shots checks them
+[lib]
+test = false
+doctest = false
+
+[dependencies]
+margin-proto.workspace = true
+margin-client.workspace = true
+margin-doc.workspace = true
+margin-shell.workspace = true
+gpui.workspace = true
+futures.workspace = true
+serde_json.workspace = true
+image.workspace = true
+smallvec.workspace = true
