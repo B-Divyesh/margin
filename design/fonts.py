@@ -17,7 +17,9 @@ Each face is
   1. instanced: the axes Margin does not use are pinned (optical size 17, width 100) and the weight
      axis is cut to 400..700, which removes most of the variation data;
   2. subset to the characters of Latin text, Greek, mathematics, arrows, box drawing and
-     geometric shapes (UNICODES below), keeping the OpenType features text needs;
+     geometric shapes (UNICODES below), keeping the OpenType features text needs. Margin Mono
+     loses "calt", where JetBrains Mono keeps its programming ligatures: code reads as typed
+     ("!=", "->", "=>" stay two characters) in the document, in Claude's notes and in the editor;
   3. renamed. Source Serif 4 and IBM Plex reserve their names under the SIL Open Font License 1.1,
      section 3, and a subset is a Modified Version, so the files are called Margin Serif, Margin
      Sans and Margin Mono. JetBrains Mono reserves no name; it is renamed for symmetry.
@@ -33,6 +35,8 @@ UNICODES = ("U+0000-00FF,U+0100-017F,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02D
 FEATURES = ["kern", "liga", "calt", "ccmp", "locl", "mark", "mkmk", "onum", "lnum", "tnum", "pnum",
             "sups", "subs", "frac", "case", "zero", "ss01", "ss02"]
 
+NO_LIGATURES = ("calt", "liga")      # left out of Margin Mono
+
 #  output file              source file                           pinned and limited axes             new family
 FACES = [
     ("margin-serif.woff2",        "SourceSerif4[opsz,wght].ttf",        {"opsz": 17, "wght": (400, 700)}, "Margin Serif", "Regular"),
@@ -43,17 +47,39 @@ FACES = [
 
 
 def rename(font, family, style, source):
-    """rename() - give @font the family name @family and say in its description what it was made from."""
+    """rename() - give @font the family name @family and say in its description what it was made from.
+
+    The named instances of a variable face keep their style names ("Medium", "SemiBold"), but their
+    PostScript names carried the upstream family ("IBMPlexSans-Medium"): they are written anew from
+    the new family. Afterwards no name record but the notices (copyright, trademark, maker,
+    designer, description, addresses, licence) names the upstream family; check_names() checks it.
+    """
     name = font["name"]
     full = family if style == "Regular" else f"{family} {style}"
-    ps = full.replace(" ", "-")
+    ps = f"{family.replace(' ', '')}-{style}"
     keep = {0, 5, 7, 8, 9, 11, 12, 13, 14} | used_ids(font)
     name.names = [r for r in name.names if r.nameID in keep]
     for nid, val in ((1, family), (2, style), (3, f"{ps};margin"), (4, full), (6, ps),
                      (10, f"Subset and renamed by Margin from {source}; SIL Open Font License 1.1.")):
         name.setName(val, nid, 3, 1, 0x409)
+    if "fvar" in font:
+        for inst in font["fvar"].instances:
+            if getattr(inst, "postscriptNameID", 0xFFFF) not in (0xFFFF, None):
+                sub = name.getDebugName(inst.subfamilyNameID) or style
+                for r in [r for r in name.names if r.nameID == inst.postscriptNameID]:
+                    name.removeNames(nameID=r.nameID, platformID=r.platformID, platEncID=r.platEncID, langID=r.langID)
+                name.setName(f"{family.replace(' ', '')}-{sub.replace(' ', '')}", inst.postscriptNameID, 3, 1, 0x409)
     if "CFF " in font:
         font["CFF "].cff.fontNames = [ps]
+
+
+NOTICES = {0, 7, 8, 9, 10, 11, 12, 13, 14}      # copyright, trademark, manufacturer, designer, description, URLs, licence
+
+
+def check_names(font, upstream):
+    """check_names() - the name records outside NOTICES that still contain an upstream family name in @upstream."""
+    return [(r.nameID, r.toUnicode()) for r in font["name"].names
+            if r.nameID not in NOTICES and any(u in r.toUnicode() for u in upstream)]
 
 
 def used_ids(font):
@@ -77,7 +103,7 @@ def build(src_dir, out_dir):
         font = instancer.instantiateVariableFont(font, axes)
         buf = io.BytesIO(); font.save(buf); buf.seek(0); font = TTFont(buf)      # the subsetter needs fully loaded tables
         opts = subset.Options()
-        opts.layout_features = FEATURES
+        opts.layout_features = [f for f in FEATURES if not (family == "Margin Mono" and f in NO_LIGATURES)]
         opts.flavor = "woff2"
         opts.name_IDs = ["*"]
         opts.notdef_outline = True
@@ -85,6 +111,9 @@ def build(src_dir, out_dir):
         sub.populate(unicodes=subset.parse_unicodes(UNICODES))
         sub.subset(font)
         rename(font, family, style, source)
+        left = check_names(font, ("Source Serif", "SourceSerif", "Plex", "JetBrains"))
+        if left:
+            sys.exit(f"{out}: upstream names left in the name table: {left}")
         dst = os.path.join(out_dir, out)
         font.flavor = "woff2"
         font.save(dst)
