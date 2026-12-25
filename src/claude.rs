@@ -144,6 +144,8 @@ pub struct SessionCfg {
     pub tools: String,
     /// Value of --allowedTools: tools that run without a permission request.
     pub allowed: Vec<String>,
+    /// Value of --disallowedTools: tools, or whole MCP servers (mcp__name), Claude may not use.
+    pub disallowed: Vec<String>,
     /// Names of in-process MCP servers (type "sdk"), answered by the Host.
     pub sdk_servers: Vec<String>,
     /// Plugin directories (--plugin-dir): skills and subagents.
@@ -162,7 +164,7 @@ impl SessionCfg {
     /// plain() - the settings of a session with read-only tools, no host and no hooks.
     #[cfg(test)]
     pub fn plain(cwd: PathBuf, system_prompt: String) -> Self {
-        SessionCfg { cwd, add_dirs: vec![], system_prompt, model: String::new(), effort: String::new(), tools: "Read,Grep,Glob".into(), allowed: vec![], sdk_servers: vec![], plugin_dirs: vec![], sources: None, strict_mcp: true, hooks: vec![], kind: "ask".into() }
+        SessionCfg { cwd, add_dirs: vec![], system_prompt, model: String::new(), effort: String::new(), tools: "Read,Grep,Glob".into(), allowed: vec![], disallowed: vec![], sdk_servers: vec![], plugin_dirs: vec![], sources: None, strict_mcp: true, hooks: vec![], kind: "ask".into() }
     }
 }
 
@@ -358,6 +360,7 @@ impl Session {
             "--permission-mode", "default", "--permission-prompt-tool", "stdio"].iter().map(|s| s.to_string()).collect();
         a.push("--tools".into()); a.push(cfg.tools.clone());
         if !cfg.allowed.is_empty() { a.push("--allowedTools".into()); a.push(cfg.allowed.join(",")); }
+        if !cfg.disallowed.is_empty() { a.push("--disallowedTools".into()); a.push(cfg.disallowed.join(",")); }
         if !cfg.sdk_servers.is_empty() {
             let servers: serde_json::Map<String, Value> = cfg.sdk_servers.iter().map(|n| (n.clone(), json!({ "type": "sdk", "name": n }))).collect();
             a.push("--mcp-config".into()); a.push(json!({ "mcpServers": servers }).to_string());

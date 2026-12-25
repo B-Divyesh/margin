@@ -104,6 +104,11 @@ pub fn list(again: bool) -> Value {
     v
 }
 
+/// known() - the names of every server the last listing gave, without starting a new one.
+pub fn known() -> Vec<String> {
+    read_json(&cache_file()).and_then(|v| v["servers"].as_array().cloned()).unwrap_or_default().iter().filter_map(|s| s["name"].as_str().map(String::from)).collect()
+}
+
 /// HOSTS - link hosts and the word a connector's name holds for them: a document that links
 /// linear.app suggests a connector named "... Linear ...". config connections.hostMap adds to it.
 const HOSTS: &[(&str, &str)] = &[("linear.app", "linear"), ("atlassian.net", "atlassian"), ("jira.", "jira"), ("sentry.io", "sentry"), ("figma.com", "figma"), ("notion.so", "notion"),

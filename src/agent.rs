@@ -115,6 +115,7 @@ pub fn session_cfg(cwd: PathBuf, add_dirs: Vec<PathBuf>, model: String, effort: 
         system_prompt: crate::prompt::SYSTEM_PROMPT.to_string(),
         tools: c["claude"]["tools"].as_str().unwrap_or("Read,Grep,Glob,Task,Skill").to_string(),
         allowed: READ_ONLY.iter().map(|t| format!("mcp__margin__{t}")).collect(),
+        disallowed: vec![],
         sdk_servers: vec!["margin".into()],
         plugin_dirs: plugin_dir().into_iter().collect(),
         sources: None,
@@ -339,15 +340,52 @@ impl Host for DocHost {
 }
 
 /// PolicyHost - answers permissions only, for a session without Margin's tools (connectors).
+///
+/// A call to an MCP tool whose server the document does not allow (connections.json
+/// connectors.effective, read at each call) is refused before the policy is asked: a connector
+/// the reader did not switch on for the document is never used, also one that `claude mcp list`
+/// did not show when the session started, and one switched off while the session runs.
 pub struct PolicyHost(pub DocHostRef);
 pub type DocHostRef = Arc<DocHost>;
+
+/// mcp_refused() - why the tool @tool may not run when only the servers @allow (names as
+/// `claude mcp list` prints them) are allowed, or None. Only MCP tools are judged.
+pub fn mcp_refused(tool: &str, allow: &[String]) -> Option<String> {
+    let rest = tool.strip_prefix("mcp__")?;
+    if allow.iter().any(|n| rest.strip_prefix(crate::connect::mcp_name(n).as_str()).is_some_and(|t| t.starts_with("__"))) { return None; }
+    let server = rest.split("__").next().unwrap_or(rest);
+    Some(format!("the connector {server} is not switched on for this document (Connections tab)"))
+}
+
+impl PolicyHost {
+    fn refused(&self, tool: &str) -> Option<String> {
+        if !tool.starts_with("mcp__") { return None; }
+        mcp_refused(tool, &crate::connections::connectors(&self.0.doc.id).0)
+    }
+}
 
 impl Host for PolicyHost {
     fn mcp(&self, server: &str, m: &Value) -> Value {
         json!({ "jsonrpc": "2.0", "id": m["id"], "error": { "code": -32601, "message": format!("no server {server}") } })
     }
-    fn permit(&self, req: &Value, cancel: &Cancel) -> Value { self.0.permit(req, cancel) }
-    fn hook(&self, callback: &str, input: &Value, cancel: &Cancel) -> Value { self.0.hook(callback, input, cancel) }
+    fn permit(&self, req: &Value, cancel: &Cancel) -> Value {
+        let tool = req["tool_name"].as_str().unwrap_or("");
+        if let Some(why) = self.refused(tool) {
+            self.0.log(json!({ "t": now_ms(), "tool": tool, "permit": false, "why": why }));
+            return json!({ "behavior": "deny", "message": why });
+        }
+        self.0.permit(req, cancel)
+    }
+    fn hook(&self, callback: &str, input: &Value, cancel: &Cancel) -> Value {
+        let tool = input["tool_name"].as_str().unwrap_or("");
+        if callback == "pre" && input["hook_event_name"] == "PreToolUse" {
+            if let Some(why) = self.refused(tool) {
+                self.0.log(json!({ "t": now_ms(), "tool": tool, "input": clip(&input["tool_input"].to_string(), 300), "denied": why }));
+                return json!({ "hookSpecificOutput": { "hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": why } });
+            }
+        }
+        self.0.hook(callback, input, cancel)
+    }
 }
 
 #[cfg(test)]
@@ -368,6 +406,19 @@ mod tests {
         assert_eq!(cfg.allowed, ["mcp__margin__read_block", "mcp__margin__outline", "mcp__margin__search_doc", "mcp__margin__code_links"], "the read-only tools run without a permission request; reader_profile asks");
         assert_eq!(cfg.sdk_servers, ["margin"]);
         assert_eq!(cfg.hooks, [("PreToolUse".to_string(), ".*".to_string(), "pre".to_string())]);
+    }
+
+    #[test]
+    fn connectors_outside_the_document_list_are_refused() {
+        let allow = vec!["claude.ai Google Calendar".to_string(), "posthog".to_string()];
+        assert_eq!(mcp_refused("mcp__claude_ai_Google_Calendar__list_events", &allow), None);
+        assert_eq!(mcp_refused("mcp__posthog__exec", &allow), None);
+        assert_eq!(mcp_refused("ToolSearch", &allow), None, "only MCP tools are judged here");
+        assert_eq!(mcp_refused("Read", &[]), None);
+        for t in ["mcp__claude_ai_Gmail__send_message", "mcp__claude_ai_Google__x", "mcp__posthog2__exec", "mcp__claude_ai_Google_Calendar_x__y"] {
+            assert!(mcp_refused(t, &allow).is_some_and(|w| w.contains("not switched on")), "{t}");
+        }
+        assert!(mcp_refused("mcp__posthog__exec", &[]).is_some(), "nothing allowed: every connector is refused");
     }
 
     #[test]

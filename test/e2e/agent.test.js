@@ -307,13 +307,28 @@ test('connectors: off by default; on, a separate session with the user settings 
 	assert.match(c.error, /switched off/);
 	assert.ok(!turnsSent().at(-1).includes('<connector-results'));
 	await post(server, '/api/agent/settings', { connectors: true });
+	const connectorsSessions = () => log().filter(l => l.argv?.includes('stream-json') && l.argv[l.argv.indexOf('--setting-sources') + 1] === 'user');
+	// on, but no connector switched on for this document (connections.json, README 7.11.4): no look-up starts
+	const r1 = await q('when is the review', { connectors: true });
+	assert.match(r1.events.find(e => e.type === 'connectors').error, /no connector is switched on for this document/);
+	assert.equal(connectorsSessions().length, 0, 'no connectors session without an allowed connector');
+	// the listing knows three; the reader switches two on for this document in the Connections tab
+	fs.mkdirSync(path.join(server.dir, 'cache'), { recursive: true });
+	fs.writeFileSync(path.join(server.dir, 'cache/connectors.json'), JSON.stringify({ servers: ['claude.ai Gmail', 'claude.ai Google Calendar', 'claude.ai Linear'].map(name => ({ name, kind: 'claude.ai', transport: 'http', status: 'Connected', ok: true })), checkedAt: Date.now() }));
+	for (const name of ['claude.ai Gmail', 'claude.ai Google Calendar']) {
+		const res = await server.api(`/api/doc/${doc.id}/connections`, { method: 'PUT', body: JSON.stringify({ connector: { name, on: true } }) });
+		assert.equal(res.status, 200, await res.text());
+	}
+	const stored = JSON.parse(fs.readFileSync(path.join(server.dir, 'data/docs', doc.id, 'connections.json'), 'utf8'));
+	assert.deepEqual(stored.connectors.effective, ['claude.ai Gmail', 'claude.ai Google Calendar']);
 	const r2 = await q('when is the review', { connectors: true });
 	assert.equal(r2.events.find(e => e.type === 'connectors').found, true);
-	const cs = log().filter(l => l.argv?.includes('stream-json') && l.argv[l.argv.indexOf('--setting-sources') + 1] === 'user');
+	const cs = connectorsSessions();
 	assert.equal(cs.length, 1, 'one connectors session');
 	const argv = cs[0].argv, val = k => argv[argv.indexOf(k) + 1];
 	assert.equal(val('--tools'), 'ToolSearch');
 	assert.equal(val('--model'), 'haiku');
+	assert.equal(val('--disallowedTools'), 'mcp__claude_ai_Linear', 'the known connector the document does not allow');
 	assert.ok(!argv.includes('--strict-mcp-config') && !argv.includes('--plugin-dir') && !argv.includes('--mcp-config'));
 	assert.match(val('--system-prompt'), /^You look up facts/);
 	const sent = turnsSent().at(-1);
@@ -327,6 +342,20 @@ test('connectors: off by default; on, a separate session with the user settings 
 	await post(server, `/api/doc/${doc.id}/confirm`, { id: k.id, allow: false });
 	await stream.wait(e => e.turn === turn && e.type === 'turn_end');
 	assert.equal(stream.all.find(e => e.turn === turn && e.type === 'connectors').found, false, 'refused: nothing found, nothing sent');
+	// a connector the document does not allow: refused without a confirm line, by the CLI (named in
+	// --disallowedTools) or, for one the listing never showed, by Margin's own hook
+	for (const [question, tool, by] of [['what does linear say about the review', 'mcp__claude_ai_Linear__list_issues', 'disallowed by --disallowedTools'], ['search notion for the review', 'mcp__claude_ai_Notion__search', 'not switched on for this document']]) {
+		const n1 = stream.all.length;
+		const rr = await q(question, { connectors: true });
+		assert.equal(rr.events.find(e => e.type === 'connectors').found, false, question);
+		assert.ok(!stream.all.slice(n1).some(e => e.type === 'confirm'), 'no confirm line');
+		const d = log().filter(l => l.tool === tool).at(-1);
+		assert.equal(d.decided.allow, false);
+		assert.match(d.decided.why, new RegExp(by));
+	}
+	const agentLog = fs.readFileSync(path.join(server.dir, 'data/docs', doc.id, 'agent.log'), 'utf8');
+	assert.match(agentLog, /"denied":"the connector claude_ai_Notion is not switched on for this document/);
+	assert.equal(connectorsSessions().length, 1, 'still the one connectors session');
 	await post(server, '/api/agent/settings', { connectors: false });
 });
 

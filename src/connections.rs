@@ -1260,6 +1260,21 @@ pub fn leader(cands: &[Value], want: impl Fn(&Value) -> bool) -> Option<&Value> 
 /// leads() - leader()'s rule: @n wanted (counted up to 4), the first with @first points, the second with @second.
 fn leads(first: f64, second: Option<f64>, n: usize) -> bool { n <= 3 || second.is_none_or(|s| first >= LEAD * s) }
 
+/// connectors() - the connectors the agent's connectors session (connect.rs) may use for @doc_id,
+/// and those it must not: connections.json connectors.effective (README 7.11.4), and every other
+/// name the last `claude mcp list` gave (<cache>/connectors.json servers[].name). A document whose
+/// file has no effective list yet gets it computed as publish() would.
+/// Return: (allowed, denied), names as `claude mcp list` prints them.
+pub fn connectors(doc_id: &str) -> (Vec<String>, Vec<String>) {
+    let conn = stored(doc_id);
+    let allow = match conn["connectors"]["effective"].as_array() {
+        Some(_) => strs(&conn["connectors"]["effective"]),
+        None => strs(&mcp::effective(latest(doc_id).as_deref(), &conn)["on"]),
+    };
+    let deny = mcp::known().into_iter().filter(|n| !allow.contains(n)).collect();
+    (allow, deny)
+}
+
 /// summary() - what the page shows: the codebases of the document, the workspace's among them,
 /// the repository the GitHub tab is about, the links to issues and pull requests.
 /// @root: the workspace root work.rs chose, None for a scratch directory.

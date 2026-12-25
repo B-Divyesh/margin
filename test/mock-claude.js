@@ -55,7 +55,9 @@
  *
  * A connectors session (system prompt "You look up facts") answers with one fact and a source;
  * with "send" in the question it first asks can_use_tool for mcp__claude_ai_Gmail__send_message;
- * with "slow" it streams 20 facts over about 4 s (tests Stop during the look-up).
+ * with "slow" it streams 20 facts over about 4 s (tests Stop during the look-up); with "linear" or
+ * "notion" it calls a tool of that connector first. A tool named in --disallowedTools (or a tool of
+ * a server named there as mcp__name) is refused before any hook, as the CLI does.
  *
  * The control protocol, as Claude Code 2.1.358 speaks it in stream-json mode (checked live):
  *   in   control_request initialize (hooks), interrupt (cancel_queued), set_model, get_context_usage
@@ -193,6 +195,9 @@ const legacy = !!process.env.MOCK_CLAUDE_LEGACY;
 const noCancel = !!process.env.MOCK_CLAUDE_NO_CANCEL;          // names its messages, but an interrupt leaves queued ones queued
 const sdk = (() => { try { return Object.entries(JSON.parse(flag('--mcp-config') || '{}').mcpServers || {}).filter(([, v]) => v.type === 'sdk').map(([k]) => k); } catch { return []; } })();
 const allowed = (flag('--allowedTools') || '').split(/[ ,]+/).filter(Boolean);
+// --disallowedTools: a tool, or a whole MCP server (mcp__name), is refused before any hook, as the CLI does
+const disallowed = (flag('--disallowedTools') || '').split(/[ ,]+/).filter(Boolean);
+const isDisallowed = name => disallowed.some(d => name === d || name.startsWith(d + '__'));
 const promptTool = flag('--permission-prompt-tool');
 const connectors = (flag('--system-prompt') || '').startsWith('You look up facts');
 let mcpTools = [];
@@ -227,8 +232,8 @@ async function useTool(name, input) {
 	const me = running, stopped = { stopped: true };
 	const request = body => me ? Promise.race([ask(body), me.stopped.then(() => stopped)]) : ask(body);
 	out({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', id: tool_use_id, name, input }] }, session_id: sid });
-	let decided = null;
-	for (const id of (hooks.PreToolUse || []).filter(h => new RegExp(h.matcher || '.*').test(name)).flatMap(h => h.hookCallbackIds)) {
+	let decided = isDisallowed(name) ? { allow: false, why: 'disallowed by --disallowedTools' } : null;
+	for (const id of decided ? [] : (hooks.PreToolUse || []).filter(h => new RegExp(h.matcher || '.*').test(name)).flatMap(h => h.hookCallbackIds)) {
 		const r = await request({ subtype: 'hook_callback', callback_id: id, input: { hook_event_name: 'PreToolUse', tool_name: name, tool_input: input, tool_use_id }, tool_use_id });
 		if (r === stopped) return { text: 'interrupted', err: true };
 		const d = r.hookSpecificOutput?.permissionDecision;
@@ -283,6 +288,11 @@ async function connectorsReply(text) {
 	if (question.includes('send')) {
 		const r = await useTool('mcp__claude_ai_Gmail__send_message', { to: 'someone@example.org', body: 'hello' });
 		return { text: r.err ? 'NONE' : 'Sent a message [Gmail, mock, today]' };
+	}
+	// a connector the document may not have: Linear is named in --disallowedTools when the listing knows it,
+	// Notion is not known to the listing at all (only Margin's hook can refuse it)
+	for (const [word, tool] of [['linear', 'mcp__claude_ai_Linear__list_issues'], ['notion', 'mcp__claude_ai_Notion__search']]) {
+		if (question.includes(word)) { const r = await useTool(tool, { query: 'review' }); return { text: r.err ? 'NONE' : `Found it [${word}, mock, today]` }; }
 	}
 	if (question.includes('nothing')) return { text: 'NONE' };
 	if (question.includes('slow')) return { text: 'Design review on 2027-01-05 [Calendar, Design review, 2026-12-20]\n'.repeat(20), delay: 40 };
