@@ -115,7 +115,8 @@ body.no-doc #stage{grid-template:minmax(0,1fr)/minmax(0,1fr) !important}
 #side-tabs button[aria-selected="true"]{flex-shrink:0;border-bottom-color:var(--ink);color:var(--ink);font-weight:500}
 #side-tabs button:focus-visible{outline-offset:calc(-1 * var(--l-focus))}
 #side-tabs button:last-child{margin-inline-end:0}
-@container tabs (max-width:340px){#side-tabs button{padding-inline:0;margin-inline-end:var(--s-2)}#side-tabs button:last-child{margin-inline-end:0}}
+/* a narrow pane (280 px beside a document at 1100 px) holds six tabs: Code, Terminal, Machine, GitHub and two of plugins */
+@container tabs (max-width:340px){#side-tabs button{min-width:4.5ch;padding-inline:0;margin-inline-end:var(--s-1)}#side-tabs button:last-child{margin-inline-end:0}}
 #side-tabs .dot{display:inline-block;width:var(--s-2);height:var(--s-2);border-radius:50%;background:var(--accent);margin-left:var(--s-2);vertical-align:middle}
 #side-body{min-height:0;min-width:0;position:relative;background:var(--canvas)}
 #side-body>.pane{position:absolute;inset:0;display:none;min-height:0;min-width:0}
