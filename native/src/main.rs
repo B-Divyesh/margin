@@ -1,18 +1,22 @@
 //! margin-native - Margin's reader without a browser.
 //!
-//!     margin-native FILE [--edits EDITS.json] [--dark|--light]     open a window
+//!     margin-native FILE [--edits EDITS.json|--no-edits] [--dark|--light]   open a window
 //!     margin-native blocks FILE                                     block ids, one JSON line each
 //!     margin-native bench FILE [options]                            Phase 0 gate measurements
 //!     margin-native png FILE OUT.png [--y CSS_PX] [options]         one viewport, engine only
+//!     margin-native edits FILE --edits EDITS.json                   what each edit shows, one JSON line each
 //!     margin-native shots FILE OUTDIR [options]                     gpui headless window shots
 mod blocks;
 mod edits;
 mod engine;
+mod fold;
 mod fonts;
 mod net;
 mod pdf;
 mod sanitize;
 mod source;
+mod store;
+mod sys;
 mod svgfix;
 mod tiles;
 mod ui;
@@ -28,6 +32,9 @@ pub struct Args {
     pub opts: engine::Opts,
     pub y: f64,
     pub flags: Vec<String>,
+    /// --auto-edits / --no-edits: read Margin's stored edits of the document (store.rs).
+    /// The window does unless --no-edits; the other commands do only with --auto-edits.
+    pub auto_edits: Option<bool>,
 }
 
 fn parse_args() -> Args {
@@ -37,9 +44,12 @@ fn parse_args() -> Args {
     let mut y = 0.0;
     let mut flags = vec![];
     let mut dark = None;
+    let mut auto_edits = None;
     while let Some(x) = a.next() {
         match x.as_str() {
             "--edits" => opts.edits = a.next().map(PathBuf::from),
+            "--no-edits" => auto_edits = Some(false),
+            "--auto-edits" => auto_edits = Some(true),
             "--dark" => dark = Some(true),
             "--light" => dark = Some(false),
             "--w" => opts.width_css = a.next().and_then(|v| v.parse().ok()).unwrap_or(opts.width_css),
@@ -47,6 +57,7 @@ fn parse_args() -> Args {
             "--scale" => opts.scale = a.next().and_then(|v| v.parse().ok()).unwrap_or(opts.scale),
             "--y" => y = a.next().and_then(|v| v.parse().ok()).unwrap_or(0.0),
             "--whole" => opts.chunked = false,
+            "--pre-w" => flags.push(format!("--pre-w={}", a.next().unwrap_or_default())),
             f if f.starts_with("--") => flags.push(f.to_string()),
             _ => pos.push(x),
         }
@@ -55,7 +66,8 @@ fn parse_args() -> Args {
         opts.dark = d;
         opts.fixed_scheme = true;
     }
-    Args { pos, opts, y, flags }
+    opts.auto_edits = opts.edits.is_none() && auto_edits == Some(true);
+    Args { pos, opts, y, flags, auto_edits }
 }
 
 /// tune_malloc() - give large buffers back to the system when they are freed.
@@ -99,6 +111,7 @@ fn main() {
         Some("blocks") => bench::blocks(&args),
         Some("bench") => bench::bench(&args),
         Some("png") => bench::png(&args),
+        Some("edits") => bench::edits(&args),
         #[cfg(feature = "shots")]
         Some("shots") => shots::shots(&args),
         Some(_) => ui::run(args),

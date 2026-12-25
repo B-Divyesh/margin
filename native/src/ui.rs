@@ -14,14 +14,14 @@
 //! The page itself is never drawn here: strips arrive from the document thread (worker.rs)
 //! as images and are placed with paint_image(). Everything else is gpui: the mark is a quad,
 //! the outline and find bar are elements.
-use crate::engine::{BlockBox, Heading, Opts};
+use crate::engine::{BlockBox, Heading, Opts, SCHEME_WAIT};
 use crate::source::Kind;
-use crate::tiles::Tile;
+use crate::tiles::{TILE_CSS, Tile};
 use crate::worker::{self, Cmd, Ev};
 use futures::StreamExt;
 use futures::channel::mpsc::UnboundedReceiver;
 use gpui::{
-    App, Bounds, ClipboardItem, Context, Corners, FocusHandle, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Render, ScrollDelta, ScrollWheelEvent, SharedString, Window, WindowAppearance, WindowBounds, WindowOptions, canvas, div, fill,
+    App, Bounds, ClipboardItem, Context, Corners, FocusHandle, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Render, ScrollDelta, ScrollEvent, SharedString, Window, WindowAppearance, WindowBounds, WindowOptions, canvas, div, fill,
     point, prelude::*, px, rgb, rgba, size,
 };
 use std::collections::HashMap;
@@ -103,10 +103,25 @@ pub struct Reader {
     status: Option<(String, Instant)>,
     pub trace: Trace,
     last_frame: Option<Instant>,
-    error: Option<String>,
+    pub error: Option<String>,
+    /// where the current match of find is, document CSS px
+    pub found_y: Option<f32>,
     /// draw no strips (the shot harness times the GPU cost of the strips with it)
     pub hide_tiles: bool,
     status_timer: Option<Instant>,
+    /// layout generation: raised when the window asks for another width or colour scheme;
+    /// strips of another generation are not drawn (worker.rs Ev::Tile)
+    pub generation: u32,
+    /// write the window's size when it changes, for the next start (sys.rs); the real
+    /// window only
+    pub remember_size: bool,
+    size_saved: bool,
+    /// time spent unpacking strips in render(), ms, one entry per frame that unpacked any
+    pub unpack_ms: Vec<f64>,
+    /// strips being unpacked on the background executor (key, generation)
+    unpacking: std::collections::HashSet<(u32, u32)>,
+    /// unpack strips just outside the window ahead of time (MARGIN_NATIVE_PREFETCH=0: never)
+    prefetch: bool,
 }
 
 impl Reader {
@@ -120,15 +135,25 @@ impl Reader {
         let vs = window.viewport_size();
         let scale = window.scale_factor();
         let fixed = opts.fixed_scheme;
-        let dark = if fixed { opts.dark } else { matches!(window.appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark) };
+        // gpui learns the scheme from the desktop portal after the window opens (it says
+        // light until then); the answer the document thread waited for is the better one
+        let asked = if fixed { None } else { pre.as_ref().and_then(|p| p.opts.scheme.as_ref()).and_then(|s| s.wait(SCHEME_WAIT)) };
+        let dark = if fixed { opts.dark } else { asked.unwrap_or_else(|| matches!(window.appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark)) };
+        let mut generation = 0;
         let (handle, rx) = match pre {
             Some(p) => {
                 let (w, h): (f32, f32) = (vs.width.into(), vs.height.into());
-                if (w, h, scale) != (p.opts.width_css, p.opts.height_css, p.opts.scale) {
-                    let _ = p.handle.tx.send(Cmd::Resize { w, h, scale });
+                let pre_dark = if fixed { p.opts.dark } else { p.opts.scheme.as_ref().and_then(|s| s.wait(SCHEME_WAIT)).unwrap_or(p.opts.dark) };
+                // another width or scheme than the page was laid out for: a new generation,
+                // whose strips alone are drawn
+                if (w, scale) != (p.opts.width_css, p.opts.scale) || dark != pre_dark {
+                    generation = 1;
                 }
-                if dark != p.opts.dark {
-                    let _ = p.handle.tx.send(Cmd::Dark(dark));
+                if (w, h, scale) != (p.opts.width_css, p.opts.height_css, p.opts.scale) {
+                    let _ = p.handle.tx.send(Cmd::Resize { w, h, scale, generation });
+                }
+                if dark != pre_dark {
+                    let _ = p.handle.tx.send(Cmd::Dark(dark, generation));
                 }
                 (p.handle, p.rx)
             }
@@ -160,7 +185,8 @@ impl Reader {
             let d = matches!(window.appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark);
             if d != r.dark {
                 r.dark = d;
-                r.send(Cmd::Dark(d));
+                r.new_gen();
+                r.send(Cmd::Dark(d, r.generation));
                 cx.notify();
             }
         })
@@ -195,10 +221,23 @@ impl Reader {
             trace: Trace { t0: Some(t0), ..Default::default() },
             last_frame: None,
             error: None,
+            found_y: None,
             hide_tiles: false,
             status_timer: None,
+            generation,
+            remember_size: false,
+            size_saved: false,
+            unpack_ms: vec![],
+            unpacking: Default::default(),
+            prefetch: std::env::var("MARGIN_NATIVE_PREFETCH").map(|v| v != "0").unwrap_or(true),
         };
         (r, rx)
+    }
+
+    /// new_gen() - the page is laid out again for another width or scheme: drop every strip.
+    fn new_gen(&mut self) {
+        self.generation += 1;
+        self.tiles.clear();
     }
 
     fn send(&self, c: Cmd) {
@@ -213,7 +252,7 @@ impl Reader {
                 self.title = title;
                 self.kind = kind;
             }
-            Ev::Layout { height, width, boxes, outline, loaded, edits_total, edits_placed } => {
+            Ev::Layout { generation: _, height, width, boxes, outline, loaded, edits_total, edits_placed } => {
                 self.height = height;
                 self.page_w = width;
                 self.boxes = boxes;
@@ -223,7 +262,9 @@ impl Reader {
                 self.clamp();
             }
             Ev::Tile(t) => {
-                self.tiles.insert(t.key, t);
+                if t.generation == self.generation {
+                    self.tiles.insert(t.key, t);
+                }
             }
             Ev::Evict(keys) => {
                 for k in keys {
@@ -242,6 +283,7 @@ impl Reader {
                     f.count = count;
                     f.index = index;
                 }
+                self.found_y = y;
                 if let Some(y) = y {
                     let vh = self.view.1;
                     if y < self.scroll + 40.0 || y > self.scroll + vh - 80.0 {
@@ -258,9 +300,15 @@ impl Reader {
                     self.trace.marks.push((name, v));
                 }
             }
+            Ev::Notice(n) => self.say(n),
             Ev::Error(e) => self.error = Some(e),
         }
         cx.notify();
+    }
+
+    /// failed() - the document could not be shown.
+    pub fn failed(&self) -> bool {
+        self.error.is_some()
     }
 
     /// figure_tops() - the top of every figure block, for the shot harness.
@@ -400,7 +448,7 @@ impl Reader {
         cx.notify();
     }
 
-    fn wheel(&mut self, ev: &ScrollWheelEvent, _w: &mut Window, cx: &mut Context<Self>) {
+    fn wheel(&mut self, ev: &ScrollEvent, _w: &mut Window, cx: &mut Context<Self>) {
         let dy: f32 = match ev.delta {
             ScrollDelta::Pixels(p) => -f32::from(p.y),
             ScrollDelta::Lines(l) => -l.y * 48.0,
@@ -440,7 +488,7 @@ impl Reader {
                 self.send(Cmd::Select(a, self.doc_point(ev.position)));
             } else {
                 self.send(Cmd::ClearSelection);
-                self.send(Cmd::BlockAt(a.0, a.1));
+                self.send(Cmd::Click(a.0, a.1));
             }
             cx.notify();
         }
@@ -509,9 +557,18 @@ impl Render for Reader {
         // follow the window's size and scale
         let vs = window.viewport_size();
         let v = (f32::from(vs.width), f32::from(vs.height), window.scale_factor());
-        if v != self.view {
+        if v != self.view || self.remember_size && !self.size_saved {
+            if v != self.view && (v.0, v.2) != (self.view.0, self.view.2) {
+                self.new_gen();
+            }
+            // the next start lays the page out at this size from the first frame (sys.rs); a
+            // tiling compositor resizes rarely, so the file is written on each change
+            if self.remember_size {
+                crate::sys::save_size(v.0, v.1, v.2);
+                self.size_saved = true;
+            }
             self.view = v;
-            self.send(Cmd::Resize { w: v.0, h: v.1, scale: v.2 });
+            self.send(Cmd::Resize { w: v.0, h: v.1, scale: v.2, generation: self.generation });
             self.clamp();
         }
         if let Some(to) = self.anim_to {
@@ -544,14 +601,54 @@ impl Render for Reader {
         let vh = self.view.1;
         // strips that meet the window, in paint order: unpacked while in view, packed again
         // (image dropped, and gpui frees its texture) once out of view
+        //
+        // A strip about to enter the window (a third of a strip above, one strip below) is
+        // unpacked on the background executor, so that render() itself rarely unpacks; one
+        // that is in view and not ready is unpacked here, so nothing is ever left blank.
         let mut draw: Vec<Tile> = vec![];
+        let t_unpack = Instant::now();
+        let mut unpacked = false;
+        let (ahead0, ahead1) = (scroll - TILE_CSS / 3.0, scroll + vh + TILE_CSS);
+        let mut soon = vec![];
         for tl in self.tiles.values_mut() {
             if tl.y < scroll + vh && tl.y + tl.h > scroll {
+                unpacked |= tl.image.is_none();
                 tl.unpacked();
                 draw.push(tl.clone());
+            } else if self.prefetch && tl.y < ahead1 && tl.y + tl.h > ahead0 {
+                if tl.image.is_none() && tl.packed.is_some() {
+                    soon.push(tl.clone());
+                }
             } else if tl.image.is_some() && tl.packed.is_some() {
                 tl.image = None;
             }
+        }
+        if unpacked {
+            self.unpack_ms.push(t_unpack.elapsed().as_secs_f64() * 1000.0);
+        }
+        for tl in soon {
+            let key = (tl.key, tl.generation);
+            if !self.unpacking.insert(key) {
+                continue;
+            }
+            let Some(packed) = tl.packed.clone() else { continue };
+            let mine = packed.clone();
+            let (w, h) = tl.px;
+            let job = cx.background_spawn(async move { crate::tiles::image_from_packed(&packed, w, h) });
+            cx.spawn(async move |this, cx| {
+                let img = job.await;
+                let _ = this.update(cx, |r, _cx| {
+                    r.unpacking.remove(&key);
+                    if let Some(t) = r.tiles.get_mut(&key.0) {
+                        // still the same strip, and still wanted: keep the image
+                        let same = t.generation == key.1 && t.packed.as_ref().is_some_and(|p| std::sync::Arc::ptr_eq(p, &mine));
+                        if same && t.image.is_none() {
+                            t.image = Some(img);
+                        }
+                    }
+                });
+            })
+            .detach();
         }
         draw.sort_by(|a, b| a.y.partial_cmp(&b.y).unwrap());
         if self.hide_tiles {
@@ -590,7 +687,24 @@ impl Render for Reader {
             },
         )
         .size_full();
-        let status = self.status.as_ref().map(|s| s.0.clone()).or_else(|| (!self.loaded && self.height > 0.0).then(|| "laying out the rest of the page…".to_string())).or_else(|| self.error.clone());
+        let status = self.status.as_ref().map(|s| s.0.clone()).or_else(|| (!self.loaded && self.height > 0.0 && self.error.is_none()).then(|| "laying out the rest of the page…".to_string()));
+        // a document that cannot be shown says so in the middle of the window
+        let error = self.error.clone().map(|e| {
+            div().absolute().top_0().left_0().size_full().flex().items_center().justify_center().child(
+                div()
+                    .max_w(px(640.0))
+                    .px(px(20.0))
+                    .py(px(14.0))
+                    .bg(t.panel)
+                    .border_1()
+                    .border_color(t.rule)
+                    .rounded(px(6.0))
+                    .font_family("IBM Plex Sans")
+                    .text_size(px(16.0))
+                    .text_color(t.ink)
+                    .child(SharedString::from(e)),
+            )
+        });
         // PDF pages are white sheets on a grey desk
         let desk: Hsla = match (self.kind, self.dark) {
             (Kind::Pdf, false) => rgb(0xdedede).into(),
@@ -603,13 +717,14 @@ impl Render for Reader {
             .track_focus(&self.focus)
             .key_context("Reader")
             .on_key_down(cx.listener(Self::key))
-            .on_scroll_wheel(cx.listener(Self::wheel))
+            .on_scroll(cx.listener(Self::wheel))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::down))
             .on_mouse_move(cx.listener(Self::moved))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::up))
             .child(page)
             .when(self.outline_open, |d| d.child(self.outline_panel(&t, cx)))
             .when_some(self.find.as_ref(), |d, f| d.child(self.find_bar(f, &t)))
+            .when_some(error, |d, e| d.child(e))
             .when_some(status, |d, s| {
                 d.child(
                     div()
@@ -652,22 +767,41 @@ pub fn run(args: crate::Args) -> Result<(), String> {
     if !path.exists() {
         return Err(format!("{}: no such file", path.display()));
     }
-    // the window asks for 1280x1000 CSS px; the compositor may give another size, which the
-    // document thread then lays out again (Resize)
-    let opts = Opts { width_css: 1280.0, height_css: 1000.0, ..args.opts.clone() };
+    // The document thread starts before the window, at the size the window had last time
+    // (the compositor picks it; the window asks for 1280x1000 CSS px when there is none) and
+    // in the desktop's colour scheme, asked on a thread now (sys.rs). A wrong guess costs a
+    // second layout, never a frame of the old one (Ev::Tile generations).
+    let (w, h, scale) = crate::sys::last_size().unwrap_or((1280.0, 1000.0, args.opts.scale));
+    let scheme = (!args.opts.fixed_scheme).then(crate::sys::SchemeProbe::start);
+    let opts = Opts { width_css: w, height_css: h, scale, scheme, auto_edits: args.opts.edits.is_none() && args.auto_edits != Some(false), ..args.opts.clone() };
     let pre = std::cell::RefCell::new(Some(prespawn(path.clone(), opts.clone())));
     gpui_platform::application().run(move |cx: &mut App| {
         let _ = cx.text_system().add_fonts(crate::fonts::ui_fonts());
         let bounds = Bounds::centered(None, size(px(1280.0), px(1000.0)), cx);
         let title = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        cx.open_window(
+        let opened = cx.open_window(
             WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), app_id: Some("margin-native".into()), titlebar: Some(gpui::TitlebarOptions { title: Some(format!("{title} · Margin").into()), ..Default::default() }), ..Default::default() },
             {
                 let (path, opts, pre) = (path.clone(), opts.clone(), pre.borrow_mut().take());
-                move |window, cx| cx.new(|cx| Reader::new(path, opts, pre, window, cx, true).0)
+                move |window, cx| {
+                    cx.new(|cx| {
+                        let mut r = Reader::new(path, opts, pre, window, cx, true).0;
+                        r.remember_size = true;
+                        r
+                    })
+                }
             },
-        )
-        .detach_and_log_err(cx);
+        );
+        // A window that cannot open (no GPU presentation: Vulkan on an X server without DRI3,
+        // a broken driver) must not leave a process without a window: say why and quit.
+        cx.spawn(async move |cx| {
+            if let Err(e) = opened.await {
+                eprintln!("margin-native: cannot open a window: {e:#}");
+                eprintln!("margin-native: MARGIN_NATIVE_GL=1 lets wgpu try OpenGL as well");
+                cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
         cx.activate(true);
     });
     Ok(())

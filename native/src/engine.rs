@@ -35,13 +35,21 @@ pub struct Opts {
     /// Insert the page in parts (default); false lays out the whole page at once.
     pub chunked: bool,
     pub edits: Option<std::path::PathBuf>,
+    /// Without --edits, read the edits Margin stored for this document (store::edits_path()).
+    pub auto_edits: bool,
     /// --dark or --light was given: do not follow the system's colour scheme.
     pub fixed_scheme: bool,
+    /// The desktop's colour scheme, being asked (sys.rs); open() waits for it after reading
+    /// the file, so that the page is laid out once, in the scheme the window will have.
+    pub scheme: Option<std::sync::Arc<crate::sys::SchemeProbe>>,
 }
+
+/// SCHEME_WAIT - how long the document thread and the window wait for the desktop's answer.
+pub const SCHEME_WAIT: std::time::Duration = std::time::Duration::from_millis(150);
 
 impl Default for Opts {
     fn default() -> Self {
-        Self { width_css: 1920.0, height_css: 1080.0, scale: 2.0, dark: false, chunked: true, edits: None, fixed_scheme: false }
+        Self { width_css: 1920.0, height_css: 1080.0, scale: 2.0, dark: false, chunked: true, edits: None, auto_edits: false, fixed_scheme: false, scheme: None }
     }
 }
 
@@ -70,7 +78,7 @@ pub struct Engine {
     pub net: Arc<LocalNet>,
     pub opts: Opts,
     container: Option<NodeId>,
-    pending: VecDeque<String>,
+    pending: VecDeque<Part>,
     pub parts_total: usize,
     colors: HashMap<String, String>,
     vals: BTreeSet<String>,
@@ -81,6 +89,27 @@ pub struct Engine {
     pub timings: Vec<(String, f64)>,
     /// The scroll position the reader sees (CSS px); queries in viewport coordinates use it.
     pub ui_scroll: f64,
+    /// Why the edits file could not be read; the document opens without its edits.
+    pub edits_error: Option<String>,
+    /// Where the edits came from, when there are any.
+    pub edits_from: Option<std::path::PathBuf>,
+}
+
+/// Part - a part of the page not yet in the document.
+enum Part {
+    /// source text of children of the content element (source.rs split())
+    Html(String),
+    /// children of the content element, parsed with the page and detached (detach_parts())
+    Nodes(Vec<NodeId>),
+}
+
+/// Match - one match of find(): a range of the text of an inline formatting context.
+#[derive(Clone, Copy, Debug)]
+pub struct Match {
+    /// the inline root (or anonymous block) whose text holds the match
+    pub root: NodeId,
+    pub start: usize,
+    pub end: usize,
 }
 
 /// parse_rgba() - "rgb(r, g, b)" or "rgba(r, g, b, a)" as [r, g, b, a] (0-255, alpha 0-1).
@@ -118,7 +147,7 @@ impl Engine {
     }
 
     /// open() - read @path and lay out its first part.
-    pub fn open(path: &Path, opts: Opts) -> Result<Engine, String> {
+    pub fn open(path: &Path, mut opts: Opts) -> Result<Engine, String> {
         let mut timings = vec![];
         let t = Instant::now();
         let src = source::load(path)?;
@@ -133,10 +162,22 @@ impl Engine {
         svgfix::values(&src.html, &mut vals);
         let head = svgfix::head_of(&src.html).to_string();
         timings.push(("split".into(), ms(t)));
+        if let (false, Some(p)) = (opts.fixed_scheme, &opts.scheme) {
+            let t = Instant::now();
+            if let Some(d) = p.wait(SCHEME_WAIT) {
+                opts.dark = d;
+            }
+            timings.push(("scheme-wait".into(), ms(t)));
+        }
 
-        let edits = match &opts.edits {
-            Some(p) => Edits::load(p)?,
-            None => Edits::default(),
+        // A bad edits file is reported, not fatal: the document opens without the edits.
+        let edits_from = opts.edits.clone().or_else(|| opts.auto_edits.then(|| crate::store::edits_path(&src.path)).flatten());
+        let (edits, edits_error) = match &edits_from {
+            Some(p) => match Edits::load(p) {
+                Ok(e) => (e, None),
+                Err(e) => (Edits::default(), Some(format!("edits not shown: {e}"))),
+            },
+            None => (Edits::default(), None),
         };
         edits.svg_values(&mut vals);
         let net = LocalNet::new();
@@ -145,8 +186,11 @@ impl Engine {
         let colors = svgfix::probe(&head, &vals, scheme, net.clone());
         timings.push(("svg-colour-probe".into(), ms(t)));
 
+        // A page the source cut cannot split (implied end tags, a stray tag) is parsed whole
+        // and cut in the DOM instead (detach_parts()).
+        let cut_in_dom = opts.chunked && chunks.is_none() && src.html.len() > 48 * 1024;
         let (first, rest) = match chunks {
-            Some(c) => (c.first, c.rest),
+            Some(c) => (c.first, c.rest.into_iter().map(Part::Html).collect::<Vec<_>>()),
             None => (src.html.clone(), vec![]),
         };
         let parts_total = 1 + rest.len();
@@ -187,9 +231,14 @@ impl Engine {
             renderer: None,
             timings,
             ui_scroll: 0.0,
+            edits_error,
+            edits_from,
         };
         let t = Instant::now();
         e.prepare();
+        if cut_in_dom {
+            e.detach_parts(24 * 1024, 24 * 1024);
+        }
         e.timings.push(("prepare".into(), ms(t)));
         let t = Instant::now();
         e.resolve();
@@ -225,6 +274,54 @@ impl Engine {
         }
         drop(m);
         self.label_cells();
+    }
+
+    /// detach_parts() - cut a page parsed whole: keep the children of the content element up
+    /// to about @first bytes of markup, and detach the others, in runs of about @part bytes,
+    /// to be appended again one run per step(). The parser saw the whole page, so implied
+    /// end tags and mis-nesting are as a browser reads them.
+    fn detach_parts(&mut self, first: usize, part: usize) {
+        let Some(root) = self.container else { return };
+        let kids: Vec<NodeId> = self.doc.get_node(root).map(|n| n.children.iter().copied().collect()).unwrap_or_default();
+        if kids.len() < 2 {
+            return;
+        }
+        // the size of a subtree's markup, roughly: its text and 32 bytes a node
+        fn size(doc: &BaseDocument, id: NodeId) -> usize {
+            let Some(n) = doc.get_node(id) else { return 0 };
+            let own = match &n.data {
+                blitz_dom::NodeData::Text(t) => t.content.len(),
+                _ => 32,
+            };
+            own + n.children.iter().map(|&c| size(doc, c)).sum::<usize>()
+        }
+        let mut groups: Vec<Vec<NodeId>> = vec![];
+        let (mut acc, mut cur, mut keeping) = (0usize, vec![], true);
+        for k in kids {
+            acc += size(&self.doc, k);
+            if keeping {
+                if acc >= first {
+                    keeping = false;
+                    acc = 0;
+                }
+                continue;
+            }
+            cur.push(k);
+            if acc >= part {
+                groups.push(std::mem::take(&mut cur));
+                acc = 0;
+            }
+        }
+        if !cur.is_empty() {
+            groups.push(cur);
+        }
+        let mut m = self.doc.mutate();
+        for &k in groups.iter().flatten() {
+            m.remove_node(k);
+        }
+        drop(m);
+        self.parts_total = 1 + groups.len();
+        self.pending = groups.into_iter().map(Part::Nodes).collect();
     }
 
     /// label_cells() - data-l on every cell of a .stack table, named by its column's header
@@ -300,7 +397,6 @@ impl Engine {
     /// moved, or None when every part was already in.
     pub fn step(&mut self) -> Option<f32> {
         let part = self.pending.pop_front()?;
-        let part = svgfix::rewrite(&part, &self.colors);
         let root = self.container?;
         let above = self.height();
         // The content element ends where its last child ends; what follows it (padding,
@@ -310,12 +406,16 @@ impl Engine {
             let abs = n.absolute_position(0.0, 0.0);
             abs.y + r.size.height - r.padding.bottom - r.border.bottom
         }).unwrap_or(above).min(above);
-        {
-            let mut m = self.doc.mutate();
-            let tmp = m.create_element(QualName::new(None, ns!(html), local_name!("div")), vec![]);
-            m.set_inner_html(tmp, &part);
-            m.reparent_children(tmp, root);
-            m.remove_and_drop_node(tmp);
+        match part {
+            Part::Html(part) => {
+                let part = svgfix::rewrite(&part, &self.colors);
+                let mut m = self.doc.mutate();
+                let tmp = m.create_element(QualName::new(None, ns!(html), local_name!("div")), vec![]);
+                m.set_inner_html(tmp, &part);
+                m.reparent_children(tmp, root);
+                m.remove_and_drop_node(tmp);
+            }
+            Part::Nodes(ids) => self.doc.mutate().append_children(root, &ids),
         }
         self.label_cells();
         self.resolve();
@@ -399,6 +499,14 @@ impl Engine {
         self.doc.set_viewport_scroll(Point { x: 0.0, y: self.ui_scroll });
     }
 
+    /// release() - drop the rasteriser (its tile and strip buffers) while nothing is painted;
+    /// render() makes a new one when it is needed (MARGIN_NATIVE_KEEP_RENDERER=1 keeps it).
+    pub fn release(&mut self) {
+        if std::env::var_os("MARGIN_NATIVE_KEEP_RENDERER").is_none() {
+            self.renderer = None;
+        }
+    }
+
     /// set_size() - a new viewport size (CSS px) or scale.
     pub fn set_size(&mut self, w_css: f32, h_css: f32, scale: f32) {
         self.opts.width_css = w_css;
@@ -444,6 +552,19 @@ impl Engine {
         if self.measure_tone() {
             self.resolve();
         }
+    }
+
+    /// displayed() - @node and all its ancestors have a display other than none.
+    pub fn displayed(&self, node: NodeId) -> bool {
+        let mut cur = Some(node);
+        while let Some(id) = cur {
+            let Some(n) = self.doc.get_node(id) else { return false };
+            if n.is_element() && n.primary_styles().is_some() && self.doc.resolved_style_value(id, "display") == "none" {
+                return false;
+            }
+            cur = n.parent;
+        }
+        true
     }
 
     /// abs_rect() - the border box of @node in document CSS px.
@@ -506,43 +627,69 @@ impl Engine {
         self.doc.get_selected_text().unwrap_or_default()
     }
 
-    /// find() - the matches of @q (case-insensitive) in document order: (text node, byte offset).
-    pub fn find(&self, q: &str) -> Vec<(NodeId, usize)> {
-        let q = q.to_lowercase();
-        if q.is_empty() {
-            return vec![];
-        }
+    /// find() - the matches of @q (case-insensitive) in the text the reader sees, in
+    /// document order.
+    ///
+    /// The search runs over the text of each inline formatting context (Blitz keeps it, white
+    /// space collapsed, in inline_layout_data.text), reached through the layout tree: content
+    /// that is display:none (a closed <details>, a passage hidden by a rewrite, a gloss's
+    /// meaning) has no layout box and is not searched. Text that is visibility:hidden is
+    /// skipped too. The offsets are the ones set_text_selection() takes.
+    pub fn find(&self, q: &str) -> Vec<Match> {
         let mut out = vec![];
+        if q.trim().is_empty() {
+            return out;
+        }
         let Some(root) = self.container else { return out };
-        fn walk(doc: &BaseDocument, id: NodeId, q: &str, out: &mut Vec<(NodeId, usize)>) {
+        fn walk(doc: &BaseDocument, id: NodeId, q: &str, out: &mut Vec<Match>) {
             let Some(n) = doc.get_node(id) else { return };
-            if let blitz_dom::NodeData::Text(t) = &n.data {
-                let low = t.content.to_lowercase();
-                if low.len() == t.content.len() {
-                    let mut i = 0;
-                    while let Some(o) = low[i..].find(q) {
-                        out.push((id, i + o));
-                        i += o + q.len().max(1);
+            if n.flags.is_inline_root() {
+                let visible = n.primary_styles().is_none_or(|s| s.get_inherited_box().visibility == style::computed_values::visibility::T::Visible);
+                if let (true, Some(tl)) = (visible, n.element_data().and_then(|e| e.inline_layout_data.as_ref())) {
+                    for (a, b) in crate::fold::find_all(&tl.text, q) {
+                        // U+FFFC stands for an inline box (an image, an inline-block): not text
+                        if !tl.text[a..b].contains('\u{fffc}') {
+                            out.push(Match { root: id, start: a, end: b });
+                        }
                     }
                 }
-                return;
             }
-            if n.element_data().is_some_and(|e| matches!(e.name.local.as_ref(), "script" | "style")) {
-                return;
-            }
-            for &c in n.children.iter() {
+            let kids: Vec<NodeId> = match n.layout_children.borrow().as_ref() {
+                Some(k) => k.iter().copied().collect(),
+                None => return,
+            };
+            for c in kids {
                 walk(doc, c, q, out);
             }
         }
-        walk(&self.doc, root, &q, &mut out);
+        walk(&self.doc, root, q, &mut out);
         out
     }
 
-    /// show_match() - select match @m of length @len. Return: its y in document CSS px.
-    pub fn show_match(&mut self, m: (NodeId, usize), len: usize) -> Option<f32> {
-        self.doc.set_text_selection(m.0, m.1, m.0, m.1 + len);
-        let parent = self.doc.get_node(m.0)?.parent?;
-        self.abs_rect(parent).map(|r| r.1)
+    /// match_y() - the top of the line that holds @m, in document CSS px.
+    pub fn match_y(&self, m: &Match) -> Option<f32> {
+        self.match_rect(m).map(|r| r.1)
+    }
+
+    /// match_rect() - where @m starts: (x, top of its line, line height), document CSS px.
+    pub fn match_rect(&self, m: &Match) -> Option<(f32, f32, f32)> {
+        let n = self.doc.get_node(m.root)?;
+        let tl = n.element_data()?.inline_layout_data.as_ref()?;
+        let l = n.final_layout();
+        let p = n.absolute_position(0.0, 0.0);
+        let left = p.x + l.border.left + l.padding.left;
+        let top = p.y + l.border.top + l.padding.top + tl.block_offset;
+        let scale = tl.layout.scale().max(f32::EPSILON);
+        let cursor = parley::Cursor::from_byte_index(&tl.layout, m.start, parley::Affinity::Downstream);
+        let r = cursor.geometry(&tl.layout, 1.0);
+        Some((left + r.x0 as f32 / scale, top + r.y0 as f32 / scale, (r.y1 - r.y0) as f32 / scale))
+    }
+
+    /// show_match() - select @m, so that it is painted as selected. Return: its y in document
+    /// CSS px.
+    pub fn show_match(&mut self, m: &Match) -> Option<f32> {
+        self.doc.set_text_selection(m.root, m.start, m.root, m.end);
+        self.match_y(m)
     }
 
     /// block_at() - the block under a point in document CSS px.
@@ -560,6 +707,41 @@ impl Engine {
         None
     }
 
+    /// toggle_gloss_at() - a click at (@x, @y), document CSS px, on a gloss opens its meaning
+    /// in the text, as in the web reader (data-open); a click on an open meaning closes it.
+    /// Return: whether one was toggled. The caller repaints.
+    pub fn toggle_gloss_at(&mut self, x: f32, y: f32) -> bool {
+        self.doc.set_viewport_scroll(Point { x: 0.0, y: self.ui_scroll });
+        let Some(hit) = self.doc.hit(x, y - self.ui_scroll as f32) else { return false };
+        let class = |n: &blitz_dom::Node, c: &str| n.element_data().is_some_and(|e| e.classes.iter().any(|x| AsRef::<str>::as_ref(x) == c));
+        let open = QualName::new(None, ns!(), "data-open".into());
+        let mut id = Some(hit.node_id);
+        while let Some(i) = id {
+            let Some(n) = self.doc.get_node(i) else { return false };
+            if class(n, "mg-gloss") && !class(n, "mg-off") {
+                let is_open = n.attr("data-open".into()).is_some();
+                let mut m = self.doc.mutate();
+                if is_open { m.clear_attribute(i, open) } else { m.set_attribute(i, open, "") }
+                drop(m);
+                self.resolve();
+                return true;
+            }
+            if class(n, "mg-def") {
+                let Some(g) = n.parent.and_then(|p| self.doc.get_node(p)).and_then(|p| {
+                    let k = p.children.iter().position(|&c| c == i)?;
+                    p.children[..k].iter().rev().copied().find(|&c| self.doc.get_node(c).is_some_and(|c| c.is_element()))
+                }) else {
+                    return false;
+                };
+                self.doc.mutate().clear_attribute(g, open);
+                self.resolve();
+                return true;
+            }
+            id = n.parent;
+        }
+        false
+    }
+
     /// insert_note() - a note by Claude after block @id, as a live edit would add it.
     /// Return: whether it was placed. The caller resolves.
     pub fn insert_note(&mut self, id: &str, html: &str) -> bool {
@@ -574,6 +756,8 @@ impl Engine {
             section: None,
             phrase: String::new(),
             content: html.to_string(),
+            pick: 0.0,
+            undone: 0.0,
         });
         let len = self.tagger.blocks.len();
         self.edits.apply(&mut self.doc, &self.tagger, len..len, false, &self.colors) && self.edits.placed_count() > n

@@ -21,6 +21,8 @@ pub const TILE_CSS: f32 = 256.0;
 #[derive(Clone)]
 pub struct Tile {
     pub key: u32,
+    /// layout generation (worker.rs): a strip of an older width or colour scheme is not drawn
+    pub generation: u32,
     pub x: f32,
     pub y: f32,
     pub w: f32,
@@ -42,7 +44,7 @@ impl Tile {
     pub fn unpacked(&mut self) -> Option<Arc<RenderImage>> {
         if self.image.is_none() {
             let p = self.packed.as_ref()?;
-            self.image = Some(image_of(unpack(p, (self.px.0 * self.px.1) as usize), self.px.0, self.px.1));
+            self.image = Some(image_of(unpack_bytes(p, (self.px.0 * self.px.1) as usize), self.px.0, self.px.1));
         }
         self.image.clone()
     }
@@ -102,8 +104,47 @@ pub fn unpack(p: &[u32], n: usize) -> Vec<u32> {
     out
 }
 
-fn image_of(px: Vec<u32>, w: u32, h: u32) -> Arc<RenderImage> {
-    let bytes: Vec<u8> = px.into_iter().flat_map(u32::to_le_bytes).collect();
+/// unpack_bytes() - the pixels of pack(), @n of them, as the bytes of little-endian words:
+/// the buffer gpui takes, written in place (one pass, no copy).
+pub fn unpack_bytes(p: &[u32], n: usize) -> Vec<u8> {
+    let mut out = vec![0u8; n * 4];
+    // SAFETY: every bit pattern is a valid u32; align_to_mut() gives the aligned middle part
+    let (head, words, _) = unsafe { out.align_to_mut::<u32>() };
+    if !head.is_empty() || words.len() != n {
+        // an allocation not aligned to 4 bytes: word by word
+        let v = unpack(p, n);
+        for (d, w) in out.chunks_exact_mut(4).zip(v) {
+            d.copy_from_slice(&w.to_le_bytes());
+        }
+        return out;
+    }
+    let mut at = 0usize;
+    let mut i = 0;
+    while i < p.len() && at < n {
+        let w = p[i];
+        if w & 0x8000_0000 != 0 {
+            let c = ((w & 0x7fff_ffff) as usize).min(n - at);
+            words[at..at + c].fill(u32::from_le(p[i + 1]));
+            at += c;
+            i += 2;
+        } else {
+            let c = (w as usize).min(n - at);
+            for (d, s) in words[at..at + c].iter_mut().zip(&p[i + 1..i + 1 + c]) {
+                *d = u32::from_le(*s);
+            }
+            at += c;
+            i += 1 + w as usize;
+        }
+    }
+    out
+}
+
+/// image_from_packed() - the image of packed pixels @w x @h (any thread).
+pub fn image_from_packed(p: &[u32], w: u32, h: u32) -> Arc<RenderImage> {
+    image_of(unpack_bytes(p, (w * h) as usize), w, h)
+}
+
+fn image_of(bytes: Vec<u8>, w: u32, h: u32) -> Arc<RenderImage> {
     let buf = image::RgbaImage::from_raw(w, h, bytes).expect("buffer of w*h*4 bytes");
     Arc::new(RenderImage::new(SmallVec::from_elem(image::Frame::new(buf), 1)))
 }
@@ -169,6 +210,8 @@ mod tests {
         assert_eq!(unpack(&p, px.len()), px);
         assert_eq!(unpack(&pack(&[]), 0), Vec::<u32>::new());
         assert_eq!(unpack(&pack(&[5]), 1), vec![5]);
+        let bytes: Vec<u8> = px.iter().flat_map(|w| w.to_le_bytes()).collect();
+        assert_eq!(unpack_bytes(&p, px.len()), bytes);
     }
 }
 

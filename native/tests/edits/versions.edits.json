@@ -1,0 +1,17 @@
+[
+ {"id":"a1","t":1000,"tag":"rewrite","anchor":{"block":"ba2623h"},"attrs":{},"content":"ΩΩ is how a rewrite may start: FIRST VERSION"},
+ {"id":"a2","t":2000,"tag":"rewrite","anchor":{"block":"ba2623h"},"attrs":{},"content":"<p>Σᵢ wᵢ xᵢ, the SECOND VERSION…</p>"},
+
+ {"id":"b1","t":1000,"tag":"rewrite","anchor":{"block":"b1pnqzzr"},"attrs":{},"content":"Picked: the older version the reader chose","pick":3000},
+ {"id":"b2","t":2000,"tag":"rewrite","anchor":{"block":"b1pnqzzr"},"attrs":{},"content":"Newer but not chosen"},
+
+ {"id":"c1","t":1000,"tag":"rewrite","anchor":{"block":"bzhvagv"},"attrs":{},"content":"FIRST VERSION, undone","undone":5000},
+ {"id":"c2","t":2000,"tag":"rewrite","anchor":{"block":"bzhvagv"},"attrs":{},"content":"SECOND VERSION, undone","undone":5000},
+
+ {"id":"d1","t":1000,"tag":"rewrite","anchor":{"block":"b4kxhlk"},"attrs":{},"content":"Undone, then asked again","undone":5000},
+ {"id":"d2","t":6000,"tag":"rewrite","anchor":{"block":"b4kxhlk"},"attrs":{},"content":"Привет: written after the reader went back"},
+
+ {"id":"e1","t":1000,"tag":"rewrite","anchor":{"block":"bemibfq"},"attrs":{},"content":"Picked, then the author's text chosen after","pick":3000,"undone":4000},
+
+ {"id":"f1","t":1000,"tag":"gloss","anchor":{"block":"bilqz7f"},"attrs":{"phrase":"NEURON"},"content":"a unit that sums and squashes"}
+]

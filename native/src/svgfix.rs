@@ -124,12 +124,15 @@ pub fn rewrite(html: &str, map: &HashMap<String, String>) -> String {
 }
 
 /// head_of() - the page up to its <body>, which holds its style sheets.
+///
+/// The test is made on bytes: a '<' followed by a multi-byte character ("<td>σ" in a page
+/// with no <body>) must not be cut inside that character.
 pub fn head_of(html: &str) -> &str {
-    let lower = html.as_bytes();
+    let b = html.as_bytes();
     let mut i = 0;
     while let Some(o) = html[i..].find('<') {
         let a = i + o;
-        if lower.len() >= a + 5 && html[a + 1..a + 5].eq_ignore_ascii_case("body") {
+        if b.get(a + 1..a + 5).is_some_and(|t| t.eq_ignore_ascii_case(b"body")) {
             return &html[..a];
         }
         i = a + 1;
@@ -200,5 +203,15 @@ mod tests {
         assert!(out.contains(r#"<text fill="rgb(1, 1, 1)" data-mg-fill="var(--ink)" x="1">"#));
         assert!(out.contains(r#"stroke="color-mix(in srgb, red 50%, blue)""#));
         assert!(out.ends_with(r#"<svg><g fill="red"/></svg>"#));
+    }
+
+    #[test]
+    fn head_of_a_fragment_with_multibyte_text() {
+        // a fragment with no <body>: every '<' is looked at, some followed by Greek
+        let html = "<dl><dt>σ(u)</dt><dd><td>σ</td>λ<σ<ΩΩ</dd></dl>";
+        assert_eq!(head_of(html), html);
+        assert_eq!(head_of("<html><head><style>p{}</style></head><BODY><p>σ</p>"), "<html><head><style>p{}</style></head>");
+        assert_eq!(head_of("<σ"), "<σ");
+        assert_eq!(head_of("<bod"), "<bod");
     }
 }

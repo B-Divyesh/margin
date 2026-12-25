@@ -21,7 +21,7 @@ use crate::source::html_escape;
 use crate::svgfix;
 use blitz_dom::{BaseDocument, NodeData, NodeId, QualName, local_name, ns};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::Path;
 
 #[derive(Clone, Debug)]
@@ -35,6 +35,19 @@ pub struct Edit {
     pub section: Option<String>,
     pub phrase: String,
     pub content: String,
+    /// when the reader chose this version of the passage (ms), 0 if never
+    pub pick: f64,
+    /// when the reader went back to the author's text (ms), 0 if never
+    pub undone: f64,
+}
+
+/// Version - a rewrite placed as a version of its block (web/doc.js shownRewrite).
+struct Version {
+    block: NodeId,
+    el: NodeId,
+    /// max(t, pick): the newest version wins
+    rank: f64,
+    undone: f64,
 }
 
 #[derive(Default)]
@@ -42,8 +55,8 @@ pub struct Edits {
     pending: Vec<Edit>,
     /// edit id -> its element (gloss: the span around the phrase).
     pub placed: HashMap<String, NodeId>,
-    /// blocks hidden by a rewrite.
-    replaced: HashSet<NodeId>,
+    /// rewrites placed as versions of their block, in placement order
+    versions: Vec<Version>,
     tail: HashMap<NodeId, NodeId>,
     tail_rewrite: HashMap<NodeId, NodeId>,
     pub shown: bool,
@@ -79,6 +92,8 @@ impl Edits {
                 section: s(&e["anchor"]["section"]),
                 phrase: s(&e["attrs"]["phrase"]).unwrap_or_default(),
                 content: e["content"].as_str().unwrap_or("").to_string(),
+                pick: e["pick"].as_f64().unwrap_or(0.0),
+                undone: e["undone"].as_f64().unwrap_or(0.0),
             });
         }
         out.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
@@ -127,7 +142,54 @@ impl Edits {
                 changed = true;
             }
         }
+        if changed {
+            self.refresh(doc);
+        }
         changed
+    }
+
+    /// refresh() - show one version of each rewritten block, as web/doc.js refreshFilter():
+    /// the rewrite with the highest max(t, pick) (the later one on a tie), or none, and the
+    /// author's text, when the reader went back to it after that (undone).
+    fn refresh(&mut self, doc: &mut BaseDocument) {
+        let mut winner: HashMap<NodeId, usize> = HashMap::new();
+        let mut author: HashMap<NodeId, f64> = HashMap::new();
+        for (i, v) in self.versions.iter().enumerate() {
+            match winner.get(&v.block) {
+                Some(&w) if self.versions[w].rank > v.rank => {}
+                _ => {
+                    winner.insert(v.block, i);
+                }
+            }
+            if v.undone > 0.0 {
+                let a = author.entry(v.block).or_insert(0.0);
+                *a = a.max(v.undone);
+            }
+        }
+        for (b, at) in author {
+            if winner.get(&b).is_some_and(|&w| at > self.versions[w].rank) {
+                winner.remove(&b);
+            }
+        }
+        let blocks: std::collections::HashSet<NodeId> = self.versions.iter().map(|v| v.block).collect();
+        for (i, v) in self.versions.iter().enumerate() {
+            let on = self.shown && winner.get(&v.block) == Some(&i);
+            if on { remove_class(doc, v.el, "mg-off") } else { add_class(doc, v.el, "mg-off") }
+        }
+        for b in blocks {
+            if self.shown && winner.contains_key(&b) { add_class(doc, b, "mg-replaced") } else { remove_class(doc, b, "mg-replaced") }
+        }
+    }
+
+    /// version_blocks() - the blocks that have rewrites, in document order of placement.
+    pub fn version_blocks(&self) -> Vec<NodeId> {
+        let mut out: Vec<NodeId> = vec![];
+        for v in &self.versions {
+            if !out.contains(&v.block) {
+                out.push(v.block);
+            }
+        }
+        out
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -203,7 +265,7 @@ impl Edits {
                 self.tail.insert(node, el);
             }
             self.tail_rewrite.insert(node, el);
-            self.replaced.insert(node);
+            self.versions.push(Version { block: node, el, rank: e.t.max(e.pick), undone: e.undone });
         } else if matches!(el_name.as_str(), "li" | "dd") {
             m.append_children(node, &[el]);
         } else {
@@ -213,9 +275,6 @@ impl Edits {
         }
         m.remove_and_drop_node(tmp);
         drop(m);
-        if tag == "rewrite" {
-            add_class(doc, node, "mg-replaced");
-        }
         self.placed.insert(e.id.clone(), el);
         true
     }
@@ -232,12 +291,9 @@ impl Edits {
         'outer: for exact in [true, false] {
             for &t in &texts {
                 let Some(NodeData::Text(td)) = doc.get_node(t).map(|n| &n.data) else { continue };
-                let (hay, needle) = if exact { (td.content.to_string(), phrase.clone()) } else { (td.content.to_lowercase(), phrase.to_lowercase()) };
-                if hay.len() != td.content.len() {
-                    continue;
-                }
-                if let Some(i) = hay.find(&needle) {
-                    hit = Some((t, i, needle.len(), td.content.to_string()));
+                let found = if exact { td.content.find(&phrase).map(|i| (i, i + phrase.len())) } else { crate::fold::find_first(&td.content, &phrase) };
+                if let Some((a, b)) = found {
+                    hit = Some((t, a, b - a, td.content.to_string()));
                     break 'outer;
                 }
             }
@@ -273,12 +329,11 @@ impl Edits {
             return false;
         }
         self.shown = shown;
-        for &el in self.placed.values() {
+        let versions: std::collections::HashSet<NodeId> = self.versions.iter().map(|v| v.el).collect();
+        for &el in self.placed.values().filter(|el| !versions.contains(el)) {
             if shown { remove_class(doc, el, "mg-off") } else { add_class(doc, el, "mg-off") }
         }
-        for &b in &self.replaced {
-            if shown { add_class(doc, b, "mg-replaced") } else { remove_class(doc, b, "mg-replaced") }
-        }
+        self.refresh(doc);
         true
     }
 
@@ -346,9 +401,13 @@ fn strip_tags(s: &str) -> String {
 }
 
 /// content.replace(/^<p>([\s\S]*)<\/p>$/i, '$1')
+///
+/// Compared as bytes: both ends are ASCII when they match, so the cut is then on character
+/// boundaries; content that starts or ends with a multi-byte character is left as it is.
 fn strip_outer_p(c: &str) -> &str {
-    let l = c.len();
-    if l >= 7 && c[..3].eq_ignore_ascii_case("<p>") && c[l - 4..].eq_ignore_ascii_case("</p>") { &c[3..l - 4] } else { c }
+    let b = c.as_bytes();
+    let l = b.len();
+    if l >= 7 && b[..3].eq_ignore_ascii_case(b"<p>") && b[l - 4..].eq_ignore_ascii_case(b"</p>") { &c[3..l - 4] } else { c }
 }
 
 /// fix_svg_size() - viewBox from width and height when missing; width and height dropped,
@@ -432,5 +491,11 @@ mod tests {
     fn outer_paragraph_is_unwrapped() {
         assert_eq!(strip_outer_p("<p>a <b>b</b></p>"), "a <b>b</b>");
         assert_eq!(strip_outer_p("<p>a</p><p>b</p>"), "a</p><p>b");
+        // multi-byte characters at either end (each would have cut a character in two)
+        for c in ["ΩΩ is how a rewrite may start", "Σᵢ wᵢ xᵢ", "Привет, мир", "…and so on…", "ends with σ…", "σσσσσσσ", "<P>Ωmega</P>"] {
+            let want = if c.starts_with("<P>") { "Ωmega" } else { c };
+            assert_eq!(strip_outer_p(c), want);
+        }
+        assert_eq!(strip_outer_p("<p>Ωσ</p>"), "Ωσ");
     }
 }

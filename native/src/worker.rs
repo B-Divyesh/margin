@@ -10,7 +10,7 @@
 //!
 //! A change to the page marks the strips of the rows it touched as stale; the window keeps
 //! drawing a stale strip until its new one arrives, so nothing flashes.
-use crate::engine::{BlockBox, Engine, Heading, Opts, ms};
+use crate::engine::{BlockBox, Engine, Heading, Match, Opts, ms};
 use crate::pdf::PdfDoc;
 use crate::source::{Kind, kind_of};
 use crate::tiles::{inked, TILE_CSS, Tile, tiles_in, to_packed};
@@ -23,8 +23,10 @@ use std::time::{Duration, Instant};
 pub enum Cmd {
     /// The reader's scroll position, CSS px from the top.
     Scroll(f64),
-    Resize { w: f32, h: f32, scale: f32 },
-    Dark(bool),
+    /// A new window size; @generation is the window's layout generation (see Ev::Tile).
+    Resize { w: f32, h: f32, scale: f32, generation: u32 },
+    /// The colour scheme, and the window's layout generation.
+    Dark(bool, u32),
     ShowEdits(bool),
     /// Select text between two points in document CSS px.
     Select((f32, f32), (f32, f32)),
@@ -32,13 +34,18 @@ pub enum Cmd {
     Copy,
     /// Find text; the i32 is +1 for the next match, -1 for the previous, 0 for the first.
     Find(String, i32),
-    BlockAt(f32, f32),
+    /// A click (no drag) at a point in document CSS px: a gloss opens or closes, and the
+    /// block under the point is reported (Ev::Block).
+    Click(f32, f32),
     Quit,
 }
 
 pub enum Ev {
     Ready { title: String, kind: Kind, parts: usize },
-    Layout { height: f32, width: f32, boxes: Vec<BlockBox>, outline: Vec<Heading>, loaded: bool, edits_total: usize, edits_placed: usize },
+    Layout { generation: u32, height: f32, width: f32, boxes: Vec<BlockBox>, outline: Vec<Heading>, loaded: bool, edits_total: usize, edits_placed: usize },
+    /// A painted strip. Its generation is the layout generation it was painted for: the window
+    /// raises the generation when it asks for another width or colour scheme, and draws only
+    /// strips of its current generation, so no strip of the old layout is shown.
     Tile(Tile),
     Evict(Vec<u32>),
     Copied(String),
@@ -46,6 +53,9 @@ pub enum Ev {
     Block(Option<String>),
     /// name, milliseconds since the worker started
     Mark(String, f64),
+    /// Something the reader should know; the document is still shown.
+    Notice(String),
+    /// The document cannot be shown.
     Error(String),
 }
 
@@ -70,11 +80,21 @@ impl Drop for Handle {
 }
 
 /// spawn() - open @path on a new thread; events go to @out.
+///
+/// A panic in the document thread (Blitz is a beta; a page may hit a bug in it) ends the
+/// thread with Ev::Error, so the window says what happened instead of staying blank.
 pub fn spawn(path: PathBuf, opts: Opts, out: UnboundedSender<Ev>) -> Handle {
     let (tx, rx) = channel();
     let thread = std::thread::Builder::new()
         .name("margin-doc".into())
-        .spawn(move || run(path, opts, rx, out))
+        .spawn(move || {
+            let report = out.clone();
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || run(path, opts, rx, out)));
+            if let Err(p) = r {
+                let why = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "unknown cause".into());
+                let _ = report.unbounded_send(Ev::Error(format!("margin-native could not show this document: the layout engine stopped ({why})")));
+            }
+        })
         .expect("spawn document thread");
     Handle { tx, thread: Some(thread) }
 }
@@ -87,11 +107,19 @@ struct State {
     fresh: HashSet<u32>,
     /// strips the window holds
     held: HashSet<u32>,
-    matches: Vec<(blitz_dom::NodeId, usize)>,
+    matches: Vec<Match>,
     query: String,
     current: usize,
+    /// the document's version the matches were found in
+    matched_at: u64,
+    /// raised at every change of the document (a part, an edit shown, a resize)
+    version: u64,
     buf: Vec<u8>,
     first_paint: bool,
+    /// layout generation of the window (Cmd::Resize, Cmd::Dark); strips carry it
+    generation: u32,
+    /// memory was given back since the last work
+    trimmed: bool,
 }
 
 impl State {
@@ -108,8 +136,12 @@ impl State {
 }
 
 fn run(path: PathBuf, opts: Opts, rx: Receiver<Cmd>, out: UnboundedSender<Ev>) {
+    // the tests make the thread fail on purpose, to see the window report it
+    if std::env::var_os("MARGIN_NATIVE_TEST_PANIC").is_some() {
+        panic!("MARGIN_NATIVE_TEST_PANIC is set");
+    }
     let t0 = Instant::now();
-    let mut st = State { out, t0, scroll: 0.0, fresh: HashSet::new(), held: HashSet::new(), matches: vec![], query: String::new(), current: 0, buf: vec![], first_paint: false };
+    let mut st = State { out, t0, scroll: 0.0, fresh: HashSet::new(), held: HashSet::new(), matches: vec![], query: String::new(), current: 0, matched_at: 0, version: 0, buf: vec![], first_paint: false, generation: 0, trimmed: false };
     let mut be = match kind_of(&path) {
         Kind::Pdf => match PdfDoc::open(&path, &opts) {
             Ok(p) => Backend::Pdf(Box::new(p)),
@@ -127,16 +159,33 @@ fn run(path: PathBuf, opts: Opts, rx: Receiver<Cmd>, out: UnboundedSender<Ev>) {
             for (k, v) in &e.timings {
                 st.send(Ev::Mark(format!("open/{k}"), *v));
             }
+            if let Some(err) = &e.edits_error {
+                st.send(Ev::Notice(err.clone()));
+            } else if e.edits_from.is_some() && e.opts.edits.is_none() && e.edits.total > 0 {
+                st.send(Ev::Notice(format!("{} of Claude's edits, from Margin (h hides them)", e.edits.total)));
+            }
         }
         Backend::Pdf(p) => st.send(Ev::Ready { title: p.title.clone(), kind: Kind::Pdf, parts: 1 }),
     }
     send_layout(&be, &st);
+    if loaded(&be) {
+        // a page that is not cut into parts is whole from the start
+        st.mark("loaded");
+    }
     loop {
         // commands first; wait only when there is nothing to do
         let idle = !has_work(&be, &st);
         let cmd = if idle {
-            // nothing to paint: give the 8 MB strip buffer back while waiting
+            // nothing to paint: give the 8 MB strip buffer and the rasteriser's buffers back
+            // while waiting, and return the free pages of every malloc arena to the system
             st.buf = Vec::new();
+            if !st.trimmed {
+                if let Backend::Html(e) = &mut be {
+                    e.release();
+                }
+                trim();
+                st.trimmed = true;
+            }
             match rx.recv() {
                 Ok(c) => Some(c),
                 Err(_) => return,
@@ -154,7 +203,20 @@ fn run(path: PathBuf, opts: Opts, rx: Receiver<Cmd>, out: UnboundedSender<Ev>) {
             }
             continue;
         }
+        st.trimmed = false;
         work(&mut be, &mut st);
+    }
+}
+
+/// trim() - give the free pages inside glibc's malloc arenas back to the system. Layout and
+/// rasterising run on many threads; what they free stays mapped in the arenas until trimmed
+/// (MARGIN_NATIVE_NO_TRIM=1 keeps it, to measure the difference).
+fn trim() {
+    #[cfg(target_env = "gnu")]
+    if std::env::var_os("MARGIN_NATIVE_NO_TRIM").is_none() {
+        unsafe {
+            libc::malloc_trim(0);
+        }
     }
 }
 
@@ -162,13 +224,6 @@ fn viewport_h(be: &Backend) -> f32 {
     match be {
         Backend::Html(e) => e.opts.height_css,
         Backend::Pdf(p) => p.view_h,
-    }
-}
-
-fn height(be: &Backend) -> f32 {
-    match be {
-        Backend::Html(e) => e.height(),
-        Backend::Pdf(p) => p.height(),
     }
 }
 
@@ -215,6 +270,7 @@ fn work(be: &mut Backend, st: &mut State) {
         if !e.loaded() {
             let t = Instant::now();
             if let Some(above) = e.step() {
+                st.version += 1;
                 st.stale(above, f32::MAX);
                 st.send(Ev::Mark("part".into(), ms(t)));
                 if e.loaded() {
@@ -249,10 +305,10 @@ fn paint(be: &mut Backend, st: &mut State, key: u32) {
                 Some((x0, x1)) => (Some(to_packed(rows, w_phys, h_phys, x0, x1)), x0 as f32 / scale, (x1 - x0) as f32 / scale, (x1 - x0, h_phys)),
                 None => (None, 0.0, 0.0, (0, 0)),
             };
-            Tile { key, x, y, w, h: h_phys as f32 / scale, fill: bg, px, packed, image: None }
+            Tile { key, generation: st.generation, x, y, w, h: h_phys as f32 / scale, fill: bg, px, packed, image: None }
         }
         Backend::Pdf(p) => match p.render(key) {
-            Some(t) => t,
+            Some(t) => Tile { generation: st.generation, ..t },
             None => {
                 st.fresh.insert(key);
                 return;
@@ -268,6 +324,7 @@ fn paint(be: &mut Backend, st: &mut State, key: u32) {
 fn send_layout(be: &Backend, st: &State) {
     match be {
         Backend::Html(e) => st.send(Ev::Layout {
+            generation: st.generation,
             height: e.height(),
             width: e.opts.width_css,
             boxes: e.boxes(),
@@ -276,7 +333,7 @@ fn send_layout(be: &Backend, st: &State) {
             edits_total: e.edits.total,
             edits_placed: e.edits.placed_count(),
         }),
-        Backend::Pdf(p) => st.send(Ev::Layout { height: p.height(), width: p.view_w, boxes: vec![], outline: vec![], loaded: true, edits_total: 0, edits_placed: 0 }),
+        Backend::Pdf(p) => st.send(Ev::Layout { generation: st.generation, height: p.height(), width: p.view_w, boxes: vec![], outline: vec![], loaded: true, edits_total: 0, edits_placed: 0 }),
     }
 }
 
@@ -305,36 +362,51 @@ fn handle(c: Cmd, be: &mut Backend, st: &mut State) -> bool {
             }
             evict(be, st);
         }
-        Cmd::Resize { w, h, scale } => match be {
-            Backend::Html(e) => {
-                if (e.opts.width_css, e.opts.height_css, e.opts.scale) != (w, h, scale) {
-                    let width_changed = e.opts.width_css != w || e.opts.scale != scale;
-                    e.set_size(w, h, scale);
-                    if width_changed {
+        Cmd::Resize { w, h, scale, generation } => {
+            if generation != st.generation {
+                st.generation = generation;
+                // the window draws no strip of the old generation: paint them all again
+                st.fresh.clear();
+                st.first_paint = false;
+            }
+            match be {
+                Backend::Html(e) => {
+                    if (e.opts.width_css, e.opts.height_css, e.opts.scale) != (w, h, scale) {
+                        let width_changed = e.opts.width_css != w || e.opts.scale != scale;
+                        e.set_size(w, h, scale);
+                        st.version += 1;
+                        if width_changed {
+                            st.fresh.clear();
+                        }
+                    }
+                }
+                Backend::Pdf(p) => {
+                    if p.set_size(w, h, scale) {
                         st.fresh.clear();
                     }
-                    send_layout(be, st);
                 }
             }
-            Backend::Pdf(p) => {
-                if p.set_size(w, h, scale) {
-                    st.fresh.clear();
-                    send_layout(be, st);
-                }
+            send_layout(be, st);
+        }
+        Cmd::Dark(d, generation) => {
+            if generation != st.generation {
+                st.generation = generation;
+                st.fresh.clear();
+                st.first_paint = false;
             }
-        },
-        Cmd::Dark(d) => {
             if let Backend::Html(e) = be {
                 if e.opts.dark != d {
                     e.set_dark(d);
+                    st.version += 1;
                     st.fresh.clear();
-                    send_layout(be, st);
                 }
             }
+            send_layout(be, st);
         }
         Cmd::ShowEdits(s) => {
             if let Backend::Html(e) = be {
                 e.set_edits_shown(s);
+                st.version += 1;
                 st.fresh.clear();
                 send_layout(be, st);
             }
@@ -363,24 +435,35 @@ fn handle(c: Cmd, be: &mut Backend, st: &mut State) -> bool {
         }
         Cmd::Find(q, dir) => {
             if let Backend::Html(e) = be {
-                if q != st.query {
+                let again = q == st.query && st.matched_at == st.version;
+                if !again {
+                    // a new query, or the page changed since: find again, and keep to the
+                    // match that was current if it is still there
+                    let was = st.matches.get(st.current).copied();
                     st.matches = e.find(&q);
+                    st.matched_at = st.version;
+                    let same_query = q == st.query;
                     st.query = q.clone();
-                    let y = st.scroll as f32;
-                    // first match at or after the top of the window
-                    st.current = 0;
-                    for (i, m) in st.matches.iter().enumerate() {
-                        let my = e.doc.get_node(m.0).and_then(|n| n.parent).and_then(|p| e.abs_rect(p)).map(|r| r.1).unwrap_or(0.0);
-                        if my >= y {
-                            st.current = i;
-                            break;
+                    let kept = was.filter(|_| same_query).and_then(|w| st.matches.iter().position(|m| m.root == w.root && m.start == w.start));
+                    st.current = match kept {
+                        Some(i) => (i as i64 + dir as i64).rem_euclid(st.matches.len().max(1) as i64) as usize,
+                        None => {
+                            // the first match at or after the top of the window
+                            let y = st.scroll as f32;
+                            st.matches.iter().position(|m| e.match_y(m).is_some_and(|my| my >= y)).unwrap_or(0)
                         }
-                    }
+                    };
                 } else if !st.matches.is_empty() {
                     let n = st.matches.len() as i64;
                     st.current = ((st.current as i64 + dir as i64).rem_euclid(n)) as usize;
                 }
-                let y = st.matches.get(st.current).copied().and_then(|m| e.show_match(m, q.len()));
+                let y = match st.matches.get(st.current).copied() {
+                    Some(m) => e.show_match(&m),
+                    None => {
+                        e.clear_selection();
+                        None
+                    }
+                };
                 let s = st.scroll as f32;
                 st.stale(s - e.opts.height_css, s + 2.0 * e.opts.height_css);
                 if let Some(y) = y {
@@ -389,7 +472,15 @@ fn handle(c: Cmd, be: &mut Backend, st: &mut State) -> bool {
                 st.send(Ev::Found { count: st.matches.len(), index: st.current, y });
             }
         }
-        Cmd::BlockAt(x, y) => {
+        Cmd::Click(x, y) => {
+            if let Backend::Html(e) = be {
+                if e.toggle_gloss_at(x, y) {
+                    // the meaning opens in the text: what follows moves
+                    st.version += 1;
+                    st.stale(y - TILE_CSS, f32::MAX);
+                    send_layout(be, st);
+                }
+            }
             if let Backend::Html(e) = be {
                 st.send(Ev::Block(e.block_at(x, y)));
             }

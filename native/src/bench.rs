@@ -60,6 +60,51 @@ pub fn blocks(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
+/// edits() - every edit of --edits as a JSON line {id, placed, shown}, then every block
+/// with a rewrite as {block, shown}: what the reader sees, from the computed style.
+pub fn edits(args: &Args) -> Result<(), String> {
+    let path = file(args, 1)?;
+    let mut opts = args.opts.clone();
+    opts.width_css = 1280.0;
+    opts.height_css = 900.0;
+    opts.scale = 1.0;
+    let mut e = Engine::open(&path, opts)?;
+    while e.step().is_some() {}
+    if let Some(err) = &e.edits_error {
+        return Err(err.clone());
+    }
+    e.resolve();
+    let mut ids: Vec<(&String, &blitz_dom::NodeId)> = e.edits.placed.iter().collect();
+    ids.sort();
+    for (id, &el) in ids {
+        let text: String = e.doc.get_node(el).map(|n| crate::blocks::norm(&n.text_content())).unwrap_or_default().chars().take(80).collect();
+        println!("{}", serde_json::json!({ "id": id, "placed": true, "shown": e.displayed(el), "text": text }));
+    }
+    // a click on a gloss opens its meaning in the text; a second click closes it
+    let glosses: Vec<(String, blitz_dom::NodeId)> = e.edits.placed.iter().filter(|&(_, &el)| e.doc.get_node(el).and_then(|n| n.attr(blitz_dom::local_name!("class"))).is_some_and(|c| c.contains("mg-gloss"))).map(|(k, &v)| (k.clone(), v)).collect();
+    for (id, el) in glosses {
+        let def = e.doc.get_node(el).and_then(|n| n.parent).and_then(|p| e.doc.get_node(p)).and_then(|p| {
+            let i = p.children.iter().position(|&c| c == el)?;
+            p.children.get(i + 1).copied()
+        });
+        // the gloss is inline text: find where its words are laid out, and click there
+        let words = e.doc.get_node(el).map(|n| n.text_content()).unwrap_or_default();
+        let root = e.doc.get_node(el).and_then(|n| n.inline_root_ancestor()).map(|n| n.id);
+        let at = e.find(&words).into_iter().find(|m| Some(m.root) == root || crate::engine::is_descendant(&e.doc, el, m.root)).and_then(|m| e.match_rect(&m));
+        let Some(((x, y, h), def)) = at.zip(def) else { continue };
+        e.ui_scroll = (y as f64 - 100.0).max(0.0);
+        let before = e.displayed(def);
+        let opened = e.toggle_gloss_at(x + 3.0, y + h / 2.0) && e.displayed(def);
+        let closed = e.toggle_gloss_at(x + 3.0, y + h / 2.0) && !e.displayed(def);
+        println!("{}", serde_json::json!({ "gloss": id, "meaning_shown_before": before, "opens": opened, "closes": closed }));
+    }
+    for b in e.edits.version_blocks() {
+        let id = e.tagger.blocks.iter().find(|x| x.node == b).map(|x| x.id.clone()).unwrap_or_default();
+        println!("{}", serde_json::json!({ "block": id, "shown": e.displayed(b) }));
+    }
+    Ok(())
+}
+
 fn write_png(path: &std::path::Path, rgba: &[u8], w: u32, h: u32) -> Result<(), String> {
     let f = std::fs::File::create(path).map_err(|e| e.to_string())?;
     let mut enc = png::Encoder::new(std::io::BufWriter::new(f), w, h);
@@ -80,6 +125,9 @@ pub fn png(args: &Args) -> Result<(), String> {
     let mut buf = vec![];
     e.render(args.y, h, &mut buf);
     write_png(&out, &buf, w, h)?;
+    if let Some(err) = &e.edits_error {
+        eprintln!("{err}");
+    }
     eprintln!("{} {}x{} y={} height={:.0} edits placed {} of {}", out.display(), w, h, args.y, e.height(), e.edits.placed_count(), e.edits.total);
     if std::env::var_os("MARGIN_NATIVE_SMAPS").is_some() {
         eprintln!("PSS with the whole page laid out: {:.1} MB; after one viewport painted: {:.1} MB", laid as f64 / 1024.0, pss_kb(None) as f64 / 1024.0);
@@ -147,12 +195,12 @@ pub fn bench(args: &Args) -> Result<(), String> {
                 // wait for the prefetch to settle
                 let quiet = Instant::now();
                 while quiet.elapsed() < Duration::from_millis(400) {
-                    match rx.try_next() {
-                        Ok(Some(Ev::Tile(t))) => {
+                    match rx.try_recv() {
+                        Ok(Ev::Tile(t)) => {
                             tiles.insert(t.key, t);
                         }
-                        Ok(Some(Ev::Mark(n, v))) if n == "tile" => tile_ms.push(v),
-                        Ok(Some(Ev::Layout { height, boxes: b, .. })) => {
+                        Ok(Ev::Mark(n, v)) if n == "tile" => tile_ms.push(v),
+                        Ok(Ev::Layout { height, boxes: b, .. }) => {
                             doc_height = height;
                             boxes = b;
                         }
@@ -173,6 +221,7 @@ pub fn bench(args: &Args) -> Result<(), String> {
     println!("strip paint ({}x{} px):      median {:.1} ms, p90 {:.1} ms, n={}", (o.width_css * o.scale) as u32, (TILE_CSS * o.scale) as u32, pct(&mut tile_ms.clone(), 0.5), pct(&mut tile_ms.clone(), 0.9), tile_ms.len());
     println!("strips held:                   {} ({:.1} MB of pixels)", tiles.len(), tiles.values().map(|t| t.bytes() as f64).sum::<f64>() / 1e6);
     println!("memory after open (PSS):       {}", mem());
+    println!("                               {}", rollup());
 
     // 2. idle: nothing to paint, nothing to load
     let c0 = cpu_ticks();
@@ -196,7 +245,7 @@ pub fn bench(args: &Args) -> Result<(), String> {
             }
             y = (y + speed / 60.0).min((doc_height - o.height_css).max(0.0));
             let _ = h.tx.send(Cmd::Scroll(y as f64));
-            while let Ok(Some(ev)) = rx.try_next() {
+            while let Ok(ev) = rx.try_recv() {
                 match ev {
                     Ev::Tile(t) => {
                         tiles.insert(t.key, t);
@@ -244,6 +293,7 @@ pub fn bench(args: &Args) -> Result<(), String> {
     println!("peak memory (VmHWM):           {:>8.1} MB", vmhwm_kb() as f64 / 1024.0);
     if std::env::var_os("MARGIN_NATIVE_SMAPS").is_some() {
         println!("{}", smaps_top(14));
+        println!("{}", smaps_anon());
     }
     Ok(())
 }
@@ -283,6 +333,53 @@ pub fn smaps_top(n: usize) -> String {
     let mut v: Vec<(String, u64)> = by.into_iter().collect();
     v.sort_by(|a, b| b.1.cmp(&a.1));
     v.iter().take(n).map(|(k, kb)| format!("  {:>8.1} MB  {k}", *kb as f64 / 1024.0)).collect::<Vec<_>>().join("\n")
+}
+
+/// smaps_anon() - every anonymous mapping of this process with at least 1 MB of Pss, as
+/// "Pss  of  Size" lines: a glibc arena is 64 MB of address space, a large allocation is a
+/// mapping of its own size, a thread stack is 8 MB.
+pub fn smaps_anon() -> String {
+    let s = std::fs::read_to_string("/proc/self/smaps").unwrap_or_default();
+    let mut out = vec![];
+    let (mut anon, mut size) = (false, 0u64);
+    for l in s.lines() {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        if f.first().is_some_and(|a| a.contains('-') && a.chars().next().is_some_and(|c| c.is_ascii_hexdigit())) && !l.starts_with("Pss") {
+            anon = f.len() < 6;
+            size = 0;
+        } else if f.first() == Some(&"Size:") {
+            size = f.get(1).and_then(|v| v.parse().ok()).unwrap_or(0);
+        } else if f.first() == Some(&"Pss:") && anon {
+            let pss: u64 = f.get(1).and_then(|v| v.parse().ok()).unwrap_or(0);
+            if pss >= 1024 {
+                out.push((pss, size));
+            }
+        }
+    }
+    out.sort_by(|a, b| b.0.cmp(&a.0));
+    out.iter().map(|(p, z)| format!("  {:>8.1} MB of {:>8.1} MB anonymous", *p as f64 / 1024.0, *z as f64 / 1024.0)).collect::<Vec<_>>().join("\n")
+}
+
+/// rollup() - Rss, Pss, private (USS) and anonymous memory of this process, from
+/// /proc/self/smaps_rollup: "Rss X, Pss Y, USS Z, Anonymous W MB (+ SwapPss V)".
+pub fn rollup() -> String {
+    let s = std::fs::read_to_string("/proc/self/smaps_rollup").unwrap_or_default();
+    let kb = |k: &str| s.lines().find(|l| l.starts_with(k)).and_then(|l| l.split_whitespace().nth(1)).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) as f64 / 1024.0;
+    format!("Rss {:.1} MB, Pss {:.1} MB, USS {:.1} MB, Anonymous {:.1} MB (+ SwapPss {:.1} MB)", kb("Rss:"), kb("Pss:"), kb("Private_Clean:") + kb("Private_Dirty:"), kb("Anonymous:"), kb("SwapPss:"))
+}
+
+/// others_running() - other margin-native processes: Pss splits shared pages with them, so
+/// a measurement taken while one runs comes out too low.
+pub fn others_running() -> usize {
+    let me = std::process::id();
+    std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()))
+        .filter(|&p| p != me)
+        .filter(|p| std::fs::read_to_string(format!("/proc/{p}/comm")).is_ok_and(|c| c.trim() == "margin-native"))
+        .count()
 }
 
 pub fn vmhwm_kb() -> u64 {

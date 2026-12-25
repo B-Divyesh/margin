@@ -48,6 +48,7 @@ pub fn norm(s: &str) -> String {
 }
 
 /// hash() - FNV-1a-32 over the UTF-16 code units of @s, in base 36, as web/doc.js hash().
+#[cfg(test)]
 pub fn hash(s: &str) -> String {
     hash_units(s.encode_utf16())
 }
@@ -202,6 +203,30 @@ fn collect(doc: &BaseDocument, n: &Node, out: &mut String, in_svg: bool) {
                 out.push('\n');
                 return;
             }
+            // Chrome draws a textarea's text and a noscript's content (scripting is on there)
+            // through no CSS box of theirs: innerText leaves them out
+            if !svg && matches!(tag, "textarea" | "noscript" | "template" | "input") {
+                return;
+            }
+            // a select reads as its options, one per line (Chrome, measured: edge.html)
+            if !svg && tag == "select" {
+                fn options(doc: &BaseDocument, n: &Node, out: &mut String) {
+                    for &c in n.children.iter() {
+                        let Some(c) = doc.get_node(c) else { continue };
+                        match local(c) {
+                            Some("option") => {
+                                out.push('\n');
+                                out.push_str(&text_content(doc, c));
+                                out.push('\n');
+                            }
+                            Some("optgroup") => options(doc, c, out),
+                            _ => {}
+                        }
+                    }
+                }
+                options(doc, n, out);
+                return;
+            }
             // Chrome lays out an SVG <text> as a block: innerText puts it on its own line
             let block = (svg && tag == "text")
                 || !svg && (tag == "p"
@@ -236,19 +261,28 @@ fn collect(doc: &BaseDocument, n: &Node, out: &mut String, in_svg: bool) {
     }
 }
 
+/// capitalize() - text-transform: capitalize as Chrome applies it (measured: edge.html):
+/// "don't stop-me a.b x_y o’neill" reads "Don't Stop-Me A.B X_y O’neill". An apostrophe
+/// between two letters and an underscore do not start a word; other punctuation does.
 fn capitalize(s: &str) -> String {
+    let cs: Vec<char> = s.chars().collect();
     let mut out = String::with_capacity(s.len());
     let mut start = true;
-    for c in s.chars() {
-        if start && c.is_alphanumeric() {
-            out.extend(c.to_uppercase());
-            start = false;
-        } else {
-            if !c.is_alphanumeric() {
-                start = true;
+    for (i, &c) in cs.iter().enumerate() {
+        if c.is_alphanumeric() {
+            if start {
+                out.extend(c.to_uppercase());
+                start = false;
+            } else {
+                out.push(c);
             }
-            out.push(c);
+            continue;
         }
+        let joins = c == '_' || (matches!(c, '\'' | '\u{2019}') && i > 0 && cs[i - 1].is_alphabetic() && cs.get(i + 1).is_some_and(|n| n.is_alphabetic()));
+        if !joins {
+            start = true;
+        }
+        out.push(c);
     }
     out
 }
@@ -352,7 +386,8 @@ impl Tagger {
                 }
                 s
             };
-            if !nested || norm(&own()).chars().count() >= 3 {
+            // own().length counts UTF-16 code units, as JavaScript does: "😀😀" is 4
+            if !nested || norm(&own()).encode_utf16().count() >= 3 {
                 let tag = local(el).unwrap_or("").to_string();
                 if tag == "h2" {
                     self.h2 = norm(&text_content(doc, el));
@@ -406,6 +441,13 @@ mod tests {
         assert_eq!(block_id("figure", &"a".repeat(300)), "btczskf");
         // 240 UTF-16 units of a text of astral characters ends on half a pair, as in JavaScript.
         assert_eq!(block_id("p", &"😀".repeat(130)), "b20q8qx");
+    }
+
+    #[test]
+    fn capitalize_matches_chrome() {
+        assert_eq!(capitalize("don't stop-me now"), "Don't Stop-Me Now");
+        assert_eq!(capitalize("a.b x_y l'homme o\u{2019}neill"), "A.B X_y L'homme O\u{2019}neill");
+        assert_eq!(capitalize("3d-print e-mail été"), "3d-Print E-Mail Été");
     }
 
     #[test]

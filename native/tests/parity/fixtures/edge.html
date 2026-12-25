@@ -1,0 +1,30 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Edge cases of block ids</title>
+<style>
+body{font:16px/1.5 serif;margin:0}main{max-width:40rem;margin:0 auto;padding:1rem}
+.cap{text-transform:capitalize}.up{text-transform:uppercase}.low{text-transform:lowercase}
+.gone{display:none}.ghost{visibility:hidden}.before::before{content:"generated "}
+</style></head><body><main>
+<h1>Edge cases of block ids</h1>
+<ol><li>😀😀<ol><li>An item under two emoji.</li></ol></li><li>ab<ul><li>Own text of two letters does not count.</li></ul></li></ol>
+<table class="cap"><tr><td>don't stop-me now</td><td>a.b x_y l'homme o’neill</td><td>3d-print e-mail ÉTÉ été</td></tr></table>
+<table class="up"><tr><td>straße ǆ ﬁ</td><td class="low">MiXeD ΣΑΣ</td></tr></table>
+<table><tr><td>before<textarea>typed text</textarea>after</td><td><select><option>first option</option><option selected>second option</option></select></td></tr></table>
+<figure><pre>tab	separated	values
+second line</pre><figcaption>A caption <button>Press</button> <input value="no"> <img alt="alt text" src="data:,"></figcaption></figure>
+<pre>noscript <noscript>no script here</noscript> end</pre>
+<table><tr><td>shown <span class="gone">hidden by display</span> <span class="ghost">hidden by visibility</span> <span hidden>hidden attr</span> end</td></tr><caption>A caption of a table</caption></table>
+<figure><svg viewBox="0 0 10 10"><title>An svg title</title><desc>An svg description</desc><text x="1" y="5">svg text</text><g><text x="1" y="9">second <tspan>tspan</tspan></text></g></svg><figcaption class="before">With generated content</figcaption></figure>
+<p>Line one<br>line two<wbr>joined</p>
+<figure><p><ruby>漢<rt>kan</rt>字<rt>ji</rt></ruby> ruby text</p></figure>
+<div class="eq">x<sub>i</sub><sup>2</sup> + y<sup>n+1</sup></div>
+<math><mi>x</mi><mo>=</mo><mn>1</mn></math>
+<table><tr><th>Head</th><th>Second</th></tr><tr><td colspan="2">Spanning cell</td></tr><tr><td>a</td><td><p>block in cell</p></td></tr></table>
+<details><summary>Closed details</summary><table><tr><td>table in closed details</td></tr></table><p>paragraph in closed details</p></details>
+<details open><summary>Open details</summary><pre>pre in open details</pre></details>
+<dl><dt>Term σ(u)</dt><dd>Its meaning, with Greek σ.</dd><dd>A second meaning.</dd></dl>
+<blockquote>A quote <p>with a paragraph inside it</p></blockquote>
+<p>   spaces	and	tabs
+and newlines   </p>
+<p>Repeat.</p><p>Repeat.</p><p>Repeat.</p>
+<ul><li><p>Paragraph in an item.</p></li><li>Item with <code>code</code> and <pre>pre inside an item</pre> text after</li></ul>
+</main></body></html>
