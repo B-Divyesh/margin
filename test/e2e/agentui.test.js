@@ -1,6 +1,7 @@
 /**
- * agentui.test.js - the agent layer as the reader meets it: an Expand block, the confirm line,
- * Deeper, a question asked while an answer is written, the usage chip and the settings.
+ * agentui.test.js - the agent layer as the reader meets it: an Expand block, the confirm line
+ * (which never takes the keyboard), Deeper, a question asked while an answer is written, the
+ * usage chip and the settings.
  *
  * Real gestures: the mouse clicks, keys are pressed one at a time. Claude is the stand-in
  * (test/mock-claude.js), which speaks the control protocol.
@@ -41,26 +42,60 @@ test('an Expand block is written closed after the note; opened once, it stays op
 	await r.ask('what next');
 	const sent = server.mockLog().filter(l => l.turn).at(-1).turn;
 	assert.match(sent, /<reader [^\n]*opened-expands="why √Dh \(1\. Neuron\)"/);
-	assert.match(sent, /asked="what next \([^)]*\); expand on why/);
+	assert.match(sent, /asked="expand on why \([^)]*\)"/, 'the questions before this one');
+	assert.doesNotMatch(sent, /asked="[^"]*what next/, 'not the question the line goes with');
 });
 
-test('an action on credentials stops at a one-key question: Esc refuses, Enter allows', async () => {
+const confirmShown = () => r.page.waitForFunction(() => !document.getElementById('confirm-row').hidden, { timeout: 8000 });
+const chord = async key => { await r.page.keyboard.down('Alt'); await r.page.keyboard.press(key); await r.page.keyboard.up('Alt'); };
+
+test('the confirm line never takes the keyboard: a follow-up typed while it appears stays whole, and only Alt+N answers', async () => {
 	await r.click(P, 4);
-	await r.ask('show me my key', { wait: false });
-	await r.page.waitForFunction(() => !document.getElementById('confirm-row').hidden, { timeout: 8000 });
-	const row = await r.ev(() => ({ text: document.getElementById('confirm-text').textContent, what: document.getElementById('confirm-what').textContent, focus: document.activeElement.id }));
+	// note when the line appears, and how much of the follow-up was typed by then
+	await r.ev(() => {
+		const row = document.getElementById('confirm-row');
+		window.__seen = null;
+		new MutationObserver((_, mo) => { if (!row.hidden) { window.__seen = { typed: document.getElementById('ask-input').value.length, focus: document.activeElement.id }; mo.disconnect(); } }).observe(row, { attributes: true, attributeFilter: ['hidden'] });
+	});
+	const n0 = server.mockLog().length;
+	await r.ask('show me my key, after a pause', { wait: false });
+	// The reader goes straight on with a follow-up, 45 ms a key (the review's probe). It holds y, n and Enter-free text.
+	const follow = 'why does the code need the key here, and why now, by the way';
+	await r.page.keyboard.press('/');
+	await r.page.waitForFunction('document.activeElement?.id === "ask-input"');
+	await r.page.keyboard.type(follow, { delay: 45 });
+	await confirmShown();
+	const seen = await r.ev(() => window.__seen);
+	assert.ok(seen.typed > 0 && seen.typed < follow.length, `the line appeared while the reader typed (after ${seen.typed} of ${follow.length} characters)`);
+	assert.equal(seen.focus, 'ask-input');
+	console.log(`# the confirm line appeared after ${seen.typed} of ${follow.length} characters of the follow-up`);
+	const now = await r.ev(() => ({ value: document.getElementById('ask-input').value, focus: document.activeElement.id, row: !document.getElementById('confirm-row').hidden, answered: 'answered' in (window.__margin.confirm || {}) }));
+	assert.deepEqual(now, { value: follow, focus: 'ask-input', row: true, answered: false }, 'the whole follow-up is in the box, the keys stayed there, the line waits');
+	const row = await r.ev(() => ({ text: document.getElementById('confirm-text').textContent, what: document.getElementById('confirm-what').textContent, allow: document.getElementById('confirm-allow').title }));
 	assert.match(row.text, /^Allow this\? Claude reads .*id_ed25519, which holds credentials\.$/);
 	assert.equal(row.what, 'Read', 'the path is said once, in the question; the tool stands beside it');
-	assert.equal(row.focus, 'confirm-allow', 'the keys go to the question at once');
+	assert.match(row.allow, /\(Alt\+Y\)$/);
+	assert.ok(server.mockLog().slice(n0).some(l => l.asked === 'hook_callback'), 'Claude Code asked');
+	assert.ok(!server.mockLog().slice(n0).some(l => l.tool === 'Read'), 'and is still waiting: nothing was decided');
+	// Alt+N refuses; what was typed is still there, and the keys too
+	await r.page.waitForFunction(() => window.__margin.confirm?.armed || document.getElementById('confirm-allow').disabled === false, { timeout: 2000 });
 	const before = await r.turnsDone();
-	await r.page.keyboard.press('Escape');
+	await chord('KeyN');
 	await r.page.waitForFunction(n => (window.__margin.turnsDone || 0) > n, { timeout: 8000 }, before);
 	assert.equal(await r.ev(() => document.getElementById('confirm-row').hidden), true);
 	assert.match((await r.edits()).at(-1).text, /The reader refused/);
+	assert.deepEqual(await r.ev(() => ({ value: document.getElementById('ask-input').value, focus: document.activeElement.id })), { value: follow, focus: 'ask-input' }, 'answering by chord leaves the box as it was');
+	await r.page.keyboard.down('Control'); await r.page.keyboard.press('KeyU'); await r.page.keyboard.up('Control');          // the reader clears the box (Ctrl+U) and leaves it
+	await r.page.keyboard.press('Escape');
+	assert.equal(await r.ev(() => document.getElementById('ask-input').value), '');
+});
+
+test('the confirm line: Stop takes it back; an answer in its first moments is not taken; a click allows', async () => {
 	// Stop while the question stands: the answer ends, and the question goes with it
 	await r.click(P, 5);
 	await r.ask('show me my key again', { wait: false });
-	await r.page.waitForFunction(() => !document.getElementById('confirm-row').hidden, { timeout: 8000 });
+	await confirmShown();
+	assert.notEqual(await r.ev(() => document.activeElement.id), 'confirm-allow', 'the line does not take the keys');
 	const b1 = await r.turnsDone();
 	const t0 = performance.now();
 	await r.page.click('#ask-stop');
@@ -69,13 +104,30 @@ test('an action on credentials stops at a one-key question: Esc refuses, Enter a
 	assert.ok(performance.now() - t0 < 2000, 'gone with the turn');
 	assert.equal(await r.ev(() => document.getElementById('ask-stop').hidden), true);
 	assert.equal((await r.ev(() => document.getElementById('ask-status').textContent)).trim(), 'stopped');
+	// plain keys pressed in the document while the line stands answer nothing; Alt+Y at once is not taken either
 	await r.click(P, 5);
 	await r.ask('my key once more', { wait: false });
-	await r.page.waitForFunction(() => !document.getElementById('confirm-row').hidden, { timeout: 8000 });
+	await confirmShown();
+	assert.equal(await r.ev(() => document.activeElement.id), 'doc', 'the keys are in the document');
+	await chord('KeyY');
+	await r.page.waitForFunction(() => window.__margin.confirmTry > window.__margin.confirm.shownAt, { timeout: 2000 });          // the chord reached the line from the document's frame
+	const early = await r.ev(() => window.__margin.confirmTry - window.__margin.confirm.shownAt);
 	const b2 = await r.turnsDone();
-	await r.page.keyboard.press('Enter');
+	await sleep(50);
+	const still = await r.ev(() => !document.getElementById('confirm-row').hidden);
+	if (early < 590) { assert.equal(still, true, `Alt+Y ${early.toFixed(0)} ms after the line appeared is not taken`); console.log(`# Alt+Y ${early.toFixed(0)} ms after the line appeared: not taken`); }
+	if (still) {
+		if (early < 500) assert.equal(await r.ev(() => document.getElementById('confirm-allow').disabled), true, 'the buttons wait too');
+		for (const k of ['y', 'Enter', 'n']) await r.page.keyboard.press(k);
+		await sleep(700);          // armed now
+		assert.equal(await r.ev(() => !document.getElementById('confirm-row').hidden), true, 'y, Enter and n answer nothing');
+		assert.equal(await r.ev(() => document.getElementById('confirm-allow').disabled), false);
+		await r.page.click('#confirm-allow');
+	} else console.log(`# Alt+Y came ${early.toFixed(0)} ms after the line: too late to test the first moments on this machine; it allowed`);
 	await r.page.waitForFunction(n => (window.__margin.turnsDone || 0) > n, { timeout: 8000 }, b2);
 	assert.match((await r.edits()).at(-1).text, /The key was read/);
+	assert.notEqual(await r.ev(() => document.activeElement.id), 'confirm-allow');
+	assert.deepEqual(r.errors, []);
 });
 
 test('Deeper asks the stronger model for one turn, in the same process', async () => {

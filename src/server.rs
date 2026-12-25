@@ -357,7 +357,6 @@ fn ask(ctx: &Arc<Ctx>, doc: store::Doc, q: Value) -> Response {
     if model.is_some_and(|m| !ok_model(m)) || effort.is_some_and(|e| !ok_effort(e)) { return fail(400, "bad model or effort"); }
     let turn = q["turn"].as_str().filter(|t| !t.is_empty() && t.len() <= 40).map(String::from).unwrap_or_else(|| format!("t{}", random_hex(5)));
     crate::coach::stop(&doc.id, "question");                             // the reader asked: a coach turn in flight ends, without waiting for it
-    crate::reader::asked(&doc.id, q["question"].as_str().unwrap_or(""), q["position"].as_str().unwrap_or(""));
     let blocks = ctx.state.lock().unwrap().get(&doc.id).and_then(|s| s.blocks_file.clone());
     let workspace = ctx.work.context(ctx, &doc, &q);
     let kind = ctx.work.kind_of(&doc.id);
@@ -365,19 +364,11 @@ fn ask(ctx: &Arc<Ctx>, doc: store::Doc, q: Value) -> Response {
     let text = prompt::with_state(text, &crate::coach::state_line(&ctx.work, &doc, &q));      // one line about the workspace goes with every question
     let audience = ctx.audience(&doc);
     let text = crate::reader::with_reader(text, &crate::reader::line(&doc.id, audience.as_deref()));
+    crate::reader::asked(&doc.id, q["question"].as_str().unwrap_or(""), q["position"].as_str().unwrap_or(""));      // after the line: it lists the questions before this one
     let mut images: Vec<(String, String)> = q["images"].as_array().map(|a| a.iter().filter_map(|i| Some((i["mediaType"].as_str()?.to_string(), i["base64"].as_str()?.to_string()))).take(4).collect()).unwrap_or_default();
     match shell::capture(&q["screen"]) {                                          // only when the reader switched it on: true is the screen, a stableId one window
         Ok(img) => images.extend(img),
         Err(e) => ctx.hub.push(&doc.id, &json!({ "kind": "work", "type": "screen_error", "error": e })),
-    }
-    // A turn is being written: the question goes into it now.
-    let busy = ctx.sessions.lock().unwrap().get(&doc.id).cloned().filter(|s| s.busy());       // the map's lock is not held while writing to the process
-    if let Some(s) = busy {
-        let running = ctx.state.lock().unwrap().get(&doc.id).and_then(|st| st.turn.clone());
-        if let Some(running) = running { if s.steer(&text, &images) {
-            ctx.hub.push(&doc.id, &json!({ "kind": "claude", "turn": running, "type": "steered", "question": q["question"] }));
-            return Response::json(200, &json!({ "turn": running, "steered": true }));
-        } }
     }
     // Deeper: a stronger model for this turn, switched in the same process. Without one (claude.deeperModel ""),
     // or when the session already runs that model, high effort in a process of its own, as before.
@@ -388,11 +379,26 @@ fn ask(ctx: &Arc<Ctx>, doc: store::Doc, q: Value) -> Response {
         let current = running.as_str().map(String::from).or_else(|| model.filter(|m| !m.is_empty()).map(String::from)).unwrap_or_else(|| crate::util::cfg_str("claude", "model"));
         if !deeper.is_empty() && !current.contains(&deeper) { opts.model = Some(deeper.clone()); } else { effort = Some("high"); }
     }
+    // A turn is being written: the question goes into it now. Not a Deeper one that can switch the model
+    // in the same process: written into the running turn it would get that turn's model, so it waits and
+    // runs as a turn of its own. (Deeper at high effort needs a process of its own and cannot wait for
+    // the running turn without ending it: it is written into it, and the reply says it ran at the usual depth.)
+    let busy = ctx.sessions.lock().unwrap().get(&doc.id).cloned().filter(|s| s.busy());       // the map's lock is not held while writing to the process
+    if let Some(s) = busy.filter(|_| opts.model.is_none()) {
+        let running = ctx.state.lock().unwrap().get(&doc.id).and_then(|st| st.turn.clone());
+        if let Some(running) = running { if s.steer(&text, &images) {
+            ctx.hub.push(&doc.id, &json!({ "kind": "claude", "turn": running, "type": "steered", "question": q["question"] }));
+            let mut r = json!({ "turn": running, "steered": true });
+            if deep { r["deeper"] = json!(false); }                              // written into the running turn, at its depth
+            return Response::json(200, &r);
+        } }
+    }
     let session = ctx.session_for(&doc, model, effort);
     let timeout = Duration::from_secs(if deep || effort.is_some_and(|e| e != "low" && !e.is_empty()) { 420 } else { 180 });
     let (ctx2, id, turn2, doc2) = (ctx.clone(), doc.id.clone(), turn.clone(), doc.clone());
     let cancel = Arc::new(AtomicBool::new(false));
     opts.cancel = Some(cancel.clone());
+    session.enqueue(); opts.enqueued = true;                                 // a question that comes before the thread below starts is not steered past this turn
     { let mut st = ctx.state.lock().unwrap(); let d = st.entry(doc.id.clone()).or_default(); d.turn = Some(turn.clone()); d.turn_stop = Some(cancel.clone()); }
     ctx.hub.push(&doc.id, &json!({ "kind": "claude", "turn": turn, "type": "turn_start", "question": q["question"], "deeper": opts.model }));
     let mut guard = crate::coach::Guard::new(&ctx.work, &doc);                // drops an <open> or <propose> whose path leaves the workspace

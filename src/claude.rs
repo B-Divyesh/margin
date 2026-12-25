@@ -173,6 +173,9 @@ pub struct TurnOpts {
     pub model: Option<String>,
     /// Set by another thread to stop this turn, also before it has begun (POST /stop).
     pub cancel: Option<Arc<AtomicBool>>,
+    /// The caller counted this turn as waiting already (Session::enqueue()), before the thread
+    /// that runs it started: ask() only takes it off the count once the turn begins.
+    pub enqueued: bool,
 }
 
 /// Sent - the user messages of the turn in flight.
@@ -221,6 +224,9 @@ pub struct Session {
     host: Option<Arc<dyn Host>>,
     inner: Mutex<Inner>,
     turn: Mutex<()>,
+    /// Turns waiting for the running one to end: while one waits, a question is not steered into
+    /// the running turn (it would be answered before the waiting one, under the wrong turn).
+    queued: AtomicU64,
     stop: AtomicBool,
     busy: AtomicBool,
     last_used: AtomicU64,
@@ -306,6 +312,7 @@ impl Session {
             host,
             inner: Mutex::new(Inner { child: None, stdin: Arc::new(Mutex::new(None)), rx: None, session_id, stderr: Default::default(), resumed: false, model: Value::Null, with_sources: false, cost_seen: 0.0 }),
             turn: Mutex::new(()),
+            queued: AtomicU64::new(0),
             stop: AtomicBool::new(false),
             busy: AtomicBool::new(false),
             last_used: AtomicU64::new(now_ms()),
@@ -428,9 +435,14 @@ impl Session {
         }
         let (id, wait) = self.register();
         write_line(&writer, &json!({ "type": "control_request", "request_id": id, "request": { "subtype": "initialize", "hooks": if hooks.is_empty() { Value::Null } else { Value::Object(hooks) } } }));
-        let info = self.info.clone();
+        let (info, pending) = (self.info.clone(), self.pending.clone());
         let t0 = Instant::now();
-        std::thread::spawn(move || { if let Ok(r) = wait.recv_timeout(Duration::from_secs(60)) { let mut i = info.lock().unwrap(); i["initialize"] = r["response"].clone(); i["initializeMs"] = json!(t0.elapsed().as_millis() as u64); } });
+        std::thread::spawn(move || {
+            match wait.recv_timeout(Duration::from_secs(60)) {
+                Ok(r) => { let mut i = info.lock().unwrap(); i["initialize"] = r["response"].clone(); i["initializeMs"] = json!(t0.elapsed().as_millis() as u64); }
+                Err(_) => { pending.lock().unwrap().remove(&id); }                   // no answer (the process ended first): nobody waits any more
+            }
+        });
         Ok(())
     }
 
@@ -529,7 +541,7 @@ impl Session {
     /// interrupt() - stop the turn in flight: the interrupt request is sent at once and the
     /// process is kept. Return: true if there was a turn.
     pub fn interrupt(&self) -> bool {
-        if !self.busy() { return false; }
+        if !self.busy() || self.queued.load(Ordering::SeqCst) > 0 { return false; }
         let w = self.inner.lock().unwrap().stdin.clone();
         self.stop.store(true, Ordering::SeqCst);
         self.send_interrupt(&w);
@@ -540,9 +552,10 @@ impl Session {
     ///
     /// Claude Code takes it up at its next step, inside the running turn or as the next turn;
     /// ask() reads on until it is answered either way. Return: false if no turn runs, or the
-    /// turn has read its last result or was stopped (the caller then starts a new turn).
+    /// turn has read its last result or was stopped, or another turn waits for this one (the
+    /// caller then starts a new turn).
     pub fn steer(&self, text: &str, images: &[(String, String)]) -> bool {
-        if !self.busy() { return false; }
+        if !self.busy() || self.queued.load(Ordering::SeqCst) > 0 { return false; }
         let w = self.inner.lock().unwrap().stdin.clone();
         let mut sent = self.sent.lock().unwrap();
         if !sent.open { return false; }
@@ -550,6 +563,12 @@ impl Session {
         if !write_line(&w, &user_line(&id, text, images)) { return false; }
         sent.msgs.push((id, text.to_string()));
         true
+    }
+
+    /// enqueue() - count a turn as waiting before the thread that runs it calls ask() (with
+    /// TurnOpts.enqueued): from now on no question is steered into the running turn.
+    pub fn enqueue(&self) {
+        self.queued.fetch_add(1, Ordering::SeqCst);
     }
 
     /// close() - stop the process. The next ask() starts a new one and resumes the session.
@@ -575,7 +594,9 @@ impl Session {
     /// Return: the turn_end payload {type, ok, ms, firstMs, model, cost, stray, text, error,
     /// steered, limit}; the caller forwards it.
     pub fn ask(&self, text: &str, images: &[(String, String)], opts: &TurnOpts, timeout: Duration, emit: &mut dyn FnMut(Value)) -> Value {
+        if !opts.enqueued { self.queued.fetch_add(1, Ordering::SeqCst); }
         let _turn = self.turn.lock().unwrap();
+        self.queued.fetch_sub(1, Ordering::SeqCst);
         let cancelled = || opts.cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst));
         self.busy.store(true, Ordering::Relaxed);
         self.stop.store(false, Ordering::SeqCst);

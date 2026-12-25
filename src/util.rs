@@ -52,6 +52,7 @@ pub fn dirs() -> &'static Dirs {
                 None => home().join(fallback).join("margin"),
             }
         };
+        if cfg!(test) { sweep_unit_dirs(); }
         let d = Dirs {
             data: pick("MARGIN_DATA_DIR", "XDG_DATA_HOME", ".local/share"),
             state: pick("MARGIN_STATE_DIR", "XDG_STATE_HOME", ".local/state"),
@@ -61,6 +62,17 @@ pub fn dirs() -> &'static Dirs {
         for p in [&d.data, &d.state, &d.cache, &d.config] { mkdirs(p); }
         d
     })
+}
+
+/// sweep_unit_dirs() - remove the margin-unit-<pid> directories of unit test runs that have
+/// ended (no process with that id is left): a test process cannot remove its own at exit.
+fn sweep_unit_dirs() {
+    let Ok(list) = fs::read_dir(std::env::temp_dir()) else { return };
+    for e in list.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(pid) = name.strip_prefix("margin-unit-").and_then(|p| p.parse::<u32>().ok()) else { continue };
+        if pid != std::process::id() && !Path::new(&format!("/proc/{pid}")).exists() && e.file_type().is_ok_and(|t| t.is_dir()) { let _ = fs::remove_dir_all(e.path()); }
+    }
 }
 
 pub fn mkdirs(p: &Path) {

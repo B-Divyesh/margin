@@ -82,7 +82,7 @@ pub fn fetch(ctx: &Arc<Ctx>, doc: &Doc, question: &str, passage: &str, cancel: O
     let text = format!("<document title=\"{}\"/>\n<passage>\n{}\n</passage>\n<question>{}</question>", clip(&doc.title, 120).replace('"', "'"), clip(passage, 1200), clip(question, 1000));
     let secs = config()["connectors"]["timeoutSeconds"].as_f64().unwrap_or(90.0).clamp(10.0, 600.0);
     emit(json!({ "type": "status", "text": "connectors" }));
-    let end = s.ask(&text, &[], &TurnOpts { model: None, cancel }, Duration::from_secs_f64(secs), &mut |ev| { if ev["type"] == "status" && ev["text"] == "looking" { emit(json!({ "type": "status", "text": "connectors", "tool": ev["tool"] })); } });
+    let end = s.ask(&text, &[], &TurnOpts { model: None, cancel, ..Default::default() }, Duration::from_secs_f64(secs), &mut |ev| { if ev["type"] == "status" && ev["text"] == "looking" { emit(json!({ "type": "status", "text": "connectors", "tool": ev["tool"] })); } });
     if end["ok"] != true { return Err(end["error"].as_str().unwrap_or("the connectors session failed").to_string()); }
     let found = end["text"].as_str().unwrap_or("").trim().to_string();
     if found.is_empty() || found.eq_ignore_ascii_case("none") { return Ok(None); }

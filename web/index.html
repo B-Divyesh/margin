@@ -68,10 +68,10 @@
 		</div>
 		<div id="gaze-dot" hidden></div>
 		<div id="askbar" hidden>
-			<div id="confirm-row" role="alertdialog" aria-labelledby="confirm-text" aria-describedby="confirm-what" hidden>
-				<span id="confirm-text"></span> <code id="confirm-what"></code>
-				<button id="confirm-allow" class="primary" title="Allow this once (Enter or y)">Allow</button>
-				<button id="confirm-deny" class="ghost" title="Refuse (Esc or n)">Refuse</button>
+			<div id="confirm-row" role="group" aria-labelledby="confirm-text" aria-describedby="confirm-what" hidden>
+				<span id="confirm-text" aria-live="assertive"></span> <code id="confirm-what"></code>
+				<button id="confirm-allow" class="primary" title="Allow this once">Allow <kbd>Alt+Y</kbd></button>
+				<button id="confirm-deny" class="ghost" title="Refuse">Refuse <kbd>Alt+N</kbd></button>
 			</div>
 			<div id="ask-row">
 				<button id="focus-chip" class="chip" title="The passage your question will be about. Click a paragraph, select text, or look at it."></button>

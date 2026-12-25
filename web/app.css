@@ -410,6 +410,8 @@ dialog select{font:14px var(--sans);color:var(--ink);padding:6px;border:1px soli
 #confirm-row{display:flex;gap:8px;align-items:center;padding:5px 12px;font:13px/1.3 var(--mono);border-bottom:1px solid var(--edge);background:color-mix(in srgb,var(--bad) 10%,transparent)}
 #confirm-row[hidden]{display:none}
 #confirm-what{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#confirm-row button>kbd{font:11px var(--mono);margin-left:4px;opacity:.75}
+#confirm-row.arming button{opacity:.45}
 #usage-chip.warn{color:var(--warn);border-color:var(--warn)}
 #usage-chip.bad{color:var(--bad);border-color:var(--bad)}
 #settings-dlg .small{font-size:12px;overflow-wrap:anywhere}

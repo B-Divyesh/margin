@@ -15,7 +15,8 @@
 //!
 //!   permissions        can_use_tool and the PreToolUse hook ask policy::decide(). An action
 //!                      that needs the reader's yes raises the confirm line on the page and
-//!                      waits for Enter or Esc (agent.confirmSeconds, then refused).
+//!                      waits for Alt+Y or Alt+N, or a click (agent.confirmSeconds, then
+//!                      refused).
 //!   hooks              PreToolUse ".*": the confirm above and a line in the document's
 //!                      agent.log for every tool call.
 //!   plugin             share/margin-plugin, built into the binary and written once to the
@@ -193,7 +194,7 @@ impl DocHost {
     fn scope(&self) -> Scope {
         let mut roots = vec![crate::work::scratch_dir(&self.doc.id)];
         if let Some(c) = self.ctx.upgrade() { if let Some(r) = c.work.root_of(&self.doc.id) { roots.insert(0, r); } }
-        Scope { doc_dir: self.doc.dir.clone(), roots }
+        Scope { doc_dir: self.doc.dir.clone(), roots, secrets: policy::config_secrets() }
     }
 
     /// log() - one line in the document's agent.log: every tool call and what was decided.
@@ -270,7 +271,7 @@ impl DocHost {
             }
             "reader_profile" => {
                 let mut note = String::new();
-                if let Some(s) = a["said"].as_str().filter(|s| !s.trim().is_empty()) { note = crate::reader::said(s) + "\n"; }
+                if let Some(s) = a["said"].as_str().filter(|s| !s.trim().is_empty()) { note = crate::reader::said(&self.doc.id, s) + "\n"; }
                 let aud = self.ctx.upgrade().and_then(|c| c.audience(&self.doc));
                 (format!("{note}{}", crate::reader::profile(&self.doc.id, aud.as_deref())), false)
             }

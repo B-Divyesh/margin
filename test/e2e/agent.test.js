@@ -113,7 +113,9 @@ test('the reader model: a statement is recorded through can_use_tool and goes wi
 	assert.match(line, /audience="This course assumes school maths and some Python"/);
 	assert.match(line, /knows="knows linear algebra"/);
 	assert.match(line, /opened-expands="why √Dh \(1\. Scores\)"/);
-	assert.match(line, /asked="and the next one \(1\. Scores\); I know linear algebra, so skip the basics \(1\. Scores\);/);
+	assert.match(line, /asked="I know linear algebra, so skip the basics \(1\. Scores\);/, 'the questions before this one, newest first');
+	assert.doesNotMatch(line, /and the next one/, 'not the question it goes with');
+	examples.readerLine = line;
 	const lines = sent.split('\n');
 	assert.ok(lines.indexOf(line) === lines.findIndex(l => l.startsWith('<workspace-state')) + 1, 'right after the workspace line');
 	// the reader sees it and can clear it; their own statement stays
@@ -124,7 +126,7 @@ test('the reader model: a statement is recorded through can_use_tool and goes wi
 	assert.equal(c.json.line, '<reader knows="school maths, Python; new to ML"/>');
 });
 
-test('an action on credentials asks the reader; Esc refuses it, the setting turns the question off', async () => {
+test('an action on credentials asks the reader; a refusal goes back to Claude, the setting turns the question off', async () => {
 	const turn = 'tkey1';
 	const n0 = stream.all.length;
 	await post(server, `/api/doc/${doc.id}/ask`, { turn, question: 'show me my key', focus: FOCUS });
@@ -202,6 +204,27 @@ test('Deeper switches the model for one turn with set_model, in the same process
 	assert.equal(r2.end.model, 'haiku');
 	assert.equal(starts().length, before, 'no new process for either');
 	await q('back to default', { model: '' });
+});
+
+test('Deeper asked while an answer is written waits for it and runs on the stronger model; a question after it waits too', async () => {
+	const n = log().length;
+	await post(server, `/api/doc/${doc.id}/ask`, { turn: 'tslow11', question: 'a slow answer about weights', focus: FOCUS });
+	await stream.wait(e => e.turn === 'tslow11' && e.type === 'delta');
+	const r = await post(server, `/api/doc/${doc.id}/ask`, { turn: 'tdeep2', question: 'go deeper on weights', focus: FOCUS, deep: true });
+	assert.deepEqual(r.json, { turn: 'tdeep2' }, 'not steered: written into the running turn it would get that turn\'s model');
+	const r3 = await post(server, `/api/doc/${doc.id}/ask`, { turn: 'tafter3', question: 'and one more thing', focus: FOCUS });
+	assert.deepEqual(r3.json, { turn: 'tafter3' }, 'nor is a question asked while the Deeper one waits: it would be answered before it');
+	const ends = [];
+	for (const t of ['tslow11', 'tdeep2', 'tafter3']) ends.push(await stream.wait(e => e.turn === t && e.type === 'turn_end', 20e3));
+	assert.deepEqual(ends.map(e => e.ok), [true, true, true]);
+	assert.equal(ends[1].model, 'opus', 'the Deeper turn ran on the stronger model');
+	assert.notEqual(ends[2].model, 'opus', 'and the one after it on the usual one');
+	assert.ok(ends[0].at <= ends[1].at && ends[1].at <= ends[2].at, 'in the order asked');
+	assert.ok(!log().slice(n).some(l => l.steer), 'nothing was written into a running turn');
+	const note = t => stream.all.filter(e => e.turn === t && e.type === 'end' && e.tag === 'note').map(e => e.content).join(' ');
+	assert.match(note('tdeep2'), /go deeper on weights/);
+	assert.match(note('tafter3'), /and one more thing/);
+	assert.doesNotMatch(note('tslow11'), /go deeper|one more thing/);
 });
 
 test('an Expand block: at most one per answer, at most 150 words; note sizes are reported', async () => {

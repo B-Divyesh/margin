@@ -453,6 +453,8 @@ Super: a tiling window manager owns it.
 | `Alt+Right` | Keys to the Workspace |
 | `Alt+Left` | Keys back to the document |
 | `Alt+H` | Coach: a hint for the line of code you are on |
+| `Alt+Y` | Allow what Claude asks to do (the line above the ask box) |
+| `Alt+N` | Refuse what Claude asks to do |
 | `Right`, `Enter` | In a walk: the next step |
 | `Left` | In a walk: the step before |
 | `Alt+Shift+Left` | Divider: 5 % less for the document |
@@ -461,7 +463,8 @@ Super: a tiling window manager owns it.
 | `?` | This list of keys |
 
 Reading keys act while the document or the bar has the keys, not while a text box, the editor
-or the terminal has them. `Alt+Right`, `Alt+Left` and the divider keys act everywhere. `Esc`
+or the terminal has them. `Alt+Right`, `Alt+Left` and the divider keys act everywhere; so do
+`Alt+Y` and `Alt+N` while a confirm line (7.6.4) stands. `Esc`
 typed in the editor, the file box or the terminal stops nothing.
 
 `n` and `N` stay at the last and the first edit and say so (`No edit further down.`). `x` on a
@@ -1930,16 +1933,16 @@ Warning: this hiding is a pattern match, not a guarantee. Look at the chips befo
 Answers are written for a median technical reader of the document: school mathematics and
 everyday programming are assumed, what the document itself teaches is not. One line with each
 question says what is known about this reader, and only what was stated or seen (program output
-of `test/e2e/agent.test.js`, the list of questions shortened):
+of `test/e2e/agent.test.js`, sent with the question "and the next one"):
 
-    <reader audience="This course assumes school maths and some Python" knows="knows linear algebra" opened-expands="why √Dh (1. Scores)" asked="and the next one (1. Scores); I know linear algebra, so skip the basics (1. Scores); ..."/>
+    <reader audience="This course assumes school maths and some Python" knows="knows linear algebra" opened-expands="why √Dh (1. Scores)" asked="I know linear algebra, so skip the basics (1. Scores); read block please (1. Scores); search the document for gradient (1. Scores); what does the scale do (1. Scores)"/>
 
 | Attribute | Source |
 |-----------|--------|
 | `audience` | The sentence in which the document names its reader ("This course assumes ...", "intended for ..."), searched for in its first 6,000 characters. |
-| `knows` | What the reader wrote under **Settings, What you already know**, then what Claude recorded with `reader_profile` when the reader said it in a question (the last 8). |
+| `knows` | What the reader wrote under **Settings, What you already know**, then what Claude recorded with `reader_profile` when the reader said it in a question (the last 8). A statement is recorded only if at least three quarters of its words (framing words such as "knows" or "with" left out) are in one of the reader's last three questions in that document; otherwise the tool answers `not recorded`. A document cannot make Claude plant a line that goes with every later question. |
 | `opened-expands` | The Expand blocks (7.6.2) the reader opened in this document, with their section; the last 5. |
-| `asked` | The last 5 questions in this document, with their section, newest first. |
+| `asked` | The last 5 questions in this document before the one the line goes with, with their section, newest first. The question being asked is recorded after its line is built, so it never looks like a repeat (prompt rule 5 reads a repeat as a sign to start from first principles). |
 
 The line follows `<workspace-state>`. With nothing known it is left out. It is kept in
 `<data>/reader.json`; **Settings, Forget what Margin noticed** empties everything but the
@@ -2002,21 +2005,42 @@ before it runs, pre-allowed ones included. Both go through one policy (`src/poli
 | `Read`, `Grep`, `Glob`, `Task`, `Skill`, `ToolSearch`, web search; Margin's own tools; a connector tool whose name starts with a reading verb (`search`, `get`, `list`, `read`, ...) or that makes a draft | allowed |
 | a connector tool that sends, posts, replies, forwards, shares, invites, publishes, or creates a message, event, chat or issue | asks the reader |
 | a connector tool that deletes or removes; a shell command that deletes outside the document's folder and the workspace (`rm`, `find -delete`), `git clean`, `git reset --hard` | asks the reader |
+| a shell command that deletes a path the shell alone knows: a variable other than `$HOME`, a command substitution, a pattern that could match `..`, or a relative path after a `cd` whose target is not written out (`cd -`, `cd $DIR`, `popd`) | asks the reader |
 | a shell command that sends: `git push`, `gh pr create` and other changes on GitHub, mail, `curl` or `wget` with a body or a method, `ssh` to a host | asks the reader |
 | paying, buying, ordering | asks the reader |
-| credentials: reading, searching or writing a credential folder (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.password-store`, `keyrings`, `~/.kube`, `~/.docker`) or anything in it, named with or without a trailing `/`, also as the `glob` of `Grep` or the pattern of `Glob`; `.env`, key files; `printenv`, `pass`, `gpg` | asks the reader |
+| credentials: reading, searching or writing a credential folder (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.password-store`, `keyrings`, `~/.kube`, `~/.docker`) or anything in it, named with or without a trailing `/`, also as the `glob` of `Grep` or the pattern of `Glob`; a file whose name contains `credential` (Claude Code's `~/.claude/.credentials.json`, `~/.git-credentials`); `~/.claude.json`, `.npmrc`, `.pypirc`, `.netrc`, `.pgpass`, `.env` files, key files; under `.config` a file named `env` (Margin's own `~/.config/margin/env`) or one with `token` or `secret` in its name; every file named in `voice.envFiles`; `printenv`, `pass`, `gpg` | asks the reader |
 
-The note-writing session has no shell and no file-writing tool by default, so of the shell rules
-only those for a tool added with `claude.tools` ever apply.
+The shell rules read `~`, `$HOME` and `${HOME}` as the home directory, and follow `cd` and
+`pushd` along the command line: `cd ~ && rm -rf Music` asks, `cd build && rm -rf out` in the
+workspace does not. A pattern is judged by its fixed part: `rm build/*.o` deletes only inside
+`build`. The note-writing session has no shell and no file-writing tool by default, so of the
+shell rules only those for a tool added with `claude.tools` ever apply.
 
 For a connector tool the first verb of its name decides (`outlook_email_search` reads,
 `outlook_send_mail` sends; `sharepoint_upload_file` is not "share"). The question is one line
 above the ask row:
 
-    Allow this? Claude reads ~/.ssh/id_ed25519, which holds credentials.  [Allow] [Refuse]
+    Allow this? Claude reads ~/.ssh/id_ed25519, which holds credentials.  [Allow Alt+Y] [Refuse Alt+N]
 
-`Enter` allows, `Esc` refuses; no answer within `agent.confirmSeconds` refuses. A refusal goes
-back to Claude as the reason, and Claude says in the note what it could not do. A line does not
+`Alt+Y` allows, `Alt+N` refuses, or a click on a button; no answer within
+`agent.confirmSeconds` refuses. A refusal goes back to Claude as the reason, and Claude says in
+the note what it could not do.
+
+The line appears while the reader may be typing: a question written into a running turn
+(7.6.5) is often typed just as Claude reaches for a tool. So the line never takes the keyboard:
+
+- it does not move the focus; what is being typed in the ask box goes on into the ask box;
+- no plain key answers it (`y`, `n` and `Enter` typed anywhere else do nothing to it); only the
+  chords `Alt+Y` and `Alt+N`, which act wherever the keys are (also in the editor and the
+  terminal), or a click;
+- for its first 600 ms it takes no answer at all and its buttons are greyed: a chord or a
+  click aimed at something else as it appears does not allow;
+- `Esc` refuses only when the reader took the keys to the line with `Tab`.
+
+Note: an earlier version focused **Allow** and took a bare `y`: the `y` of a follow-up such as
+"why ..." typed at that moment allowed the read, and the rest of the question was lost.
+`test/e2e/agentui.test.js` types a follow-up at 45 ms a key while the line appears and checks
+that the whole text stays in the box and nothing is decided. A line does not
 outlive its turn: when the turn ends, or is stopped, every line still waiting is taken back
 (refused, `"how":"withdrawn"`). An action the reader allowed is not asked about again in that
 session; one allowed only because the question was off is. **Settings, Ask before Claude
@@ -2064,7 +2088,14 @@ shown, and a result that names only other questions is not taken for this turn's
 - **Deeper** sends the question `Go deeper: start at the step the earlier note skipped, then a
   worked example with small numbers.` (or the reader's own words) with `deep: true`. The server
   switches the session to `claude.deeperModel` with `set_model` for that turn and back after
-  it, in the same process.
+  it, in the same process. A Deeper question asked while an answer is written is not written
+  into that turn, which would answer it on its own model: it becomes a turn of its own that
+  waits for the running one. While a turn waits, no question is written into the running one
+  either (it would be answered before the waiting one); each starts a turn of its own, and
+  they run in the order asked. Without a deeper model (`claude.deeperModel` ""), Deeper means
+  high effort in a process of its own, which cannot wait for the running turn without ending
+  it: such a question is written into the running turn, and the reply says so
+  (`{turn, steered: true, deeper: false}`).
 
 #### 7.6.6 Usage
 
@@ -2932,28 +2963,46 @@ subscription, 2026-12-24:
     process      still the first: true; context {"max":400000,"percent":4,"tokens":15278}
     usage        today $0.00237 in 4 turns; plan {"percent":17,"window":"seven_day"}; paused null
 
+The same script on 2026-12-25, on the final build of 7.6.4 (the confirm line that keeps no
+keys) and with the machine busy (load average 6.3 on 8 threads): every check passed, one
+process throughout; `initialize` answered 5514 ms after the process started and the first
+note's text came at 9653 ms, the tool turn at 1474 ms, `turn_end` 56 ms after Stop, $0.00258
+for four turns, the plan at 28 % of the seven-day window. The start-up figures measure the
+machine's load more than Margin.
+
 `node scripts/steerlive.mjs haiku`: the cases of 7.6.5 that once put answers under the wrong
-question (a: a question steered into a turn, then Stop; b: Stop, then a question at once), and
-Stop while a confirm line waits (c), same day. Each short question asks for a word that names
-its subject, so a misplaced answer shows:
+question (a: a question steered into a turn, then Stop; b: Stop, then a question at once),
+Stop while a confirm line waits (c), and a Deeper question asked during an answer (d, with
+`claude.deeperModel` set to sonnet for the run). Claude Code 2.1.358, 2026-12-25, on a machine
+busy with other builds (load average 6.3 on 8 threads). Each short question asks for a word
+that names its subject, so a misplaced answer shows:
 
     model haiku
-    warm-up (matrix)       OWN ANSWER  ok=true first 2611 ms, turn 2712 ms, $0.00120  text: "MATRIX: a rectangular grid of numbers."
+    warm-up (matrix)       OWN ANSWER  ok=true first 4574 ms, turn 4678 ms, $0.00285  text: "MATRIX: number grid"
     a: steered            {"steered":true,"turn":"ta1"}
-    a: stopped            turn_end 18 ms after Stop; error="stopped"; steered 1
-    a: next (vector)       OWN ANSWER  ok=true first 623 ms, turn 644 ms, $0.00029  text: "VECTOR: a list of numbers."
-    a: then (tensor)       OWN ANSWER  ok=true first 590 ms, turn 594 ms, $0.00023  text: "TENSOR: a multi-dimensional array."
+    a: stopped            turn_end 77 ms after Stop; error="stopped"; steered 1
+    a: next (vector)       OWN ANSWER  ok=true first 778 ms, turn 800 ms, $0.00034  text: "VECTOR: list of numbers"
+    a: then (tensor)       OWN ANSWER  ok=true first 594 ms, turn 693 ms, $0.00024  text: "TENSOR: multi-dimensional number array"
     a: the steered answer reached the page: false
     b: asked after Stop   {"turn":"tb2"} (a turn of its own: true)
-    b: stopped            turn_end 17 ms after Stop; error="stopped"
-    b: at once (key)       OWN ANSWER  ok=true first 566 ms, turn 653 ms, $0.00032  text: "KEY: vector matched against queries."
-    b: then (value)        OWN ANSWER  ok=true first 532 ms, turn 605 ms, $0.00025  text: "VALUE: vector mixed by weights."
+    b: stopped            turn_end 32 ms after Stop; error="stopped"
+    b: at once (key)       OWN ANSWER  ok=true first 617 ms, turn 717 ms, $0.00026  text: "KEY: vector matched against queries"
+    b: then (value)        OWN ANSWER  ok=true first 636 ms, turn 764 ms, $0.00025  text: "VALUE: vector mixed by weights"
     c: confirm            tool Read; why "reads <tmp>/.env, which holds credentials"
-    c: stopped            turn_end 33 ms after Stop; error="stopped"; confirm withdrawn 33 ms after Stop
-    c: next (scalar)       OWN ANSWER  ok=true first 598 ms, turn 619 ms, $0.00032  text: "SCALAR: a single plain number."
+    c: stopped            turn_end 116 ms after Stop; error="stopped"; confirm withdrawn 102 ms after Stop
+    c: next (scalar)       OWN ANSWER  ok=true first 904 ms, turn 973 ms, $0.00031  text: "SCALAR: single plain number"
+    d: Deeper asked       {"turn":"td2"} (a turn of its own: true)
+    d: the long answer    ok=true model claude-haiku-5-5; ended 1292 ms before the Deeper one; holds GRADIENT: false
+    d: Deeper (gradient)   OWN ANSWER  ok=true first 1074 ms, turn 1292 ms, $0.07589  text: "GRADIENT: slope vector"
+    d: Deeper model       claude-sonnet-5-6
     process              the same one throughout: true
-    usage                $0.00386 in 9 turns (Claude Code's estimate)
+    usage                $0.08182 in 11 turns (Claude Code's estimate)
     every answer under its own question
+
+The Deeper turn's $0.076 is mostly the first write of the prompt cache for the second model
+(7.6.5: `set_model` does not share the cache of the other model). On 2026-12-24, on an idle
+machine, cases a to c gave 17 to 33 ms from Stop to `turn_end` and 532 to 623 ms to the first
+text of a short answer.
 
 Before `cancel_queued` (and the per-question uuids) the same probe on the bare CLI left the
 steered question queued after the interrupt: it was answered after the stopped turn ended, in
@@ -2965,17 +3014,20 @@ about 1 s for a round of `tools/call` through the pipe as Claude Code times it.
 
 ## 10. Tests
 
-    cargo test                            # 96 tests: HTTP parser, reply parser, store, speech text, terminal,
+    cargo test                            # 98 tests: HTTP parser, reply parser, store, speech text, terminal,
                                           #   document triage, index, links, credential hiding, typed paths, editor
                                           #   excerpt, plugin commands, prompts, coach filter and ceilings, window
                                           #   class, browser arguments, profile, recording storage, control protocol,
-                                          #   message ids, model switches, permission policy and credential
-                                          #   folders, reader line (odd lowercase lengths), usage and the cached
-                                          #   meter, Expand limits, connectors
+                                          #   message ids, model switches, permission policy, credential
+                                          #   folders and files, the home directory by other names, reader line
+                                          #   (odd lowercase lengths, statements the reader made), usage and the
+                                          #   cached meter, Expand limits, connectors
     node --test test/unit/                # 116 tests: time filter, word differences, placement, scenes, marks, contrast, fuzzy match,
                                           #   highlighter, coach policy, gaze (simulator, model, learning, scroll
                                           #   rules, recording and evaluator), focus vote
-    node --test --test-concurrency=1 test/e2e/     # 223 browser, launcher and protocol tests
+    node --test --test-concurrency=1 test/e2e/     # 232 browser, launcher and protocol tests when run
+                                          #   (225 test() calls; some files run one in a loop);
+                                          #   7 of them skip without MARGIN_E2E_LIVE=1
     MARGIN_E2E_LIVE=1 node --test test/e2e/live.test.js    # 4 tests against the real services
                                           #   (MARGIN_LIVE_MODEL=haiku picks the model; the speech
                                           #   test needs MARGIN_LIVE_VOICE_ENV)
@@ -2983,8 +3035,8 @@ about 1 s for a round of `tools/call` through the pipe as Claude Code times it.
 | File | Tests | Subject |
 |------|-------|---------|
 | `test/e2e/core.test.js` | 13 | open, ask, the six kinds of edit, hiding by time, security headers |
-| `test/e2e/agent.test.js` | 13 | no browser: the control protocol (flags, `initialize`, hooks, the in-process tools), the policy and its question, Stop without a new process, a question during an answer, Deeper with `set_model`, the Expand limits, the reader line, usage and its ceiling, a usage limit, the connectors session, Stop during the connectors look-up, a model chosen and then the default again, a confirm line withdrawn by Stop |
-| `test/e2e/agentui.test.js` | 6 | the same in the page: an Expand block opened and remembered, the confirm line with `Esc`, `Enter` and Stop, **Deeper**, a question typed during an answer, a question typed right after Stop, the usage chip and the new settings |
+| `test/e2e/agent.test.js` | 14 | no browser: the control protocol (flags, `initialize`, hooks, the in-process tools), the policy and its question, Stop without a new process, a question during an answer, Deeper with `set_model`, Deeper asked during an answer (a turn of its own, in order), the Expand limits, the reader line (earlier questions only), usage and its ceiling, a usage limit, the connectors session, Stop during the connectors look-up, a model chosen and then the default again, a confirm line withdrawn by Stop |
+| `test/e2e/agentui.test.js` | 7 | the same in the page: an Expand block opened and remembered; the confirm line, which keeps no keys: a follow-up typed at 45 ms a key while it appears stays whole in the ask box, `Alt+N` refuses, `y`, `Enter`, `n` and an early `Alt+Y` do nothing, a click allows, Stop takes it back; **Deeper**, a question typed during an answer, a question typed right after Stop, the usage chip and the new settings |
 | `test/e2e/stopsteer.test.js` | 8 | no browser: a question steered into a turn and then Stop, and a question right after Stop, each against three stand-ins (one that cancels queued questions, one that names them but does not cancel, one that names nothing); every later answer must stay under its own question; the process is kept, or ended when a question is left over |
 | `test/e2e/edits.test.js` | 21 | marks and labels, gloss as a button, original of a rewrite, notes on a rewritten list item, remove and undo, an edit still being written, ticks, next edit, a folded part of the page, palette and contrast on three pages, pages with a gradient or colours in oklch, reduced motion |
 | `test/e2e/versions.test.js` | 6 | the menu of a passage by mouse and key, every version listed and shown, before and after with the changed words, a table, a narrow window, versions that come and go |
@@ -3100,7 +3152,15 @@ is not used: in this browser it makes every page report `reduce`.
 - `margin serve` in the foreground also stops after `server.lingerMinutes` without a page.
 - The permission policy (7.6.4) matches words: verbs in tool names, programs and flags in shell
   commands, path patterns for credentials. A tool named in an unusual way can be judged wrongly.
-  The note-writing session has no shell tool unless `claude.tools` adds one.
+  A file named like a credential asks even when it holds none (`src/credentials.py` of a
+  project); a credential under an unlisted name does not ask. A shell command line is read
+  word by word: a `cd` inside a subshell, a function or `eval` is not followed. The
+  note-writing session has no shell tool unless `claude.tools` adds one.
+- A statement recorded with `reader_profile` must share three quarters of its words with one
+  of the reader's last three questions in that document. A paraphrase in other words is not
+  recorded; a planted statement that reuses the reader's own words could be.
+- The confirm line takes only `Alt+Y`, `Alt+N` and clicks, and nothing in its first 600 ms. A
+  reader who presses `Alt+Y` as a reflex the moment the line appears must press it again.
 - The connectors session (7.6.7) was tested with the stand-in only. It was not run against the
   real connectors of an account.
 - Costs are Claude Code's estimates, not a bill. The plan's percentage is known only after a
@@ -3113,7 +3173,9 @@ is not used: in this browser it makes every page report `reduce`.
   question then waits for a new process (about 0.5 s, 9.6). The older behaviours were tested
   with the stand-in only.
 - Deeper switches the model of the conversation for one turn; the prompt cache of the other
-  model is not reused, so that turn reads the whole conversation again.
+  model is not reused, so that turn reads the whole conversation again (9.6: $0.076 for a
+  three-word answer on sonnet). Without `claude.deeperModel`, a Deeper question asked during
+  an answer is written into that answer at its own depth (7.6.5).
 - The audience of a document is found by phrases ("assumes", "intended for", "prerequisites")
   in its first 6,000 characters. Stated in other words, it is not found.
 

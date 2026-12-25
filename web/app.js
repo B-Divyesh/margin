@@ -266,7 +266,7 @@ async function ask(question, o = {}) {
 	const running = [...app.turns.values()].some(t => !t.result && !t.origin && !t.stopping);          // a stopped turn takes no more questions: this one starts its own
 	app.turns.set(turn, { question, focusId: f.block.id, ops: new Map(), made: [], t0: performance.now(), spoken: !!o.spoken, origin: o.origin || '' });
 	if (!running) { pointer.stop(); voice.stopSpeaking(); }
-	status(o.spoken ? `“${question.slice(0, 80)}”` : running ? 'adding to the answer …' : 'asking …');
+	status(o.spoken ? `“${question.slice(0, 80)}”` : running && o.deep ? 'Deeper: after the answer being written …' : running ? 'adding to the answer …' : 'asking …');
 	$('ask-stop').hidden = false; $('ask-send').disabled = true;
 	const slim = b => ({ id: b.id, tag: b.tag, text: b.said || b.text });
 	try {
@@ -283,6 +283,7 @@ async function ask(question, o = {}) {
 			const mine = app.turns.get(turn), into = app.turns.get(r.turn);
 			app.turns.delete(turn);
 			if (into) { into.question += ' · ' + question; into.steered = (into.steered || 0) + 1; if (mine?.spoken) into.spoken = true; }
+			if (r.deeper === false) status('Added to the answer being written, at its depth: ask Deeper again once it ends.', '', 8000);
 		}
 	} catch (err) { endTurn(turn, { ok: false, error: String(err.message) }); }
 	app.refreshExtras();
@@ -789,6 +790,9 @@ const keys = new Keys([
 	{ keys: ['Alt+Right'], when: 'always', label: 'Keys to the Workspace', at: '#one-strip.to-side', run: () => focusSide() },
 	{ keys: ['Alt+Left'], when: 'always', label: 'Keys back to the document', at: '#one-strip.to-doc', run: () => { front('doc'); focusDoc(); } },
 	{ keys: ['Alt+h'], shown: 'Alt+H', tip: 'Alt+H', when: 'always', label: 'Coach: a hint for the line of code you are on', at: '.ed-hintbtn', run: () => app.coach?.hint() },
+	// The confirm line: chords only, so that typing never answers it (onAgent()).
+	{ keys: ['Alt+y'], shown: 'Alt+Y', tip: 'Alt+Y', when: 'always', label: 'Allow what Claude asks to do (the line above the ask box)', at: '#confirm-allow', active: () => confirms.length > 0, run: () => answerConfirm(true), palette: false },
+	{ keys: ['Alt+n'], shown: 'Alt+N', tip: 'Alt+N', when: 'always', label: 'Refuse what Claude asks to do', at: '#confirm-deny', active: () => confirms.length > 0, run: () => answerConfirm(false), palette: false },
 	{ keys: ['Right', 'Enter'], when: 'reading', label: 'In a walk: the next step', active: e => guide.open && !pointer.busy && !(e.key === 'Enter' && e.target.closest?.(PRESSED_BY_SPACE)), run: () => guide.next(), palette: false },
 	{ keys: ['Left'], when: 'reading', label: 'In a walk: the step before', active: () => guide.open && !pointer.busy, run: () => guide.prev(), palette: false },
 	{ keys: ['Alt+Shift+Left'], when: 'always', label: 'Divider: 5 % less for the document', repeat: true, run: () => nudgeSplit(-5), palette: false },
@@ -1156,11 +1160,18 @@ $('settings-dlg').addEventListener('cancel', e => { e.preventDefault(); closeSet
 // ---------------------------------------------------------------------------------- agent: confirm line, usage
 
 /**
- * onAgent() - what the agent layer asks of the reader. A confirm stands in the ask line until it is answered:
- * Enter allows, Esc refuses. Only actions that cannot be undone ask (sending, deleting outside the
- * document's folder, paying, credentials); Settings turns the question off.
+ * onAgent() - what the agent layer asks of the reader. A confirm stands above the ask line until
+ * it is answered, with Alt+Y (allow) or Alt+N (refuse), or a click on its buttons.
+ *
+ * The line never takes the keyboard: it appears while the reader may be typing a follow-up, so
+ * it does not move the focus and no plain key answers it. What was being typed stays where it
+ * was. For ARM_MS after it appears it takes no answer at all, so a click or chord aimed at
+ * something else in that moment does not allow. Esc refuses only when the keyboard was taken to
+ * the line on purpose (Tab or Shift+Tab). Only actions that cannot be undone ask (sending,
+ * deleting outside the document's folder, paying, credentials); Settings turns the question off.
  */
 const confirms = [];
+const ARM_MS = 600;
 function onAgent(ev) {
 	if (ev.type === 'confirm') { confirms.push(ev); drawConfirm(); }
 	else if (ev.type === 'confirm_end') {
@@ -1169,26 +1180,36 @@ function onAgent(ev) {
 		drawConfirm();
 	}
 }
+/** confirmArmed() - a confirm line is up and has been for ARM_MS: it takes an answer. */
+const confirmArmed = () => !!confirms[0]?.shownAt && performance.now() - confirms[0].shownAt >= ARM_MS;
+let armTimer = 0;
 function drawConfirm() {
 	const row = $('confirm-row'), c = confirms[0];
+	clearTimeout(armTimer);
 	row.hidden = !c;
-	if (!c) { if (row.contains(document.activeElement)) focusDoc(); return; }
+	if (!c) { if (row.contains(document.activeElement)) focusDoc(); return; }          // only if the reader had taken the keys there
+	c.shownAt ??= performance.now();
+	const wait = Math.max(0, c.shownAt + ARM_MS - performance.now());
+	row.classList.toggle('arming', wait > 0);
+	for (const b of [$('confirm-allow'), $('confirm-deny')]) b.disabled = wait > 0;
+	if (wait > 0) armTimer = setTimeout(drawConfirm, wait + 5);
 	$('confirm-text').textContent = `Allow this? Claude ${c.why}.`;          // why reads as a statement: "sends something to other people or services"
 	$('confirm-what').textContent = c.what || c.tool; $('confirm-what').title = `${c.tool}: ${c.what || ''}`;
-	$('confirm-allow').focus();
+	app.confirm = { id: c.id, shownAt: c.shownAt, armed: wait === 0 };          // for the tests
 }
 async function answerConfirm(allow) {
+	app.confirmTry = performance.now();          // for the tests: when an answer was last tried, taken or not
+	if (!confirmArmed()) return;
 	const c = confirms.shift(); drawConfirm();
 	if (!c || !app.doc) return;
+	app.confirm = { id: c.id, shownAt: c.shownAt, answered: allow };
 	await postJson(`/api/doc/${app.doc.id}/confirm`, { id: c.id, allow }).catch(() => {});
 	status(allow ? 'allowed' : 'refused', allow ? '' : 'bad', 3000);
-	if (!confirms.length) focusDoc();
 }
 $('confirm-allow').addEventListener('click', () => answerConfirm(true));
 $('confirm-deny').addEventListener('click', () => answerConfirm(false));
 $('confirm-row').addEventListener('keydown', e => {
-	if (e.key === 'Escape' || e.key === 'n') { e.preventDefault(); e.stopPropagation(); answerConfirm(false); }
-	else if (e.key === 'y') { e.preventDefault(); e.stopPropagation(); answerConfirm(true); }
+	if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); answerConfirm(false); }
 });
 
 /** drawUsage() - the usage chip: today's estimated cost; a usage limit or paused background work in its place. */

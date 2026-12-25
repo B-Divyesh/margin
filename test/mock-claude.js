@@ -34,7 +34,8 @@
  *                       that quotes the tool's first line
  *   read block          mcp__margin__read_block of the focus block, then a note with its length
  *   i know              mcp__margin__reader_profile {said} (not pre-allowed: asks can_use_tool first)
- *   my key              Read of ~/.ssh/id_ed25519: the PreToolUse hook decides (the reader is asked)
+ *   my key              Read of ~/.ssh/id_ed25519: the PreToolUse hook decides (the reader is asked);
+ *                       "my key, after a pause" asks only after 700 ms (the reader is typing by then)
  *   usage limit         a rate_limit_event "rejected" and a failed result that names the limit
  *   anything else       <note>
  *
@@ -270,6 +271,7 @@ async function toolReply(text) {
 		return { text: `<note after="${id}"><p>Noted${r.err ? ' (refused)' : ''}: ${esc(r.text.split('\n')[0]).slice(0, 120)}</p></note>` };
 	}
 	if (/my key/.test(question)) {
+		if (/after a pause/.test(question)) await sleep(700);
 		const r = await useTool('Read', { file_path: `${process.env.HOME}/.ssh/id_ed25519` });
 		return { text: `<note after="${id}"><p>${r.err ? 'The reader refused: ' + esc(r.text).slice(0, 140) : 'The key was read.'}</p></note>` };
 	}

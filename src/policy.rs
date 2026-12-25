@@ -8,8 +8,8 @@
 //!                    send     a message, mail, post, comment, push, an HTTP request with a body
 //!                    delete   a file or folder outside the document's folder and the workspace
 //!                    pay      a purchase, payment, transfer, order, booking
-//!                    secret   a credential: key files, .env, the keyring, `printenv`
-//!                  The page shows one line with the action; Enter allows it, Esc refuses it.
+//!                    secret   a credential: key files, .env, token files, the keyring, `printenv`
+//!                  The page shows one line with the action; Alt+Y allows it, Alt+N refuses it.
 //!                  Settings > "Ask before actions that cannot be undone" turns this off.
 //!   Deny(why)      nothing at present; kept for a rule that must hold whatever the setting.
 //!
@@ -27,9 +27,23 @@ pub enum Decision {
 }
 
 /// Scope - where the reader's own things are: deleting inside them needs no confirm.
+/// @secrets: files the settings name as holding keys (voice.envFiles, Margin's own env file),
+///           absolute: reading one asks like any other credential.
+#[derive(Default)]
 pub struct Scope {
     pub doc_dir: PathBuf,
     pub roots: Vec<PathBuf>,
+    pub secrets: Vec<PathBuf>,
+}
+
+/// config_secrets() - the key files Margin's own settings name: every voice.envFiles path and
+/// <config>/env, made absolute.
+pub fn config_secrets() -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = crate::util::config()["voice"]["envFiles"].as_array().into_iter().flatten()
+        .filter_map(|f| f.as_str()).filter(|f| !f.trim().is_empty()).map(|f| clean(&resolve(f.trim(), &crate::util::home()))).collect();
+    out.push(crate::util::dirs().config.join("env"));
+    out.dedup();
+    out
 }
 
 const READ_VERBS: &[&str] = &["get", "list", "search", "read", "fetch", "find", "query", "describe", "show", "view", "lookup", "download", "export", "whoami", "status", "count", "check"];
@@ -60,25 +74,73 @@ const SECRET_DIRS: &[&str] = &[".ssh", ".gnupg", ".aws", ".password-store", "key
 /// secret_path() - true if @p names a file that holds credentials, or a folder of them.
 ///
 /// The path is read by its parts, so "~/.ssh", "/home/r/.ssh", "$HOME/.ssh/" and "**/.ssh/*"
-/// all count; ".sshrc" or ".aws-notes" do not.
+/// all count; ".sshrc" or ".aws-notes" do not. Secret files by name: any name that contains
+/// "credential" (Claude Code's ~/.claude/.credentials.json, ~/.git-credentials, aws's
+/// credentials), .env files, .netrc, .pgpass, .npmrc, .pypirc, ~/.claude.json, key files, and
+/// under .config an "env" file or a name with "token" or "secret" (Margin's ~/.config/margin/env).
 pub fn secret_path(p: &str) -> bool {
     let l = p.trim().to_lowercase();
     let parts: Vec<&str> = l.split('/').filter(|c| !c.is_empty() && *c != ".").collect();
     let Some(base) = parts.last().copied() else { return false };
     let has = |a: &str, b: &str| parts.windows(2).any(|w| w[0] == a && w[1] == b);
     parts.iter().any(|c| SECRET_DIRS.contains(c)) || has("gh", "hosts.yml")
-        || base == ".env" || base.starts_with(".env.") || base == ".netrc" || base == ".pgpass" || base == "credentials" || base == "credentials.json" || base.ends_with(".pem") || base.ends_with(".key") || base.ends_with(".p12")
-        || base.starts_with("id_rsa") || base.starts_with("id_ed25519") || base.starts_with("id_ecdsa") || base == "secrets.json" || base.ends_with(".kdbx")
-        || (parts.contains(&".config") && (base.ends_with(".env") || base.contains("token") || base.contains("secret")))
+        || base.contains("credential")
+        || matches!(base, ".env" | ".netrc" | ".pgpass" | ".npmrc" | ".pypirc" | ".claude.json" | "secrets.json")
+        || base.starts_with(".env.") || base.ends_with(".pem") || base.ends_with(".key") || base.ends_with(".p12")
+        || base.starts_with("id_rsa") || base.starts_with("id_ed25519") || base.starts_with("id_ecdsa") || base.ends_with(".kdbx")
+        || (parts.contains(&".config") && (base == "env" || base.ends_with(".env") || base.contains("token") || base.contains("secret")))
+}
+
+/// resolve() - @p as the shell would see it from @cwd, before globbing: "~", "$HOME" and
+/// "${HOME}" are the home directory, a relative path is taken from @cwd.
+fn resolve(p: &str, cwd: &Path) -> PathBuf {
+    let h = crate::util::home();
+    if p == "~" { return h; }
+    if let Some(rest) = p.strip_prefix("~/") { return h.join(rest); }
+    for var in ["$HOME", "${HOME}"] {
+        match p.strip_prefix(var) {
+            Some("") => return h,
+            Some(rest) if rest.starts_with('/') => return h.join(rest.trim_start_matches('/')),
+            _ => {}
+        }
+    }
+    cwd.join(p)
+}
+
+/// clean() - @p with "." and ".." taken out, as text (nothing is read from disk).
+fn clean(p: &Path) -> PathBuf {
+    let mut parts: Vec<std::path::Component> = Vec::new();
+    for c in p.components() { match c { std::path::Component::ParentDir => { if parts.len() > 1 { parts.pop(); } } std::path::Component::CurDir => {} c => parts.push(c) } }
+    parts.iter().collect()
+}
+
+/// is_secret() - secret_path(), or one of the key files the settings name (@scope.secrets).
+fn is_secret(p: &str, cwd: &Path, scope: &Scope) -> bool {
+    secret_path(p) || (!p.trim().is_empty() && { let abs = clean(&resolve(p.trim(), cwd)); scope.secrets.iter().any(|s| *s == abs) })
 }
 
 /// inside_any() - true if @p (made absolute against @cwd) lies in one of @dirs.
 fn inside_any(p: &str, cwd: &Path, dirs: &[&Path]) -> bool {
-    let path = if let Some(rest) = p.strip_prefix("~/") { crate::util::home().join(rest) } else { cwd.join(p) };
-    let mut parts: Vec<std::path::Component> = Vec::new();
-    for c in path.components() { match c { std::path::Component::ParentDir => { parts.pop(); } std::path::Component::CurDir => {} c => parts.push(c) } }
-    let clean: PathBuf = parts.iter().collect();
-    dirs.iter().any(|d| clean.starts_with(d) && clean != *d)
+    let abs = clean(&resolve(p, cwd));
+    dirs.iter().any(|d| abs.starts_with(d) && abs != *d)
+}
+
+/// unknown() - true if what @p names is only known once the shell has expanded it: a variable
+/// other than $HOME, a command substitution, or a pattern that could match "..".
+fn unknown(p: &str) -> bool {
+    let rest = p.strip_prefix("${HOME}").or_else(|| p.strip_prefix("$HOME")).unwrap_or(p);
+    rest.contains('$') || rest.contains('`') || p.split('/').any(|c| c.starts_with('.') && c.contains(['*', '?', '[']))
+}
+
+/// literal() - the part of @p before its first pattern character's component: "build/*.o" ->
+/// "build", "*" -> ".". What a pattern matches lies inside it.
+fn literal(p: &str) -> String {
+    let parts: Vec<&str> = p.split('/').collect();
+    match parts.iter().position(|c| c.contains(['*', '?', '['])) {
+        None => p.to_string(),
+        Some(0) => ".".into(),
+        Some(i) => { let l = parts[..i].join("/"); if l.is_empty() { "/".into() } else { l } }
+    }
 }
 
 /// shell_words() - split a command line into words, quotes removed (no expansion).
@@ -99,11 +161,16 @@ fn shell_words(cmd: &str) -> Vec<String> {
 }
 
 /// bash() - the rule for one shell command line.
+///
+/// The simple commands are read in order. A `cd` or `pushd` moves the directory the paths after
+/// it are read from; one whose target is only known to the shell ("cd -", "cd $DIR") leaves it
+/// unknown, and a later relative path then counts as outside.
 fn bash(cmd: &str, scope: &Scope) -> Decision {
     let w = shell_words(cmd);
     let mut mine: Vec<&Path> = vec![scope.doc_dir.as_path()];
     mine.extend(scope.roots.iter().map(PathBuf::as_path));
-    let cwd = scope.roots.first().cloned().unwrap_or_else(|| scope.doc_dir.clone());
+    let start = scope.roots.first().cloned().unwrap_or_else(|| scope.doc_dir.clone());
+    let mut cwd: Option<PathBuf> = Some(start.clone());
     // one simple command at a time: split at ; & |
     for part in w.split(|x| x == ";" || x == "&" || x == "|") {
         let mut it = part.iter().skip_while(|x| x.contains('=') && !x.starts_with('-') || *x == "sudo" || *x == "env" || *x == "command" || *x == "exec");
@@ -112,14 +179,34 @@ fn bash(cmd: &str, scope: &Scope) -> Decision {
         let args: Vec<&String> = it.collect();
         let has = |f: &str| args.iter().any(|a| a.as_str() == f || (f.len() == 2 && a.starts_with('-') && !a.starts_with("--") && a.contains(&f[1..])));
         let paths = || args.iter().filter(|a| !a.starts_with('-')).map(|a| a.as_str()).collect::<Vec<_>>();
+        // where a path names lies: absolute ones anywhere, relative ones from the current directory if it is known
+        let from = |p: &str| -> Option<PathBuf> { if p.starts_with('/') || p.starts_with('~') || p.starts_with("$HOME") || p.starts_with("${HOME}") { Some(start.clone()) } else { cwd.clone() } };
+        // a path is the reader's own if it lies inside the document's folder or the workspace; a pattern may match anything below its fixed part
+        let own = |p: &str| -> bool {
+            if unknown(p) { return false; }
+            let Some(base) = from(p) else { return false };
+            let lit = literal(p);
+            if lit != p { let abs = clean(&resolve(&lit, &base)); return mine.iter().any(|d| abs.starts_with(d)); }
+            inside_any(p, &base, &mine)
+        };
+        if matches!(prog.as_str(), "cd" | "pushd" | "popd") {
+            cwd = match (prog.as_str(), paths().first().copied()) {
+                ("popd", _) => None,
+                (_, None) => Some(crate::util::home()),
+                (_, Some(t)) if t == "-" || unknown(t) || literal(t) != t => None,
+                (_, Some(t)) => from(t).map(|b| clean(&resolve(t, &b))),
+            };
+            continue;
+        }
         match prog.as_str() {
             "rm" | "rmdir" | "unlink" | "shred" | "trash" | "trash-put" | "gio" if prog != "gio" || args.first().is_some_and(|a| a.as_str() == "trash" || a.as_str() == "remove") => {
-                let outside: Vec<&str> = paths().into_iter().filter(|p| *p != "trash" && *p != "remove" && !inside_any(p, &cwd, &mine)).collect();
+                let outside: Vec<&str> = paths().into_iter().filter(|p| *p != "trash" && *p != "remove" && !own(p)).collect();
                 if !outside.is_empty() { return Decision::Confirm(format!("deletes {} outside the document's folder and the workspace", outside.join(" "))); }
             }
             "find" if has("-delete") || args.iter().any(|a| a.as_str() == "-exec") && args.iter().any(|a| a.as_str() == "rm") => {
-                let start = paths().first().copied().unwrap_or(".");
-                if !inside_any(start, &cwd, &mine) || start == "." && !inside_any("x", &cwd, &mine) { return Decision::Confirm(format!("deletes files found under {start}")); }
+                let top = paths().first().copied().unwrap_or(".");
+                let inside = !unknown(top) && from(top).is_some_and(|b| { let abs = clean(&resolve(top, &b)); mine.iter().any(|d| abs.starts_with(d)) });
+                if !inside { return Decision::Confirm(format!("deletes files found under {top}")); }
             }
             "git" if args.first().is_some_and(|a| matches!(a.as_str(), "push" | "send-email")) => return Decision::Confirm(format!("git {}: sends to another machine", args[0])),
             "git" if args.first().is_some_and(|a| a.as_str() == "clean") || args.windows(2).any(|p| p[0] == "reset" && p[1] == "--hard") => return Decision::Confirm("discards work in the repository".into()),
@@ -137,7 +224,8 @@ fn bash(cmd: &str, scope: &Scope) -> Decision {
             "dd" | "mkfs" | "wipefs" | "fdisk" | "parted" => return Decision::Confirm(format!("{prog}: writes to a disk")),
             _ => {}
         }
-        for a in &args { if secret_path(a) && !inside_any(a, &cwd, &[scope.doc_dir.as_path()]) { return Decision::Confirm(format!("touches {a}, which holds credentials")); } }
+        let here = cwd.clone().unwrap_or_else(|| start.clone());
+        for a in &args { if is_secret(a, &here, scope) && !inside_any(a, &here, &[scope.doc_dir.as_path()]) { return Decision::Confirm(format!("touches {a}, which holds credentials")); } }
     }
     Decision::Allow
 }
@@ -147,16 +235,17 @@ fn bash(cmd: &str, scope: &Scope) -> Decision {
 /// @input: its arguments.
 pub fn decide(tool: &str, input: &Value, scope: &Scope) -> Decision {
     let path_of = || input["file_path"].as_str().or(input["path"].as_str()).or(input["notebook_path"].as_str()).unwrap_or("");
+    let cwd = scope.roots.first().unwrap_or(&scope.doc_dir);
     match tool {
         "Read" | "Grep" | "Glob" | "LS" | "NotebookRead" => {
             // the folder searched, and the file pattern of Grep (glob) and Glob (pattern): any of them may name the secret
             let named = [path_of(), input["glob"].as_str().unwrap_or(""), if tool == "Glob" { input["pattern"].as_str().unwrap_or("") } else { "" }];
-            if let Some(p) = named.iter().find(|p| secret_path(p)) { return Decision::Confirm(format!("reads {p}, which holds credentials")); }
+            if let Some(p) = named.iter().find(|p| is_secret(p, cwd, scope)) { return Decision::Confirm(format!("reads {p}, which holds credentials")); }
             Decision::Allow
         }
         "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => {
             let p = path_of();
-            if secret_path(p) { return Decision::Confirm(format!("writes {p}, which holds credentials")); }
+            if is_secret(p, cwd, scope) { return Decision::Confirm(format!("writes {p}, which holds credentials")); }
             Decision::Allow
         }
         "Bash" | "BashOutput" => bash(input["command"].as_str().unwrap_or(""), scope),
@@ -215,7 +304,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn scope() -> Scope { Scope { doc_dir: "/home/r/notes".into(), roots: vec!["/home/r/src/shop".into()] } }
+    fn scope() -> Scope { Scope { doc_dir: "/home/r/notes".into(), roots: vec!["/home/r/src/shop".into()], secrets: vec!["/home/r/keys/voice.txt".into()] } }
     fn sh(c: &str) -> Decision { decide("Bash", &json!({ "command": c }), &scope()) }
     fn confirm(d: &Decision) -> bool { matches!(d, Decision::Confirm(_)) }
 
@@ -235,10 +324,21 @@ mod tests {
     #[test]
     fn credential_folders_named_without_a_slash() {
         let s = scope();
-        for p in ["/home/r/.ssh", "~/.ssh", "/home/r/.ssh/", "$HOME/.ssh", "/home/r/.gnupg", "/home/r/.aws", "/home/r/.password-store", "/home/r/.local/share/keyrings", "~/.config/gh/hosts.yml", "/home/r/.docker/config.json", ".ssh"] {
+        for p in ["/home/r/.ssh", "~/.ssh", "/home/r/.ssh/", "$HOME/.ssh", "/home/r/.gnupg", "/home/r/.aws", "/home/r/.password-store", "/home/r/.local/share/keyrings", "~/.config/gh/hosts.yml", "/home/r/.docker/config.json", ".ssh",
+                  // credential files by name: Claude Code's own token, git's, npm's and PyPI's, Claude Code's settings with the account, Margin's voice key
+                  "/home/r/.claude/.credentials.json", "~/.claude/.credentials.json", "/home/r/.git-credentials", "/home/r/.npmrc", "/home/r/.pypirc", "/home/r/.claude.json", "~/.claude.json",
+                  "/home/r/.config/margin/env", "~/.config/margin/env", "/home/r/.aws/credentials", "/home/r/src/shop/gcloud-credentials.json", "/home/r/.config/gcloud/application_default_credentials.json"] {
             assert!(secret_path(p), "{p}");
+            assert!(confirm(&decide("Read", &json!({ "file_path": p }), &s)), "Read {p}");
         }
-        for p in ["/home/r/.sshrc", "/home/r/notes/aws.md", "/home/r/.aws-notes/x", "", "/", "/home/r/src/keyring.rs"] { assert!(!secret_path(p), "{p}"); }
+        // the key files the settings name (voice.envFiles), whatever their name
+        assert!(confirm(&decide("Read", &json!({ "file_path": "/home/r/keys/voice.txt" }), &s)), "a voice.envFiles path");
+        assert!(confirm(&decide("Read", &json!({ "file_path": "/home/r/keys/../keys/voice.txt" }), &s)), "the same file by another way");
+        assert!(confirm(&sh("cat /home/r/keys/voice.txt")));
+        assert_eq!(decide("Read", &json!({ "file_path": "/home/r/keys/readme.txt" }), &s), Decision::Allow, "only the named file");
+        assert!(confirm(&sh("cat ~/.claude/.credentials.json")));
+        assert!(confirm(&sh("cp ~/.git-credentials /tmp/x")));
+        for p in ["/home/r/.sshrc", "/home/r/notes/aws.md", "/home/r/.aws-notes/x", "", "/", "/home/r/src/keyring.rs", "/home/r/.config/margin/config.json", "/home/r/notes/env.md", "/home/r/src/shop/environment.py"] { assert!(!secret_path(p), "{p}"); }
         assert!(confirm(&decide("Grep", &json!({ "path": "~/.ssh", "pattern": ".", "output_mode": "content" }), &s)), "a search of the folder asks");
         assert!(confirm(&decide("Grep", &json!({ "path": "/home/r", "glob": "**/.ssh/*", "pattern": "PRIVATE" }), &s)), "so does a file pattern into it");
         assert!(confirm(&decide("Glob", &json!({ "pattern": "/home/r/.aws/*" }), &s)));
@@ -274,6 +374,26 @@ mod tests {
         assert!(confirm(&sh("ssh host uptime")));
         assert_eq!(sh("rsync -a src/ dst/"), Decision::Allow);
         assert!(confirm(&sh("FOO=1 sudo rm -rf /var/tmp/x")));
+    }
+
+    #[test]
+    fn deleting_the_home_directory_by_another_name() {
+        let home = crate::util::home();
+        let h = home.to_string_lossy();
+        // the home directory is never the workspace here: a scope inside it
+        let s = Scope { doc_dir: home.join("notes-x9"), roots: vec![home.join("src-x9/shop")], secrets: vec![] };
+        let sh = |c: &str| decide("Bash", &json!({ "command": c }), &s);
+        for c in ["rm -rf ~", "rm -rf ~/", "rm -rf $HOME", "rm -rf $HOME/Documents", "rm -rf ${HOME}/Documents", "rm -rf \"$HOME/Music\"",
+                  "cd ~ && rm -rf Music", "cd; rm -rf Music", "cd $HOME && rm -rf Music", "cd /tmp && rm -rf *", "cd - && rm -rf build",
+                  "cd $SOMEWHERE && rm -rf build", "rm -rf $DIR/build", "rm -rf `pwd`/..", "rm -rf $(dirname x)", "rm -rf .*", "rm -rf build/../.*",
+                  "pushd /var && rm -rf log; popd", "popd; rm -rf build", "find ~ -name '*.tmp' -delete", "find $HOME/x -delete"] {
+            assert!(confirm(&sh(c)), "{c}");
+        }
+        let (abs1, abs2) = (format!("rm -rf {h}/src-x9/shop/target"), format!("cd {h}/notes-x9 && rm old.md"));
+        for c in ["rm -rf build", "rm -rf build/*.o", "rm *.o", "cd build && rm -rf out", "cd build; rm -f *.log", abs1.as_str(),
+                  abs2.as_str(), "rm -rf $HOME/src-x9/shop/target", "rm -rf ~/notes-x9/drafts", "find . -name '*.pyc' -delete"] {
+            assert_eq!(sh(c), Decision::Allow, "{c}");
+        }
     }
 
     #[test]

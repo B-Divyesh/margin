@@ -6,6 +6,8 @@
  *   b  a long answer; Stop; a question at once (it must start a turn of its own); one more
  *   c  a read of a decoy .env file beside the test document raises the confirm line; Stop
  *      must take the line away (the reader's real files are never named)
+ *   d  a long answer; a Deeper question during it must not be written into it: it gets a turn
+ *      of its own after it, on the deeper model (sonnet here, to keep the cost down)
  *
  * Each short question asks for a one-word answer that names its subject, so a misplaced answer
  * shows. Prints each answer's text, timings, whether the process was kept, and the cost (Claude
@@ -87,6 +89,21 @@ try {
 	say(`c: stopped            turn_end ${Math.round(performance.now() - t0)} ms after Stop; error="${ec.error}"; confirm ${gone ? `${gone.how} ${Math.round(gone.at - t0)} ms after Stop` : 'STILL UP'}`);
 	if (!gone || gone.how !== 'withdrawn') bad++;
 	check('c: next (scalar)', await ask(server, stream, doc.id, short('scalar'), body, 120e3), 'scalar');
+
+	// d: Deeper during an answer: a turn of its own, after it, on the stronger model
+	fs.writeFileSync(path.join(server.dir, 'config', 'config.json'), JSON.stringify({ claude: { deeperModel: 'sonnet' } }));
+	await long('td1');
+	const dq = await post(server, `/api/doc/${doc.id}/ask`, { turn: 'td2', question: short('gradient'), deep: true, ...body });
+	const own = dq.json.turn === 'td2' && !dq.json.steered;
+	say(`d: Deeper asked       ${JSON.stringify(dq.json)} (a turn of its own: ${own})`);
+	if (!own) bad++;
+	const ed1 = await stream.wait(e => e.turn === 'td1' && e.type === 'turn_end', 180e3);
+	const ed2 = await stream.wait(e => e.turn === 'td2' && e.type === 'turn_end', 180e3);
+	say(`d: the long answer    ok=${ed1.ok} model ${ed1.model}; ended ${Math.round(ed2.at - ed1.at)} ms before the Deeper one; holds GRADIENT: ${/gradient/i.test(ed1.text || '')}`);
+	if (/gradient/i.test(ed1.text || '')) bad++;
+	check('d: Deeper (gradient)', { end: ed2 }, 'gradient');
+	say(`d: Deeper model       ${ed2.model}${/sonnet/.test(ed2.model || '') ? '' : '  (NOT the deeper model)'}`);
+	if (!/sonnet/.test(ed2.model || '')) bad++;
 
 	say(`process              the same one throughout: ${(await proc()) === first}`);
 	const u = await server.api('/api/usage').then(x => x.json());
