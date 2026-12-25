@@ -26,6 +26,18 @@ test('the page colours of a Markdown document are the shell\'s token colours', (
 		assert.ok(root.includes(`--${v}:light-dark(${TOKENS.color.light[t]},${TOKENS.color.dark[t]})`), `--${v} is ${t}`);
 });
 
+test('the line heights of a Markdown or text page are unitless, so an element set smaller keeps a line box of its own size', () => {
+	const sheet = page();
+	assert.doesNotMatch(sheet, /\d+px\/[\d.]+px/, 'a line height in px is inherited as it is: the label of an edit (.72em) would stand taller than its line');
+	const body = /body\{[^}]*font:(\d+) (\d+)px\/([\d.]+) /.exec(sheet), plain = /body\.plain\{font:(\d+) (\d+)px\/([\d.]+) /.exec(sheet);
+	for (const [m, k] of [[body, 'body'], [plain, 'pre']]) {
+		const [, size, lh] = TOKENS.type[k];
+		assert.ok(m, `${k} is set`);
+		assert.equal(+m[2], size);
+		assert.ok(Math.abs(m[2] * m[3] - lh) < 0.01, `${k}: ${m[2]} px x ${m[3]} is the ${lh} px line of the tokens`);
+	}
+});
+
 test('every pair of token colours meets its floor in the light and the dark scheme', () => {
 	const rows = pairs();
 	assert.ok(rows.length >= 40);

@@ -452,6 +452,33 @@ test('every block edit says who wrote it and when, run in with its first line an
 	assert.deepEqual(r.errors, []);
 });
 
+test('in a Markdown and a plain-text page the label of a rewrite takes one line, and the rewrite\'s next lines start at its left edge', async () => {
+	// The generated page sheet (src/page.css) must give the body a unitless line height. In px it is inherited as
+	// it is: the label, set at .72em, stood 30 px tall in a 28 px line, and line 2 started under the label's right edge.
+	for (const [file, nth, width] of [['prd.md', 1, 1280], ['plain.txt', 1, 760]]) {                // text is 100 columns wide: narrower, so the rewrite wraps
+		const r = await open(file);
+		await r.page.setViewport({ width, height: 800 });
+		await r.frame().waitForFunction(w => innerWidth <= w, {}, width);
+		await ask(r, nth, 'rewrite this simpler');
+		const m = await r.doc(() => {
+			const w = document.querySelector('.mg-rewrite'), by = w.querySelector(':scope > .mg-by'), body = w.querySelector(':scope > .mg-body'), cs = getComputedStyle(w);
+			const rects = []; const walk = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+			for (let n; (n = walk.nextNode());) { const g = document.createRange(); g.selectNodeContents(n); rects.push(...[...g.getClientRects()].filter(x => x.width > 0)); }
+			const lines = new Map();                                             // line top -> left of its first word
+			for (const x of rects) { const k = Math.round(x.top); lines.set(k, Math.min(lines.get(k) ?? Infinity, x.left)); }
+			const box = w.getBoundingClientRect();
+			return { plain: document.body.classList.contains('plain'), line: (c => parseFloat(c.lineHeight) * (c.lineHeight.endsWith('px') ? 1 : parseFloat(c.fontSize)))(getComputedStyle(body)), label: by.getBoundingClientRect().height,
+				left: box.left + parseFloat(cs.borderLeftWidth) + parseFloat(cs.paddingLeft), starts: [...lines.entries()].sort((a, b) => a[0] - b[0]).map(e => Math.round(e[1] * 10) / 10) };
+		});
+		const what = `${file} (${m.plain ? 'plain text' : 'Markdown'})`;
+		assert.equal(m.plain, file.endsWith('.txt'), what);
+		assert.ok(m.starts.length >= 2, `${what}: the rewrite takes ${m.starts.length} line(s) at ${width} px; the check needs two`);
+		assert.ok(m.label <= m.line + 0.5, `${what}: the label is ${m.label} px tall in a ${m.line} px line`);
+		for (const [i, x] of m.starts.slice(1).entries()) assert.ok(Math.abs(x - m.left) <= 1, `${what}: line ${i + 2} of the rewrite starts at x ${x}, its box's content at ${m.left}`);
+		assert.deepEqual(r.errors, []);
+	}
+});
+
 test('the marker of the passage in focus is neutral: the accent belongs to Claude\'s writing', async () => {
 	const r = await open('sample.html');
 	await r.click(P, 2);
