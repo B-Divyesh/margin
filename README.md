@@ -385,6 +385,21 @@ wrote, the focus marker, the keyboard focus ring and **Ask**. The shell takes th
 dark scheme from the brightness of the document's own background, so a white page is not
 framed in black. The window title is "<document> · Margin".
 
+A dialog taller than the window scrolls inside itself; its actions (**Done**, **Cancel**) stay
+at its foot on the chrome ground. A control reached by Tab is scrolled clear of them with its
+focus ring whole (WCAG 2.2, 2.4.11 Focus Not Obscured): the dialog's bottom scroll padding is
+the footer's height plus the ring, 32 + 2 × 16 + 1 + 4 = 69 px. Program output of
+`node scripts/dlgfocus.mjs` in a quarter tile (944x504), the settings dialog, focus ring
+included; light and dark give the same numbers:
+
+    control       without the padding            with it
+                  top–bottom  scrolled           top–bottom  scrolled   footer top 422
+    set-capture   405–445         0   under      382–422        23
+    rec-start     460–492        13   under      203–235       270
+    rec-video     240–264       277              247–271       270
+
+At 1280x800 the dialog scrolls by 15 px and no stop is under the footer either way.
+
 Program output of `node scripts/shots.mjs` at the four tile sizes of a 1920x1080 screen
 (1900x1020, 944x1020, 944x504, 624x1020), 85 pictures: the bar is 40 px high in every
 picture, no page scrolls sideways, no control is cut off. Program output of
@@ -2884,7 +2899,7 @@ model for a prompt of the same kind (the script's header gives the two measureme
 | `test/e2e/coach.test.js` | 20 | the page side of 7.10 with real clicks and keys: a lesson opens with its code; `open`, `propose` with Keep and Discard byte for byte, a proposal cut by Stop, a new file; Hint and its three buttons; `goto` while typing; walk keys; no request while typing, one after a pause, a reply after renewed typing dropped; budgets, back-off and away on the coach's clock; a failed command; Quiet, off, off in config.json; `<none/>`; the document follows the code; a coach note; the log in the Machine tab; the strip at 944 x 504. One more test calls the real service and is skipped unless `MARGIN_E2E_LIVE=1`; it has not been run. |
 | `test/unit/coach.test.js` | 20 | the policy against a scripted clock (the 34 checks of the design research and a count of them), attention, places, line difference, proposals |
 | `test/e2e/coachapi.test.js` | 21 | no browser: workspace tags, the path check, coach turns, ceilings, stopping, settings files, the log, the passage lookup, `--setting-sources`. Two more tests in the file call the real service and are skipped unless `MARGIN_E2E_LIVE=1`; they have not been run. |
-| `test/e2e/ux.test.js` | 30 | the bar at tile sizes, ask line, keys and the `?` sheet, line editing, palettes, settings (its buttons in view at 944 x 504), start screen, typed paths and refusals, Workspace placement, reading position, colour scheme |
+| `test/e2e/ux.test.js` | 30 | the bar at tile sizes, ask line, keys and the `?` sheet, line editing, palettes, settings (at 944 x 504 its buttons stay in view and every Tab stop, both ways, is clear of them), start screen, typed paths and refusals, Workspace placement, reading position, colour scheme |
 | `test/e2e/launch.test.js` | 15 | the `margin` command: own profile and arguments, already open, several files, the page limit, shared profile, a server of an earlier version, an update under a running server, status, stop; the install script in a home of its own |
 | `test/e2e/shell.test.js` | 7 | camera and microphone allowed in advance for one address, lifetime of the server, web links, one window of another program |
 
@@ -2903,6 +2918,7 @@ the stand-in was started with and was sent; the examples of 7.8 and 7.9 are its 
 | `node scripts/shots.mjs DIR [WxH ...]` | A picture of every state at each window size; per picture the bar height, the placement of the Workspace, and in capitals anything cut off or scrolling sideways. `SHOTS_DARK=1` for the dark scheme; the reading, palette, keys and settings states then open a Markdown page (`lesson.md`), since a white HTML page sets the shell light. |
 | `node scripts/contrast.mjs` | The contrast ratio of every pair of colours the shell uses, in both schemes. |
 | `node scripts/opentime.mjs [RUNS] [BINARY ...]` | The time from the address to "ready" for three Markdown files, and the part spent waiting for the faces (section 8.1). |
+| `node scripts/dlgfocus.mjs [--unpadded] [DIR]` | Each Tab stop of the settings dialog at 944x504 and 1280x800, light and dark, against the top of its footer (section 2.1). |
 | `node scripts/pxcount.mjs [-v]` | Lengths in px in the style sheets that do not come from a token (section 8.1). |
 | `python3 design/iconcheck.py` | The blended pixels of the small icons (section 8.1). |
 | `node scripts/keys.mjs` | The key table of section 2.3. |

@@ -928,6 +928,27 @@ test('Settings has a name; Esc and Cancel change nothing, Done saves', async () 
 	assert.deepEqual([f.inside, f.hit], [true, 'set-done'], 'Done is in view and on top before any scrolling');
 	await r.ev(() => { const d = document.getElementById('settings-dlg'); d.scrollTop = d.scrollHeight / 2; });
 	assert.deepEqual(await foot().then(g => [g.inside, g.hit]), [true, 'set-done'], 'and halfway down');
+	// every control reached by Tab, either way, is scrolled clear of the footer with its focus ring whole: nothing is focused under it (WCAG 2.2, 2.4.11)
+	await r.ev(() => { document.getElementById('settings-dlg').scrollTop = 0; document.getElementById('set-model').focus(); });
+	const stop = () => r.ev(() => {
+		const d = document.getElementById('settings-dlg'), e = document.activeElement, q = e.getBoundingClientRect(), ft = d.querySelector('.dlg-end').getBoundingClientRect().top, top = d.getBoundingClientRect().top + d.clientTop;
+		const cs = getComputedStyle(e), ring = cs.outlineStyle === 'none' ? 0 : parseFloat(cs.outlineWidth) + parseFloat(cs.outlineOffset);
+		const hit = document.elementFromPoint(q.left + q.width / 2, q.top + q.height / 2);
+		return { id: e.id || e.tagName, inDlg: d.contains(e), inFoot: !!e.closest('.dlg-end'), clear: q.bottom + ring <= ft + 0.5 && q.top - ring >= top - 0.5, onTop: !!hit && (hit === e || e.contains(hit)), scrolled: d.scrollTop };
+	});
+	const stops = [];
+	for (const back of [false, true]) {
+		for (let i = 0; i < 30; i++) {
+			if (back) await chord(['Shift'], 'Tab'); else await r.page.keyboard.press('Tab');
+			const s = await stop();
+			if (!s.inDlg || (back && s.id === 'set-model')) break;
+			stops.push({ ...s, back });
+			if (!back && s.id === 'set-cancel') break;
+		}
+	}
+	const hidden = stops.filter(s => !s.inFoot && !(s.clear && s.onTop)).map(s => `${s.id}${s.back ? ' (Shift+Tab)' : ''}`);
+	assert.ok(stops.length >= 10 && stops.some(s => s.scrolled > 0), `Tab went through the dialog and scrolled it (${stops.map(s => s.id).join(' ')})`);
+	assert.deepEqual(hidden, [], 'no focused control sits under the footer or off the dialog');
 	await r.page.keyboard.press('Escape');
 	await r.page.waitForFunction(() => !document.getElementById('settings-dlg').open);
 	await size(1280, 800);

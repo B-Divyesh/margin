@@ -246,6 +246,10 @@ dialog p.muted,#set-eyes-info{margin:var(--s-1) 0 0;font:var(--t-meta);color:var
 .dlg-end{position:sticky;bottom:0;z-index:1;display:flex;flex-direction:row-reverse;justify-content:flex-start;gap:var(--s-2);margin:var(--s-6) calc(-1 * var(--s-6)) 0;padding:var(--s-4) var(--s-6);border-top:var(--l-hair) solid var(--rule);background:var(--chrome);border-radius:0 0 var(--r-xl) var(--r-xl)}
 .dlg-end button{--bh:var(--h-lg)}
 .dlg-end button.primary{padding:0 var(--s-4)}
+/* a control reached by Tab scrolls into view with its focus ring whole, and clear of that footer, not under it (WCAG 2.2, 2.4.11):
+   the bottom padding is the footer's height (button + 2 paddings + its rule) plus the ring */
+dialog{--ring:calc(var(--l-focus) + var(--l-focus-offset));scroll-padding:var(--ring)}
+dialog:has(.dlg-end){scroll-padding-bottom:calc(var(--h-lg) + 2 * var(--s-4) + var(--l-hair) + var(--ring))}
 
 #toast{position:fixed;left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:var(--s-2);min-height:var(--h-lg);background:var(--ink);color:var(--chrome);padding:var(--s-1) var(--s-3);border-radius:var(--r-lg);font:var(--t-ui);box-shadow:var(--shadow-raised);opacity:0;visibility:hidden;pointer-events:none;transition:opacity var(--dur-slow),visibility 0s var(--dur-slow);z-index:50;max-width:80vw}
 #toast.on{opacity:1;visibility:visible;transition:opacity var(--dur-pop)}
