@@ -15,6 +15,9 @@
 # 1.0 GB free, runs without a RUSTC_WRAPPER (sccache caches neither binaries nor incremental
 # units), and appends a line to $CARGO_TARGET_DIR/build-times.tsv (default native/target):
 # date, command, the crates compiled, seconds, exit status, bytes in the target directory.
+# A failed build is logged too. In a git worktree x refuses to run unless CARGO_TARGET_DIR is
+# set: there is disk for one native target directory, the main checkout's. The lock is held
+# on a descriptor that no program x starts inherits (cargo, margin-shots, a margin serve).
 # MARGIN_RSS_LOG=FILE runs every rustc under tools/rss-wrap, which logs its peak memory.
 # Cargo runs 3 jobs (X_JOBS=N, or -jN among ARGS, changes it): more do not fit in build.slice.
 set -euo pipefail
@@ -25,9 +28,21 @@ min_free=1000000000
 
 die() { echo "x: $*" >&2; exit 1; }
 
+# worktree_check - refuse to build in a git worktree without CARGO_TARGET_DIR: its own
+# native/target would be a second 2-3 GB graph (native-plan 3.4, 3.7)
+worktree_check() {
+	[ -z "${CARGO_TARGET_DIR:-}" ] || return 0
+	local gd cd
+	gd=$(git -C "$here" rev-parse --absolute-git-dir 2>/dev/null) || return 0
+	cd=$(cd "$here" && cd "$(git rev-parse --git-common-dir)" && pwd)
+	[ "$gd" != "$cd" ] || return 0
+	die "this is a git worktree and CARGO_TARGET_DIR is not set; build into the main checkout's target: CARGO_TARGET_DIR=$(dirname "$cd")/native/target $0 $*"
+}
+
 # locked CMD [ARGS] - one cargo command for the whole workspace, under the lock, logged
 locked() {
 	local cmd=$1; shift
+	worktree_check "$cmd" "$@"
 	local at=$target; [ -d "$at" ] || at=$here
 	local free; free=$(df -B1 --output=avail "$at" | tail -1 | tr -d ' ')
 	[ "$free" -ge "$min_free" ] || die "only $((free / 1000000)) MB free on the disk of $at; at least $((min_free / 1000000)) MB are needed (native-plan 3.4)"
@@ -43,8 +58,13 @@ locked() {
 	for a in "$@"; do case $a in -j* | --jobs*) jobs=() ;; esac; done
 	local err; err=$(mktemp)
 	local t0=$EPOCHREALTIME st=0
-	# cargo's standard error goes to the terminal and to $err, where the crates compiled are read
-	{ (cd "$here" && cargo "$cmd" --release --workspace "${jobs[@]}" "$@") 2>&1 1>&3 | tee "$err" 1>&2; st=${PIPESTATUS[0]}; } 3>&1
+	# cargo's standard error goes to the terminal and to $err, where the crates compiled are
+	# read. errexit is off around the pipeline: under pipefail a failed cargo would end x
+	# before its status is logged. 9>&-: cargo does not hold the lock (its children might
+	# outlive it).
+	set +e
+	{ (cd "$here" && cargo "$cmd" --release --workspace "${jobs[@]}" "$@") 2>&1 1>&3 9>&- | tee "$err" 1>&2 9>&-; st=${PIPESTATUS[0]}; } 3>&1
+	set -e
 	local secs; secs=$(awk "BEGIN { printf \"%.1f\", $EPOCHREALTIME - $t0 }")
 	local built; built=$(sed -n 's/^ *Compiling \([^ ]*\) .*/\1/p' "$err" | paste -sd, -)
 	rm -f "$err"
@@ -92,8 +112,10 @@ shots)
 		;;
 	esac
 	locked build --bin margin-shots
-	# the lock stays held while the harness runs: another checkout's build would replace the binary
-	headless "$target/release/margin-shots" "$@"
+	# the lock stays held while the harness runs (another checkout's build would replace the
+	# binary), by this shell only: 9>&- keeps it from margin-shots and the margin serve it
+	# starts, which would otherwise hold it for as long as they run
+	headless "$target/release/margin-shots" "$@" 9>&-
 	;;
 deps)
 	# crates of this workspace that depend on gpui, directly or not (native-plan 2.3)
