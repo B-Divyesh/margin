@@ -159,7 +159,8 @@ export function initVersions(app) {
 	 * menu() - what can be done with one passage.
 	 * @x, @y:  where, in the window.
 	 * @edit:   the edit under the pointer, if any.
-	 * @byKey:  opened with the menu key: the first line takes the keyboard.
+	 * @byKey:  opened with the menu key: the version shown now takes the keyboard (else the first line),
+	 *          so that Enter pressed at once changes nothing.
 	 */
 	function menu({ block, x, y, edit, byKey }) {
 		shut();
@@ -196,7 +197,7 @@ export function initVersions(app) {
 			m.style.left = Math.max(EDGE, Math.min(x, innerWidth - r.width - EDGE)) + 'px';
 			m.style.top = Math.max(EDGE, y + r.height + EDGE > innerHeight ? Math.max(EDGE, y - r.height) : y + EDGE) + 'px';
 		}
-		const first = m.querySelector('button'); if (byKey) first.focus(); else { m.tabIndex = -1; m.focus({ preventScroll: true }); }
+		const first = m.querySelector('[aria-checked="true"]') || m.querySelector('button'); if (byKey) first.focus(); else { m.tabIndex = -1; m.focus({ preventScroll: true }); }
 	}
 	addEventListener('keydown', e => {
 		if (!V.menu) return;

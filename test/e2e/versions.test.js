@@ -126,7 +126,16 @@ test('the menu by keyboard: the menu key opens it on the marked passage, arrows 
 	await r.page.keyboard.press('ContextMenu'); await sleep(100);
 	if (!(await r.menu())) await r.doc(() => document.querySelector('.mg-rewrite:not(.mg-off)').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 0, clientX: 200, clientY: 200 })));      // a headless browser may not make the event
 	await sleep(60);
-	assert.equal(await r.ev(() => document.activeElement.textContent.includes('Author')), true, 'the first line, the author\'s text, has the keyboard');
+	const was = await r.shown(2);
+	assert.deepEqual(await r.ev(() => [document.activeElement.getAttribute('aria-checked'), document.activeElement.closest('#passage-menu') !== null]), ['true', true], 'the version shown now has the keyboard: Enter at once changes nothing');
 	await r.page.keyboard.press('ArrowDown'); await r.page.keyboard.press('ArrowUp'); await r.page.keyboard.press('Enter'); await sleep(120);
+	assert.equal(await r.shown(2), was); assert.equal(await r.menu(), null);
+	// Home goes to the first line, the author's text
+	await r.page.keyboard.press('ContextMenu'); await sleep(100);
+	if (!(await r.menu())) await r.doc(() => document.querySelector('.mg-rewrite:not(.mg-off)').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 0, clientX: 200, clientY: 200 })));
+	await sleep(60);
+	await r.page.keyboard.press('Home');
+	assert.equal(await r.ev(() => document.activeElement.textContent.includes('Author')), true, 'Home: the first line, the author\'s text');
+	await r.page.keyboard.press('Enter'); await sleep(120);
 	assert.equal(await r.shown(2), 'author'); assert.equal(await r.menu(), null);
 });

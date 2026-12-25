@@ -78,10 +78,10 @@ body:not(.no-doc) #home .word{display:none}
 #edits-btn .f-short,#bar.sq3 #edits-btn .f-long{display:none}
 #bar.sq3 #edits-btn .f-short{display:inline}
 /* a bar too narrow for its controls: icons go first, then the spacing tightens, then the shortest faces */
-#bar:is(.sq1,.sq2,.sq3,.sq4) .ico::before{display:none}
+#bar:is(.sq1,.sq2,.sq3,.sq4) .ico:not(.icon-only)::before{display:none}      /* an icon-only button keeps its icon */
 #bar.sq1{gap:var(--s-2)}
 #bar.sq1 .group{gap:var(--s-0_5)}
-#bar.sq1 button{padding-inline:var(--s-2)}
+#bar.sq1 button:not(.icon-only){padding-inline:var(--s-2)}
 #bar.sq2 #eyes{box-sizing:content-box;width:4ch;overflow:hidden;text-overflow:clip;text-align:left;justify-content:flex-start}      /* "Eyes: paused" and "Eyes…" show their first word; the dashed outline says paused */
 #bar.sq3 #ws-chip{display:none}
 #bar.sq4 #doc-title{min-width:0}
@@ -148,7 +148,7 @@ body.no-doc #stage{grid-template:minmax(0,1fr)/minmax(0,1fr) !important}
 #recent .t{grid-column:2;font:var(--t-strong);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #recent .p{grid-column:2/4;color:var(--ink2);font:var(--t-meta);font-family:var(--f-mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #recent .n{grid-column:3;grid-row:1;color:var(--ink2);font:var(--t-meta);white-space:nowrap;font-variant-numeric:tabular-nums}
-#recent .none{padding:var(--s-2);color:var(--ink2)}
+#recent .none{padding:var(--s-2) 0;color:var(--ink2)}                  /* on the column of the box above and the heading */
 
 /* a list to pick from: under the path box, and in the palette. Names are words (the UI face); paths are code. */
 .pick{list-style:none;margin:0;padding:var(--s-1);max-height:calc(12 * var(--h-md) + 2 * var(--s-1));overflow-y:auto;background:var(--raised);border:var(--l-hair) solid var(--rule);border-radius:var(--r-lg);font:var(--t-ui)}
@@ -240,7 +240,8 @@ dialog label.row input{margin:0;accent-color:var(--accent);width:var(--s-4);heig
 dialog select{height:var(--h-lg);min-width:0;font:var(--t-ui);color:var(--ink);padding:0 var(--s-2);border:var(--l-hair) solid var(--edge);border-radius:var(--r-md);background:var(--raised)}
 dialog p.muted,#set-eyes-info{margin:var(--s-1) 0 0;font:var(--t-meta);color:var(--ink2)}
 #set-eyes-info,#set-rec{margin-left:calc(var(--w-label) + var(--s-4)) !important}
-#set-rec label{padding:0}
+#set-rec label{padding:0;gap:var(--s-2)}
+#set-rec label input{margin:0;accent-color:var(--accent);width:var(--s-4);height:var(--s-4)}      /* on the column of the check boxes above */
 .dlg-end{display:flex;flex-direction:row-reverse;justify-content:flex-start;gap:var(--s-2);margin:var(--s-6) calc(-1 * var(--s-6)) 0;padding:var(--s-4) var(--s-6);border-top:var(--l-hair) solid var(--rule);background:var(--chrome);border-radius:0 0 var(--r-xl) var(--r-xl)}
 .dlg-end button{--bh:var(--h-lg)}
 .dlg-end button.primary{padding:0 var(--s-4)}
@@ -315,7 +316,7 @@ dialog p.muted,#set-eyes-info{margin:var(--s-1) 0 0;font:var(--t-meta);color:var
 .ed-body{overflow:auto;display:flex;min-height:0;background:var(--canvas)}
 .ed-body.empty>*{display:none}
 .ed-body.empty::before{content:attr(data-empty);margin:auto;max-width:34ch;padding:var(--s-4);text-align:center;color:var(--ink2);font:var(--t-ui);white-space:normal}
-.ed-gutter{margin:0;padding:var(--s-1) var(--s-2) var(--s-1) var(--s-3);text-align:right;color:var(--ink3);user-select:none;border-right:var(--l-hair) solid var(--rule);font:inherit;position:sticky;left:0;background:var(--canvas);z-index:2;height:max-content;min-height:100%;font-variant-numeric:tabular-nums}
+.ed-gutter{margin:0;padding:var(--s-1) var(--s-2) var(--s-1) var(--s-3);text-align:right;color:var(--ink2);user-select:none;border-right:var(--l-hair) solid var(--rule);font:inherit;position:sticky;left:0;background:var(--canvas);z-index:2;height:max-content;min-height:100%;font-variant-numeric:tabular-nums}
 .ed-stack{position:relative;flex:1;min-width:0}
 .ed-hl,.ed-text{margin:0;padding:var(--s-1) var(--s-3);font:inherit;tab-size:4;white-space:pre;border:0;font-variant-ligatures:none}
 .ed-hl{position:absolute;inset:0 auto auto 0;pointer-events:none;color:var(--ink)}

@@ -48,6 +48,8 @@ const measureBar = (page = r.page) => page.evaluate(() => {
 		// in the tightest forms the Eyes button shows its first word only: exactly four characters wide
 		eyesChars: (() => { const e = document.getElementById('eyes'), cs = getComputedStyle(e), c = document.createElement('canvas').getContext('2d'); c.font = cs.font; return +((e.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight)) / c.measureText('0').width).toFixed(1); })(),
 		squeezed: b.classList.contains('sq2'),
+		// a button with neither words nor an icon left (an icon-only button whose icon a squeezed bar hid)
+		blank: shown.filter(e => { if (e.tagName !== 'BUTTON' || e.innerText.trim() || e.querySelector('svg')?.getClientRects().length) return false; const s = getComputedStyle(e, '::before'); return s.content === 'none' || s.display === 'none' || !(parseFloat(s.width) > 0); }).map(e => e.id || e.className),
 		sideways: document.documentElement.scrollWidth - innerWidth,
 		names: shown.map(e => e.id || e.textContent.trim()),
 		wide: b.classList.contains('wide'),
@@ -91,12 +93,13 @@ test('the bar is one row at every tile size: nothing wraps, nothing is cut off, 
 	for (const state of ['all', 'none']) {
 		await size(1900, 1020);
 		await r.page.click(`#edits-group [data-mode="${state}"]`);
-		for (const [w, h] of [...TILES, [1100, 800], [760, 600], [600, 800]]) {
+		for (const [w, h] of [...TILES, [1100, 800], [760, 600], [680, 800], [640, 800], [600, 800]]) {
 			await size(w, h);
 			const m = await measureBar(), at = `${w}x${h}, edits ${state}`;
 			assert.equal(m.height, one, `${at}: the bar is as high as one row`);
 			assert.equal(m.rows, 1, `${at}: every control is on the same line`);
 			assert.deepEqual(m.cut, [], `${at}: no control is cut off`);
+			assert.deepEqual(m.blank, [], `${at}: every button shows words or an icon`);
 			assert.ok(m.sideways <= 0, `${at}: the page does not scroll sideways (${m.sideways} px)`);
 			assert.ok(m.font >= 13, `${at}: bar text is at least 13 px (${m.font})`);
 			if (m.squeezed) assert.equal(m.eyesChars, 4, `${at}: the Eyes button shows the word "Eyes" and no part of a letter more`);
