@@ -12,17 +12,17 @@ import { plan, at, total, header, encFrame, RATE, READ_TEXT, TYPE_TEXT } from '.
 import { toScreen } from './geometry.js';
 
 const CSS = '#gaze-rec{position:fixed;inset:0;background:var(--canvas);z-index:41;font:var(--t-input)}' +
-	'#gaze-rec .say{position:absolute;left:50%;top:22%;transform:translateX(-50%);max-width:48ch;text-align:center}#gaze-rec .say b{display:block;font-size:20px;margin-bottom:6px}' +
-	'#gaze-rec .say.low{top:auto;bottom:30%}#gaze-rec .say.top{top:6px;font-size:14px}#gaze-rec .say.top b{display:inline;font-size:14px;margin:0 8px 0 0}' +
-	'#gaze-rec .dot{position:absolute;width:22px;height:22px;margin:-11px 0 0 -11px;border-radius:50%;background:var(--accent);transition:left .35s cubic-bezier(.4,0,.2,1),top .35s cubic-bezier(.4,0,.2,1)}' +
-	'#gaze-rec .dot::after{content:"";position:absolute;inset:var(--s-2);border-radius:50%;background:var(--canvas)}#gaze-rec .dot.cue{box-shadow:0 0 0 14px color-mix(in srgb,var(--accent) 35%,transparent)}' +
-	'#gaze-rec .bar{position:absolute;left:14px;bottom:12px;font-size:13px;opacity:.7}#gaze-rec .quit{position:absolute;right:14px;bottom:10px}' +
-	'#gaze-rec .text{position:absolute;left:50%;top:64px;transform:translateX(-50%);width:min(720px,calc(100% - 48px));font-size:17px;line-height:28px}#gaze-rec .text p{margin:0 0 14px}' +
-	'#gaze-rec .text span{cursor:pointer;border-radius:3px}#gaze-rec .text.ask span:hover{background:color-mix(in srgb,var(--accent) 25%,transparent)}' +
-	'#gaze-rec .prompt{position:absolute;left:50%;bottom:44px;transform:translateX(-50%);padding:6px 14px;border-radius:6px;background:var(--accent);color:var(--on-accent);font-weight:600}' +
-	'#gaze-rec .type{position:absolute;left:50%;top:93%;transform:translate(-50%,-50%);width:min(760px,calc(100% - 28px))}#gaze-rec .type input{width:100%;font:inherit;padding:10px 12px}' +
-	'#gaze-rec .done{position:absolute;inset:0;display:grid;place-items:center}#gaze-rec .done div{max-width:60ch;text-align:center}#gaze-rec code{display:block;margin:10px 0;padding:8px 10px;border:1px solid var(--rule);border-radius:6px;user-select:all}' +
-	'#set-rec{margin-top:10px}#set-rec label{display:flex;gap:8px;align-items:center;margin:6px 0}#rec-list{list-style:none;padding:0;margin:6px 0}#rec-list li{display:flex;justify-content:space-between;gap:10px;align-items:center;padding:2px 0}';
+	'#gaze-rec .say{position:absolute;left:50%;top:22%;transform:translateX(-50%);max-width:48ch;text-align:center}#gaze-rec .say b{display:block;font:var(--t-lead);margin-bottom:var(--s-2)}' +
+	'#gaze-rec .say.low{top:auto;bottom:30%}#gaze-rec .say.top{top:var(--s-2);font:var(--t-ui)}#gaze-rec .say.top b{display:inline;font:var(--t-strong);margin:0 var(--s-2) 0 0}' +
+	'#gaze-rec .dot{position:absolute;width:var(--h-sm);height:var(--h-sm);margin:calc(var(--h-sm) / -2) 0 0 calc(var(--h-sm) / -2);border-radius:50%;background:var(--accent);transition:left .35s cubic-bezier(.4,0,.2,1),top .35s cubic-bezier(.4,0,.2,1)}' +
+	'#gaze-rec .dot::after{content:"";position:absolute;inset:var(--s-2);border-radius:50%;background:var(--canvas)}#gaze-rec .dot.cue{box-shadow:0 0 0 var(--s-3) color-mix(in srgb,var(--accent) 35%,transparent)}' +
+	'#gaze-rec .bar{position:absolute;left:var(--s-4);bottom:var(--s-4);font:var(--t-ui);opacity:.7}#gaze-rec .quit{position:absolute;right:var(--s-4);bottom:var(--s-3)}' +
+	'#gaze-rec .text{position:absolute;left:50%;top:var(--s-16);transform:translateX(-50%);width:min(var(--measure-wide),calc(100% - var(--s-12)));font:var(--t-body)}#gaze-rec .text p{margin:0 0 var(--s-4)}' +
+	'#gaze-rec .text span{cursor:pointer;border-radius:var(--r-sm)}#gaze-rec .text.ask span:hover{background:color-mix(in srgb,var(--accent) 25%,transparent)}' +
+	'#gaze-rec .prompt{position:absolute;left:50%;bottom:var(--s-12);transform:translateX(-50%);padding:var(--s-2) var(--s-4);border-radius:var(--r-md);background:var(--accent);color:var(--on-accent);font-weight:600}' +
+	'#gaze-rec .type{position:absolute;left:50%;top:93%;transform:translate(-50%,-50%);width:min(var(--w-figure),calc(100% - var(--s-8)))}#gaze-rec .type input{width:100%;font:inherit;padding:var(--s-2) var(--s-3)}' +
+	'#gaze-rec .done{position:absolute;inset:0;display:grid;place-items:center}#gaze-rec .done div{max-width:60ch;text-align:center}#gaze-rec code{display:block;margin:var(--s-3) 0;padding:var(--s-2) var(--s-3);border:var(--l-hair) solid var(--rule);border-radius:var(--r-md);user-select:all}' +
+	'#set-rec{margin-top:var(--s-3)}#set-rec label{display:flex;gap:var(--s-2);align-items:center;margin:var(--s-2) 0}#rec-list{list-style:none;padding:0;margin:var(--s-2) 0}#rec-list li{display:flex;justify-content:space-between;gap:var(--s-3);align-items:center;padding:var(--s-0_5) 0}';
 const mb = n => (n / 1048576).toFixed(n < 10485760 ? 1 : 0) + ' MB';
 const gzip = async text => new Uint8Array(await new Response(new Blob([text]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer());
 

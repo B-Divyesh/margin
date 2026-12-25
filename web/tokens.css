@@ -53,6 +53,8 @@
 	--w-path-min:60px;
 	--w-col:64px;
 	--w-preview:192px;
+	--w-figure:760px;
+	--w-cue:320px;
 	--f-ui:"Margin Sans","IBM Plex Sans",system-ui,sans-serif;
 	--f-mono:"Margin Mono","JetBrains Mono","IBM Plex Mono",ui-monospace,monospace;
 	--f-read:"Margin Serif","Source Serif 4",Georgia,serif;
@@ -92,6 +94,8 @@
 	--lh-h4:24px;
 	--t-lead:600 20px/28px var(--f-ui);
 	--lh-lead:28px;
+	--t-figure:400 14px/20px var(--f-ui);
+	--lh-figure:20px;
 	--canvas:light-dark(#fdfdfb,#111113);
 	--chrome:light-dark(#f6f6f3,#171719);
 	--raised:light-dark(#ffffff,#202023);

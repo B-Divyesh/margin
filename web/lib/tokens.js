@@ -65,7 +65,9 @@ export const TOKENS = {
 		"path": 220,
 		"path-min": 60,
 		"col": 64,
-		"preview": 192
+		"preview": 192,
+		"figure": 760,
+		"cue": 320
 	},
 	"type": {
 		"cap": [
@@ -175,6 +177,12 @@ export const TOKENS = {
 			20,
 			28,
 			600
+		],
+		"figure": [
+			"ui",
+			14,
+			20,
+			400
 		]
 	},
 	"color": {

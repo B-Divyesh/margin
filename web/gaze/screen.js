@@ -14,7 +14,7 @@ const STYLE = `
 #calib .msg .small{font:var(--t-meta);color:var(--ink2)}
 #calib .top{position:absolute;top:14%;left:0;right:0;text-align:center;font:var(--t-input);padding:0 var(--s-6)}
 #calib .top button{margin-left:var(--s-3)}
-#calib .move{position:absolute;left:50%;top:50%;transform:translate(-50%,var(--s-8));text-align:center;width:300px}
+#calib .move{position:absolute;left:50%;top:50%;transform:translate(-50%,var(--s-8));text-align:center;width:var(--w-cue)}
 #calib .prompt{font:var(--t-h2);min-height:var(--s-8)}
 #calib .bars{display:grid;grid-template-columns:auto 1fr;gap:var(--s-1) var(--s-2);align-items:center;margin-top:var(--s-3);font:var(--t-meta);text-align:right;color:var(--ink2)}
 #calib .bar{height:var(--s-1);border-radius:var(--s-0_5);background:var(--hover);overflow:hidden}

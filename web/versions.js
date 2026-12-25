@@ -21,6 +21,7 @@
  */
 import { TOKEN, diff } from '/lib/diff.js';
 import { stamp } from '/lib/mark.js';
+import { TOKENS } from '/lib/tokens.js';
 
 /** The card stands in the document, so its style goes into the document (DocView, extraStyle). */
 export const VERSION_STYLE = `
@@ -76,7 +77,7 @@ function paint(list, kept, cls) {
 	return count;
 }
 
-const GAP = 24, EDGE = 4;            // px: from the passage to a menu beside it; from a menu to the edge of the window
+const GAP = TOKENS.space['6'], EDGE = TOKENS.space['1'];      // px: from the passage to a menu beside it; from a menu to the edge of the window
 
 export function initVersions(app) {
 	const view = () => app.view;

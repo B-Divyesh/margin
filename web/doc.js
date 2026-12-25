@@ -66,7 +66,8 @@ const FIXED = [
 	`--mg-ui:${TOKENS.font.ui}`, `--mg-mono:${TOKENS.font.mono}`,
 	...Object.entries(TOKENS.space).map(([k, v]) => `--mg-s${k}:${v}px`),
 	...Object.entries(TOKENS.size).map(([k, v]) => `--mg-h-${k}:${v}px`),
-	...['cap', 'meta', 'ui', 'strong', 'key'].map(k => { const [face, size, lh, w] = TOKENS.type[k]; return `--mg-t-${k}:${w} ${size}px/${lh}px var(--mg-${face === 'mono' ? 'mono' : 'ui'})`; }),
+	...['cap', 'meta', 'ui', 'strong', 'key', 'figure'].map(k => { const [face, size, lh, w] = TOKENS.type[k]; return `--mg-t-${k}:${w} ${size}px/${lh}px var(--mg-${face === 'mono' ? 'mono' : 'ui'})`; }),
+	`--mg-w-figure:${TOKENS.width.figure}px`,
 	`--mg-r4:${TOKENS.radius.sm}px`, `--mg-r6:${TOKENS.radius.md}px`, `--mg-r8:${TOKENS.radius.lg}px`,
 	`--mg-line:${TOKENS.line.rule}px`, `--mg-focus:${TOKENS.line.focus}px`, `--mg-hang:${TOKENS.space['4'] + TOKENS.line.rule}px`,
 ].join(';');

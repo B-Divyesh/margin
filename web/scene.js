@@ -9,15 +9,15 @@ import { normalizeScene, stateAt, stepSeconds, bounds, connect, cellSize } from 
 
 export const SCENE_STYLE = `
 .mg-scene{padding:var(--mg-s3) var(--mg-s8) var(--mg-s2) var(--mg-s4)}
-.mg-scene svg{display:block;width:100%;height:auto;max-width:760px;color:var(--mg-ink);font-family:inherit}
+.mg-scene svg{display:block;width:100%;height:auto;max-width:var(--mg-w-figure);color:var(--mg-ink);font-family:inherit}
 .mg-scene .it{transition:opacity .45s ease,transform .6s cubic-bezier(.4,0,.2,1)}
 .mg-scene .it[data-on="0"]{opacity:0}
 .mg-scene .shape{fill:none;stroke:currentColor;stroke-width:1.5;transition:stroke .3s,stroke-width .3s,fill .3s}
 .mg-scene .it[data-hi="1"] .shape{stroke:var(--mg-accent);stroke-width:3;fill:color-mix(in srgb,var(--mg-accent) 14%,transparent)}
 .mg-scene .it[data-hi="1"] line.shape{fill:none}
-.mg-scene text{fill:currentColor;font:var(--mg-t-ui);font-size:14px}
+.mg-scene text{fill:currentColor;font:var(--mg-t-figure)}
 .mg-scene .it[data-hi="1"] text{font-weight:600}
-.mg-scene .lbl{font-size:12px;opacity:.8}
+.mg-scene .lbl{font:var(--mg-t-meta);opacity:.8}
 .mg-scene .cap{min-height:2.9em;margin:var(--mg-s2) 0 var(--mg-s1);font-size:1em;line-height:1.45}
 .mg-scene .ctl{display:flex;gap:var(--mg-s2);align-items:center;font:var(--mg-t-meta)}
 .mg-scene .ctl .n{margin-left:auto;opacity:.75;font-variant-numeric:tabular-nums}
