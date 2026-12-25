@@ -172,6 +172,11 @@ test('the server knows at once that a window closed, and stops when none has bee
 	assert.ok(lived >= 1700 && lived < 6000, `after the linger time, not before (${lived} ms)`);
 	console.log(`page gone seen after ${seen} ms; server stopped ${lived} ms after the window closed (linger 1.8 s)`);
 	assert.match(server.log(), /no page connected for \d+ s: stopping/);
+	// every line about the server's life carries its local time (README 1.3)
+	const T = '\\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d:\\d\\d\\.\\d{3} [+-]\\d{4}';
+	assert.match(server.log(), new RegExp(`^${T} margin listening on 127\\.0\\.0\\.1:\\d+ \\(pid \\d+, build [0-9a-f-]+\\)$`, 'm'));
+	const stopping = server.log().search(new RegExp(`^${T} margin: no page connected for \\d+ s: stopping$`, 'm')), stopped = server.log().search(new RegExp(`^${T} margin: stopped$`, 'm'));
+	assert.ok(stopping >= 0 && stopped > stopping, 'stopping, then stopped, each with its time');
 	assert.equal(fs.existsSync(path.join(server.dir, 'state/server.json')), false, 'the record is gone, so the next `margin FILE` starts a server');
 	// what Claude wrote is on disk: a new server shows it again
 	const again = await serverWith('linger', { server: { lingerMinutes: 0 } });
@@ -345,11 +350,19 @@ test('windows of other programs are listed, and the one the reader chooses is ph
 		assert.equal(await pictures(), 0);
 		assert.equal(grim.calls().length, calls);
 		// what a page could send besides: Margin's own window, a window that is gone, something that is not an identifier
-		await r.ev(() => { window.__screenErrors = []; window.__margin.extensions.push({ onEvent: ev => { if (ev.type === 'screen_error') window.__screenErrors.push(ev.error); } }); });
+		await r.ev(() => {
+			window.__screenErrors = []; window.__ended = [];
+			window.__margin.extensions.push({ onEvent: ev => { if (ev.type === 'screen_error') window.__screenErrors.push(ev.error); } });
+			window.__margin.es.addEventListener('message', m => { const ev = JSON.parse(m.data); if (ev.kind === 'claude' && ev.type === 'turn_end') window.__ended.push(ev.turn); });
+		});
+		let asked = 0;
 		const ask = async screen => {
-			const n = server.mockLog().filter(l => l.turn).length;
-			assert.equal((await post(server, `/api/doc/${id}/ask`, { question: 'what does that window show', screen })).status, 200);
+			const n = server.mockLog().filter(l => l.turn).length, turn = `tscreen${++asked}`;
+			assert.equal((await post(server, `/api/doc/${id}/ask`, { question: 'what does that window show', screen, turn })).status, 200);
 			assert.ok(await until(() => server.mockLog().filter(l => l.turn).length > n, 10e3) >= 0, 'the question reached Claude');
+			// A question sent while an answer is written goes into that answer (steering, README 7.6.5) and starts no
+			// turn of its own: each of these waits for its answer to end, so the next one is a question of its own.
+			assert.ok(await until(() => r.ev(t => window.__ended.includes(t), turn), 10e3) >= 0, 'the answer ended');
 			return pictures();
 		};
 		assert.equal(await ask('1800000c'), 0, 'Margin does not photograph itself');
@@ -476,4 +489,20 @@ test('a page learns where its own window is on the screen, and how large the scr
 	// no compositor answers: 404, not an invented place
 	const plain = await serverWith('noplace', {});
 	try { assert.equal((await plain.api('/api/sys/window?title=Margin')).status, 404); } finally { await plain.stop(); }
+});
+
+test('a panic in the server: its time, thread, place and message are in the log, then the process aborts', () => {
+	const d = fs.mkdtempSync(path.join(os.tmpdir(), 'margin-panic-'));
+	try {
+		const env = { ...process.env, MARGIN_DATA_DIR: path.join(d, 'data'), MARGIN_STATE_DIR: path.join(d, 'state'), MARGIN_CACHE_DIR: path.join(d, 'cache'), MARGIN_CONFIG_DIR: path.join(d, 'config'),
+			MARGIN_PORT: '0', MARGIN_TOKEN: 'paniclogtest', MARGIN_CLAUDE_CMD: 'false', MARGIN_TEST_PANIC: '1', RUST_BACKTRACE: '0' };
+		const r = spawnSync(BIN, ['serve'], { env, encoding: 'utf8', timeout: 10e3 });
+		const T = '\\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d:\\d\\d\\.\\d{3}';
+		assert.equal(r.signal, 'SIGABRT', `the release build aborts on a panic (status ${r.status}, signal ${r.signal})`);
+		assert.match(r.stdout, new RegExp(`^${T} [+-]\\d{4} margin listening on 127\\.0\\.0\\.1:\\d+ `, 'm'));
+		const lines = r.stderr.trim().split('\n');
+		assert.match(lines.at(-2), new RegExp(`^${T} [+-]\\d{4} margin: panic in thread 'test-panic' at src/server\\.rs:\\d+:\\d+: MARGIN_TEST_PANIC is set$`));
+		assert.match(lines.at(-1), new RegExp(`^${T} UTC margin: fatal signal 6 \\(SIGABRT\\): the process ends$`));
+		console.log('the log of a panic:\n' + lines.slice(-2).join('\n'));
+	} finally { fs.rmSync(d, { recursive: true, force: true }); }
 });

@@ -624,10 +624,10 @@ pub fn state_file() -> PathBuf {
     dirs().state.join("server.json")
 }
 
-/// SIGINT and SIGTERM write one byte to this pipe; a thread reads it and shuts down cleanly.
+/// SIGINT and SIGTERM write their number, one byte, to this pipe; a thread reads it and shuts down cleanly.
 static mut SIGNAL_PIPE: i32 = -1;
-extern "C" fn on_signal(_: i32) {
-    unsafe { let fd = SIGNAL_PIPE; if fd >= 0 { libc::write(fd, b"x".as_ptr().cast(), 1); } }
+extern "C" fn on_signal(sig: i32) {
+    unsafe { let fd = SIGNAL_PIPE; if fd >= 0 { let b = [sig as u8]; libc::write(fd, b.as_ptr().cast(), 1); } }
 }
 
 /// shutdown() - close the Claude sessions and the terminals, remove the launcher's record, exit.
@@ -640,12 +640,14 @@ fn shutdown(ctx: &Ctx, record: &Path) -> ! {
     ctx.work.shutdown();
     crate::connections::shutdown();
     if read_json(record).is_some_and(|v| v["pid"] == std::process::id()) { let _ = fs::remove_file(record); }
+    crate::crash::say(format_args!("margin: stopped"));
     std::process::exit(0);
 }
 
 /// run() - bind, record {port, token, pid} for the launcher, and serve until a signal arrives
 /// or no page has been connected for a while.
 pub fn run(port: u16) -> Result<(), String> {
+    crate::crash::install();
     let listener = TcpListener::bind(("127.0.0.1", port)).or_else(|e| if port != 0 && std::env::var_os("MARGIN_PORT").is_none() { TcpListener::bind(("127.0.0.1", 0)) } else { Err(e) })
         .map_err(|e| format!("cannot listen on 127.0.0.1:{port}: {e}"))?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
@@ -662,8 +664,8 @@ pub fn run(port: u16) -> Result<(), String> {
     unsafe {
         if libc::pipe(fds.as_mut_ptr()) == 0 {
             SIGNAL_PIPE = fds[1];
-            libc::signal(libc::SIGINT, on_signal as usize);
-            libc::signal(libc::SIGTERM, on_signal as usize);
+            libc::signal(libc::SIGINT, on_signal as extern "C" fn(i32) as libc::sighandler_t);
+            libc::signal(libc::SIGTERM, on_signal as extern "C" fn(i32) as libc::sighandler_t);
             libc::signal(libc::SIGPIPE, libc::SIG_IGN);
         }
     }
@@ -671,6 +673,8 @@ pub fn run(port: u16) -> Result<(), String> {
     std::thread::spawn(move || {
         let mut b = [0u8; 1];
         loop { if unsafe { libc::read(fds[0], b.as_mut_ptr().cast(), 1) } == 1 { break; } }
+        let name = match b[0] as i32 { libc::SIGINT => "SIGINT", libc::SIGTERM => "SIGTERM", _ => "a signal" };
+        crate::crash::say(format_args!("margin: {name}: stopping"));
         shutdown(&ctx2, &record2);
     });
     // The window is the application: when no page has been connected for "server.lingerMinutes"
@@ -682,8 +686,7 @@ pub fn run(port: u16) -> Result<(), String> {
         let idle = { let p = ctx4.pages.lock().unwrap(); if !p.open.is_empty() { continue; } p.idle_from.elapsed().as_secs_f64() };
         let linger = config()["server"]["lingerMinutes"].as_f64().unwrap_or(10.0) * 60.0;
         if linger > 0.0 && idle >= linger && !ctx4.work.busy() {
-            println!("no page connected for {idle:.0} s: stopping");
-            let _ = std::io::stdout().flush();
+            crate::crash::say(format_args!("margin: no page connected for {idle:.0} s: stopping"));
             shutdown(&ctx4, &record);
         }
     });
@@ -694,9 +697,13 @@ pub fn run(port: u16) -> Result<(), String> {
         let idle = config()["claude"]["idleMinutes"].as_f64().unwrap_or(10.0).max(0.2) * 60_000.0;
         for map in [&ctx3.sessions, &ctx3.connectors] { for s in map.lock().unwrap().values() { if s.running() && !s.busy() && s.idle_ms() as f64 > idle { s.close(); } } }
     });
-    println!("margin listening on 127.0.0.1:{port}");
+    crate::crash::say(format_args!("margin listening on 127.0.0.1:{port} (pid {}, build {})", std::process::id(), crate::util::build()));
     if std::env::var_os("MARGIN_PRINT_URL").is_some() { println!("http://127.0.0.1:{port}/?t={token}"); }
     let _ = std::io::stdout().flush();
+    // MARGIN_TEST_PANIC=1: a thread panics once the server listens (test/e2e/shell.test.js reads the log it leaves).
+    if std::env::var_os("MARGIN_TEST_PANIC").is_some() {
+        let _ = std::thread::Builder::new().name("test-panic".into()).spawn(|| { std::thread::sleep(Duration::from_millis(100)); panic!("MARGIN_TEST_PANIC is set"); });
+    }
     crate::http::serve(listener, move |req| handle(&ctx, req));
     Ok(())
 }

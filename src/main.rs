@@ -13,6 +13,7 @@ mod claude;
 mod coach;
 mod connect;
 mod connections;
+mod crash;
 mod gazerec;
 mod http;
 mod ops;
