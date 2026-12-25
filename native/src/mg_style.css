@@ -66,3 +66,7 @@ li>.mg-note,dd>.mg-note{margin:var(--mg-s2) 0 var(--mg-s2)}
 @keyframes mg-blink{50%{opacity:0}}
 @keyframes mg-flash{0%{box-shadow:0 0 0 calc(var(--mg-line) + 1px) var(--mg-accent)}100%{box-shadow:0 0 0 calc(var(--mg-line) + 1px) transparent}}
 @media (prefers-reduced-motion:reduce){.mg-live::after,.mg-flash{animation:none}#mg-focus{transition:none}}
+/* margin-native only (NATIVE in mg-style.mjs) */
+.mg-gloss{text-decoration:underline dotted var(--mg-accent);text-decoration-thickness:var(--mg-line);text-underline-offset:3px}
+.mg-gloss.mg-off{text-decoration:none}
+.mg-run code{white-space:pre-wrap;overflow-wrap:anywhere;overflow:visible;text-overflow:clip}

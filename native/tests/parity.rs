@@ -80,6 +80,59 @@ fn edits_are_placed_and_sanitised() {
     assert!(err.contains("edits placed 7 of 7"), "{err}");
 }
 
+/// render() - paint sample.html with @edits by the engine alone, 800 x 2400 CSS px at scale 1.
+/// @tmp: where the edits file and the picture go
+/// @name: a name for both
+/// @edits: the edits, a JSON array
+///
+/// Return: the pixels (RGBA, 800 x 2400) and the document's height in CSS px.
+fn render(tmp: &Scratch, name: &str, edits: &serde_json::Value) -> (Vec<u8>, f32) {
+    let file = tmp.0.join(format!("{name}.json"));
+    let png_path = tmp.0.join(format!("{name}.png"));
+    std::fs::write(&file, edits.to_string()).unwrap();
+    let out = run(&["png", "../test/fixtures/sample.html", png_path.to_str().unwrap(), "--w", "800", "--h", "2400", "--scale", "1", "--edits", file.to_str().unwrap()]);
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "{err}");
+    let height: f32 = err.split("height=").nth(1).and_then(|r| r.split_whitespace().next()).and_then(|v| v.parse().ok()).unwrap_or_else(|| panic!("no height in: {err}"));
+    let mut dec = png::Decoder::new(std::fs::File::open(&png_path).unwrap()).read_info().unwrap();
+    let mut buf = vec![0; dec.output_buffer_size()];
+    let info = dec.next_frame(&mut buf).unwrap();
+    assert_eq!((info.width, info.height, info.color_type), (800, 2400, png::ColorType::Rgba));
+    (buf, height)
+}
+
+/// The rules of mg_style.css that only margin-native has (NATIVE in tests/tools/mg-style.mjs),
+/// checked in what the engine paints: a gloss is underlined in Claude's colour, and a run shows
+/// all of its text, wrapped, the output on a line of its own.
+#[test]
+fn edits_are_drawn_by_the_engine() {
+    let tmp = Scratch::new("drawn");
+    let tokens: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(here().join("../design/tokens.json")).unwrap()).unwrap();
+    let hex = tokens["color"]["light"]["accent"].as_str().unwrap();
+    let accent: Vec<u8> = (0..3).map(|i| u8::from_str_radix(&hex[1 + 2 * i..3 + 2 * i], 16).unwrap()).collect();
+    let run_edit = |content: &str| serde_json::json!({"id":"r1","t":1766570640000u64,"turn":3,"tag":"run","anchor":{"block":"bxj3uer","section":"1. Neuron"},"attrs":{},"content":content});
+    let gloss = serde_json::json!({"id":"g1","t":1766570460000u64,"turn":1,"tag":"gloss","anchor":{"block":"bemibfq","section":"2. Activation"},"attrs":{"phrase":"activation function"},"content":"a fixed non-linear function applied to each neuron's sum"});
+    let short = run_edit("$ ok");
+    let long = run_edit("$ python train.py --model small --epochs 40 --batch-size 128 --learning-rate 0.001 --warmup-steps 500 --seed 7 --out runs/small\nepoch 40: loss 0.231");
+
+    let (base, h_base) = render(&tmp, "base", &serde_json::json!([short]));
+    let (glossed, h_gloss) = render(&tmp, "gloss", &serde_json::json!([short, gloss]));
+    let (_, h_long) = render(&tmp, "long", &serde_json::json!([long]));
+
+    // 1. the gloss changes no layout; the pixels it changes are its underline: a few rows, dots of the accent
+    assert_eq!(h_base, h_gloss);
+    let changed: Vec<(usize, &[u8])> = base.chunks(4).zip(glossed.chunks(4)).enumerate().filter(|(_, (a, b))| a != b).map(|(i, (_, b))| (i / 800, b)).collect();
+    let rows: std::collections::BTreeSet<usize> = changed.iter().map(|(y, _)| *y).collect();
+    let dots = changed.iter().filter(|(_, p)| p[..3].iter().zip(&accent).all(|(c, a)| c.abs_diff(*a) <= 12)).count();
+    assert!(!rows.is_empty(), "the gloss is not marked at all (Blitz draws no border on an inline box)");
+    assert!(rows.len() <= 4 && rows.last().unwrap() - rows.first().unwrap() < 4, "the gloss changes more than an underline: rows {rows:?}");
+    assert!(dots >= 20, "the gloss underline is not in Claude's colour {hex}: {dots} of {} changed pixels are", changed.len());
+
+    // 2. a long run wraps and keeps its output line: at least two more code lines than a short one
+    // (a code line is 17 px x .96 x .86 x 1.6 = 22.5 CSS px on this page; 40 px is nearly two of them)
+    assert!(h_long - h_base >= 40.0, "a long run is cut to one line: the page grows by {} px only", h_long - h_base);
+}
+
 #[test]
 fn rewrite_versions_follow_pick_and_undone() {
     let out = run(&["edits", "../test/fixtures/sample.html", "--edits", "tests/edits/versions.edits.json"]);

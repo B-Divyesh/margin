@@ -212,7 +212,11 @@ Canvas and palette
     it. Claude's palette follows the painted ground, as ``measureTone()`` in web/doc.js.
 Gloss
     Blitz draws no border on an inline box; a gloss is underlined with
-    ``text-decoration`` instead of ``border-bottom``.
+    ``text-decoration`` instead of ``border-bottom`` (a native-only rule, 3.5).
+Run
+    The web reader shows a run's code on one line and unwraps it on ``.mg-cur`` or focus;
+    the native reader sets neither, so a native-only rule (3.5) always wraps it and keeps
+    the output on a line of its own.
 
 3.4 Start-up guess
 ~~~~~~~~~~~~~~~~~~
@@ -239,7 +243,9 @@ design/tokens.json through ``tokens.rs``; a unit test reads the JSON and fails w
 constant differs from it. Claude's edits inside the page are styled by ``mg_style.css``,
 which ``node native/tests/tools/mg-style.mjs`` writes from web/doc.js ``STYLE`` (the same
 rules and token values as the web reader, without the ``@font-face`` rules: the fonts are
-in the binary); ``--check`` fails when it is out of date.
+in the binary), followed by the native-only rules of ``NATIVE`` in that script (3.3: Gloss,
+Run); ``--check`` fails when it is out of date. The integration test
+``edits_are_drawn_by_the_engine`` checks the native-only rules in what the engine paints.
 
 Outline
     A drawer at the left of the window, as wide as its longest entry asks
@@ -706,7 +712,7 @@ renderer that can share the wgpu device) is the fallback toolkit.
 
 ::
 
-    cargo test --release                      # 33 unit tests, 8 integration tests
+    cargo test --release                      # 33 unit tests, 9 integration tests
     node native/tests/tools/mg-style.mjs --check   # mg_style.css is web/doc.js STYLE
 
     # block id parity: web ids from the web reader in a headless browser
