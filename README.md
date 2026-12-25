@@ -2731,15 +2731,15 @@ All numbers are from one laptop (Intel i7-8550U, 8 GB, Linux). `scripts/measure.
 
 ### 9.1 Size and start-up (program output)
 
-    binary size:        2440744 bytes
-    web UI embedded:    1213035 bytes of source; text gzip-compressed inside the binary, fonts as they are
-    process start:      2.12 ms (median of 20 runs of --version)
-    server listening:   2.67 ms after exec (median of 5)
-    server idle memory: 5688 kB resident, 4 threads
+    binary size:        2440872 bytes
+    web UI embedded:    1213458 bytes of source; text gzip-compressed inside the binary, fonts as they are
+    process start:      2.23 ms (median of 20 runs of --version)
+    server listening:   2.53 ms after exec (median of 5)
+    server idle memory: 5764 kB resident, 4 threads
 
 The time to listening varied between 2.4 and 8.8 ms over four runs of the script on an earlier
 day. The three bundled faces (section 8.1) add 235,624 bytes: the same build of the commit before
-them (85afe49) is 2,191,576 bytes, so the binary grew by 249,168 bytes, 11.4 %.
+them (85afe49) is 2,191,576 bytes, so the binary grew by 249,296 bytes, 11.4 %.
 
 The `margin FILE` command returns in 18 ms when it has to start the server first (median of
 10 runs, 13 to 36 ms) and in 6 ms when a server runs (4 to 19 ms): program output of
