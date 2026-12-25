@@ -190,8 +190,9 @@ SVG colours
     small probe document with the page's head, and rewrites the attributes before parsing.
     The original stays in ``data-mg-<attr>`` so a change of colour scheme resolves again.
     The probe also carries Margin's style sheet and the page's tone (``data-mg-tone``), so
-    ``var(--mg-accent)`` in Claude's drawings resolves to rgb(109, 40, 168) on a light
-    ground and rgb(201, 160, 247) on a dark one (test ``claude_accent_follows_the_tone``);
+    ``var(--mg-accent)`` in Claude's drawings resolves to rgb(115, 58, 185) on a light
+    ground and rgb(195, 165, 249) on a dark one, the accent of design/tokens.json (test
+    ``claude_accent_follows_the_tone``);
     before, it resolved to nothing and drew black. A drawing that arrives while Claude
     writes has its new values resolved before it is placed.
 Fonts
@@ -205,7 +206,7 @@ Fallback cache
     (research prototype: first layout 4.5 s -> 1.41 s).
 Outline
     ``position: sticky`` is laid out as relative in Blitz; the page's own contents column
-    scrolls away. Key ``g`` opens an outline drawn by gpui instead.
+    scrolls away. Key ``g`` opens an outline drawn by gpui instead (3.5).
 Canvas and palette
     The canvas is dark only when the system is dark and the page's ``color-scheme`` allows
     it. Claude's palette follows the painted ground, as ``measureTone()`` in web/doc.js.
@@ -228,6 +229,47 @@ Colour scheme
 Size
     The compositor picks the size. The window writes its size on every change to
     ``window.json``; the next start lays out at that size.
+
+3.5 The window's own elements
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The outline, the find bar, the ask bar, the versions, the status line and the passage
+marker are drawn by gpui. They take every length, type style and colour from
+design/tokens.json through ``tokens.rs``; a unit test reads the JSON and fails when a
+constant differs from it. Claude's edits inside the page are styled by ``mg_style.css``,
+which ``node native/tests/tools/mg-style.mjs`` writes from web/doc.js ``STYLE`` (the same
+rules and token values as the web reader, without the ``@font-face`` rules: the fonts are
+in the binary); ``--check`` fails when it is out of date.
+
+Outline
+    A drawer at the left of the window, as wide as its longest entry asks
+    (``fit_outline()`` measures every entry in the interface face), at least
+    ``width.side-min`` (280 px) and at most 40 % of the window; past that, entries wrap.
+    The number of a heading stands in a column as wide as the widest number of its level,
+    so the titles of a level line up and a wrapped title hangs under its first word; an
+    entry without a number hangs its second line by ``space.3``. Each level below the top
+    one is indented ``space.3``. Rows are ``size.md`` high in ``type.ui``; the selected
+    row has the ``press`` ground. The page beside the drawer is under a scrim of its own
+    ground at 98 % opacity: a page with a contents column of its own (the course document
+    at 1920 px) showed it beside a narrower panel, clipped words that read as part of the
+    outline. A click on the scrim closes the drawer and does not reach the page; the wheel
+    over it does not scroll the page. On opening, the list puts the heading of the part on
+    screen a third of the way down; ``j``/``k`` move the list as little as keeps the next
+    entry in view.
+
+::
+
+    +-- outline: fit to entries, 280 px .. 40 % ---+------------------------------------+
+    | OUTLINE                                      |                                    |
+    | <title> of the page                          |   page under a scrim of its own    |
+    | j k move . Enter goes there . Esc closes     |   ground, 98 % opaque: a click     |
+    |----------------------------------------------|   here closes the outline          |
+    | A heading without a number                   |                                    |
+    |   1.   First chapter                         |                                    |
+    |     1.1  First section                       |                                    |
+    |   10.  A chapter title longer than the       |                                    |
+    |        panel wraps under its first word      |                                    |
+    +----------------------------------------------+------------------------------------+
 
 4. Block ids
 ------------
@@ -443,7 +485,8 @@ v                      versions of the marked passage; Left / Right select, Ente
                        the selected one, Esc closes
 Space, PageDown        one window down; Shift+Space, b, PageUp one window up
 Up / Down, Home / End  a line; top and end
-g                      outline; j / k / Enter, or a click, to go to a heading
+g                      outline; j / k, Home / End, Enter, or a click, to go to a
+                       heading; Esc, g or a click beside it closes it
 Ctrl+F                 find; Enter next, Shift+Enter previous, Escape closes. The match is
                        selected (selection colour) and scrolled to; text that is hidden
                        (``display: none``, ``visibility: hidden``) is not searched
@@ -646,6 +689,14 @@ Other documents, window, one run each (program output)::
 - If the layout engine panics (a bug in margin-native or Blitz), the window shows "could
   not show this document" with the panic message instead of an empty page; the page is
   not recovered.
+- The window's own text has one weight. gpui's Linux text system draws a variable font at
+  its default instance (it sets no ``wght`` coordinate), and IBM Plex Sans is bundled as a
+  variable font, so ``type.strong`` and ``type.cap`` (600) draw at 400; the outline tells
+  its levels apart by colour and indent. A static semibold face would fix it; under the
+  OFL's reserved name it would have to be renamed (Margin Sans, as design/fonts.py does).
+- Claude's boxes do not hang their rule into the left margin: web/doc.js sets
+  ``data-mg-hang`` from the page's measured margin (``measureHang()``), margin-native does
+  not, so the text of a note starts 18 px right of the author's text.
 
 Note: if gpui's image path stays the limit, Xilem/Masonry (also Parley and Vello, with a
 renderer that can share the wgpu device) is the fallback toolkit.
@@ -655,7 +706,8 @@ renderer that can share the wgpu device) is the fallback toolkit.
 
 ::
 
-    cargo test --release                      # 28 unit tests, 8 integration tests
+    cargo test --release                      # 33 unit tests, 8 integration tests
+    node native/tests/tools/mg-style.mjs --check   # mg_style.css is web/doc.js STYLE
 
     # block id parity: web ids from the web reader in a headless browser
     MARGIN_BIN=path/to/margin MARGIN_E2E_DISK=1 flock browser.lock \
@@ -674,14 +726,23 @@ renderer that can share the wgpu device) is the fallback toolkit.
     ok   b scrolls back up (to 0 px)
     ok   the wheel scrolls 300 px (to 300 px)
     ok   g opens the outline (11 headings)
-    ok   j j Enter in the outline goes to the third heading (scroll 961 px)
+    ok   the outline is 280 px wide: its longest entry asks 178 px, the limits are 280-768 px
+    ok   the page beside the outline is under the scrim: 0 of 1660032 pixels differ from it by more than 12 of 255 (largest difference 5)
+    ok   a click beside the outline closes it; the page stays (scroll 0 px, mark Some(0))
+    ok   j j Enter in the outline goes to the third heading (scroll 1018 px)
+    ok   opened at 60 % of the page, the outline selects heading 6 of 11 and shows it
+    ok   End selects the last heading and scrolls the list to it (11 of 11)
     ok   ctrl-f finds "layer" (query, count, index: layer 9 1)
-    ok   the match is highlighted on screen (selection-coloured pixels on its line: 3529; line at Some(1142.5) px, scroll 661 px)
+    ok   the match is highlighted on screen (selection-coloured pixels on its line: 3469; line at Some(1201.5) px, scroll 718 px)
     ok   enter then shift-enter comes back to the same match (index 1)
-    ok   h hides Claude's edits (accent pixels 5077 -> 0)
-    ok   h shows them again (accent pixels 5077)
+    ok   h hides Claude's edits (accent pixels 4718 -> 0)
+    ok   h shows them again (accent pixels 4718)
     ok   drag and ctrl-c copy the text: "This document describes the forward pass, the loss a"
     interaction: 0 failed
+
+The course document (88 headings, a contents column of its own at 1920 px), run at 1280 x
+720 and 1920 x 1080 in both schemes, passes the same checks with an outline 390 px wide
+(what its longest entry asks) and the largest difference under the scrim 6 of 255 (light) and 4 (dark).
 
 The find count is 9: 7 visible blocks and Claude's rewrite (2) hold "layer"; the
 original of the rewritten block holds one more and is ``display: none`` while the rewrite
@@ -706,14 +767,14 @@ Program output (light)::
 
     ok   the window opens the document in Margin (0 ms; )
     ok   / opens the ask bar
-    ok   Enter asks; the note streams in after the marked passage ba2623h (175 ms: committed e6f42affd30 note ba2623h)
+    ok   Enter asks; the note streams in after the marked passage ba2623h (346 ms: committed e34a6f20b50 note ba2623h)
     ok   the window shows one edit more (0 -> 1)
     ok   Margin stores the note (1 edits stored)
     ok   a slow answer streams into the page, piece by piece
-    ok   Esc stops it (47 ms; the bar says "stopped")
+    ok   Esc stops it (21 ms; the bar says "stopped")
     ok   two answers are over (2)
     ok   the part written before Stop is kept as a note
-    ok   x removes the newest edit at the mark (removed e7e12c7e991; 2 -> 1 shown)
+    ok   x removes the newest edit at the mark (removed e5240452ba4; 2 -> 1 shown)
     ok   Margin marks it removed
     ok   u brings it back, in its place
     ok   Margin has it again
@@ -722,17 +783,17 @@ Program output (light)::
     ok   Left Enter brings the author's text back (the rewrite is kept, undone)
     ok   Esc closes the versions
     ok   a drawing is added
-    ok   the drawing's arrow is in Claude's colour (7740 px of it on screen)
+    ok   the drawing's arrow is in Claude's colour (6546 px of it on screen)
     ok   Margin stores the drawing as written
     ok   a reply without tags becomes a note
-    ok   the server stops; the window starts another and opens the document again (1026 ms), 5 -> 5 edits shown
-    PSS of the window after asking: 84.7 MB (+ SwapPss 0.0 MB)
+    ok   the server stops; the window starts another and opens the document again (1041 ms), 5 -> 5 edits shown
+    PSS of the window after asking: 87.2 MB (+ SwapPss 0.0 MB)
     asking: 0 failed
 
-With ``--dark``, and on test/fixtures/dark.html, a dark page, the first 21 checks passed
-in a run before the last check was added (PSS 77.2 and 72.1 MB after asking). On the dark
-page the drawing's accent is the dark one: 7728 pixels of rgb(201, 160, 247) and none of
-rgb(109, 40, 168) in the shot (counted in the PNG with Pillow).
+With ``--dark`` on test/fixtures/dark.html, a dark page, all 22 checks pass (PSS 77.7 MB
+after asking). On the dark page the drawing's accent is the dark one: 6423 pixels of
+rgb(195, 165, 249) and none of rgb(115, 58, 185) in the shot (counted in the PNG with
+Pillow).
 
 The last check stops the server (SIGTERM). The window's event stream ends, the client
 looks again, finds no server, starts one, opens the document there and resynchronises its

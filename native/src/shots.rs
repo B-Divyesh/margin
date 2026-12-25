@@ -17,6 +17,7 @@ use crate::worker::Ev;
 use futures::channel::mpsc::UnboundedReceiver;
 use gpui::{AppContext, HeadlessAppContext, WindowHandle, px, size};
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -114,9 +115,38 @@ fn pct_or(v: &[f64], p: f64) -> f64 {
     pct(&mut v.to_vec(), p)
 }
 
-/// accent_pixels() - pixels of Claude's colour (light #6d28a8, dark #c9a0f7) in a capture.
+/// accent_pixels() - pixels of Claude's colour (design tokens color.light.accent and
+/// color.dark.accent) in a capture.
 fn accent_pixels(img: &image::RgbaImage) -> usize {
-    img.pixels().filter(|p| { let [r, g, b, _] = p.0; (r.abs_diff(0x6d) < 12 && g.abs_diff(0x28) < 12 && b.abs_diff(0xa8) < 12) || (r.abs_diff(0xc9) < 10 && g.abs_diff(0xa0) < 10 && b.abs_diff(0xf7) < 10) }).count()
+    let near = |[r, g, b, _]: [u8; 4], c: u32, d: u8| r.abs_diff((c >> 16) as u8) < d && g.abs_diff((c >> 8) as u8) < d && b.abs_diff(c as u8) < d;
+    img.pixels().filter(|p| near(p.0, crate::tokens::LIGHT.accent, 12) || near(p.0, crate::tokens::DARK.accent, 10)).count()
+}
+
+/// scrim_check() - how far the page shows through the scrim beside the outline: the pixels of
+/// a capture right of the panel (and its shadow), compared with their commonest colour.
+/// Return: (pixels compared, pixels that differ by more than 12 of 255 in a channel, the
+/// largest difference).
+fn scrim_check(img: &image::RgbaImage, panel_css: f32, scale: f32) -> (usize, usize, u8) {
+    let x0 = ((panel_css + 40.0) * scale) as u32;
+    let (x1, y0, y1) = (img.width().saturating_sub((16.0 * scale) as u32), (16.0 * scale) as u32, img.height().saturating_sub((16.0 * scale) as u32));
+    let mut count: HashMap<[u8; 3], usize> = HashMap::new();
+    for y in (y0..y1).step_by(2) {
+        for x in (x0..x1).step_by(2) {
+            let [r, g, b, _] = img.get_pixel(x, y).0;
+            *count.entry([r, g, b]).or_default() += 1;
+        }
+    }
+    let Some((&base, _)) = count.iter().max_by_key(|e| *e.1) else { return (0, 0, 0) };
+    let (mut n, mut off, mut most) = (0, 0, 0u8);
+    for (c, k) in &count {
+        let d = (0..3).map(|i| c[i].abs_diff(base[i])).max().unwrap_or(0);
+        n += k;
+        most = most.max(d);
+        if d > 12 {
+            off += k;
+        }
+    }
+    (n, off, most)
 }
 
 fn check(ok: bool, what: &str, fails: &mut usize) {
@@ -161,13 +191,50 @@ fn interact(cx: &mut HeadlessAppContext, win: WindowHandle<Reader>, rx: &mut Unb
     let n_out: usize = read(cx, &|r| r.outline.len().to_string()).parse().unwrap_or(0);
     check(read(cx, &|r| r.outline_open.to_string()) == "true" && n_out > 0, &format!("g opens the outline ({n_out} headings)"), &mut fails);
     frame(cx, win);
-    save(&cx.capture_screenshot(win.into()).map_err(|e| e.to_string())?, &out.join(format!("{tag}-outline.png")))?;
+    frame(cx, win);
+    let shot = cx.capture_screenshot(win.into()).map_err(|e| e.to_string())?;
+    save(&shot, &out.join(format!("{tag}-outline.png")))?;
+    // the panel fits its entries: the longest on one line, between width.side-min and 40 %
+    // of the window
+    let (vw, _, scale) = win.read_with(cx, |r, _| r.view()).unwrap_or((0.0, 0.0, 2.0));
+    let (pw, want) = win.read_with(cx, |r, _| r.outline_fit.as_ref().map(|f| (f.width, f.want))).ok().flatten().unwrap_or((0.0, 0.0));
+    let cap = (vw * 0.4).max(crate::tokens::W_SIDE_MIN);
+    check(pw >= crate::tokens::W_SIDE_MIN && pw <= cap + 1.0 && (pw >= want || pw >= cap), &format!("the outline is {pw:.0} px wide: its longest entry asks {want:.0} px, the limits are {:.0}-{cap:.0} px", crate::tokens::W_SIDE_MIN), &mut fails);
+    // the page beside it is under a scrim: nothing there reads as content
+    let (n, off, most) = scrim_check(&shot, pw, scale);
+    check(n > 1000 && off == 0, &format!("the page beside the outline is under the scrim: {off} of {n} pixels differ from it by more than 12 of 255 (largest difference {most})"), &mut fails);
+    // a click on the scrim closes the outline and does nothing to the page
+    let y_before: f32 = read(cx, &|r| r.scroll.to_string()).parse().unwrap_or(-1.0);
+    let at = point(px(vw - 40.0), px(h / 2.0));
+    input(cx, win, PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position: at, click_count: 1, ..Default::default() }));
+    input(cx, win, PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position: at, click_count: 1, ..Default::default() }));
+    pump(cx, win, rx);
+    let y_after: f32 = read(cx, &|r| r.scroll.to_string()).parse().unwrap_or(-2.0);
+    let mark_after = read(cx, &|r| format!("{:?}", r.mark));
+    check(read(cx, &|r| r.outline_open.to_string()) == "false" && y_after == y_before && mark_after == "Some(0)", &format!("a click beside the outline closes it; the page stays (scroll {y_after:.0} px, mark {mark_after})"), &mut fails);
+    key(cx, win, rx, "g");
     key(cx, win, rx, "j");
     key(cx, win, rx, "j");
     key(cx, win, rx, "enter");
     for _ in 0..30 { frame(cx, win); pump(cx, win, rx); }
     let y4: f32 = read(cx, &|r| r.scroll.to_string()).parse().unwrap_or(0.0);
     check(read(cx, &|r| r.outline_open.to_string()) == "false" && y4 > 0.0, &format!("j j Enter in the outline goes to the third heading (scroll {y4:.0} px)"), &mut fails);
+    // further down the page: the outline opens on the heading of the part on screen, in view
+    let total: f32 = read(cx, &|r| r.height.to_string()).parse().unwrap_or(0.0);
+    let _ = win.update(cx, |r, _, _| r.set_scroll(total * 0.6));
+    settle(cx, win, rx, h, true);
+    key(cx, win, rx, "g");
+    frame(cx, win);
+    frame(cx, win);
+    save(&cx.capture_screenshot(win.into()).map_err(|e| e.to_string())?, &out.join(format!("{tag}-outline-mid.png")))?;
+    let (sel, shown) = win.read_with(cx, |r, _| (r.outline_sel, r.outline_sel_in_view())).unwrap_or((0, false));
+    check(sel * 3 > n_out && shown, &format!("opened at 60 % of the page, the outline selects heading {} of {n_out} and shows it", sel + 1), &mut fails);
+    key(cx, win, rx, "end");
+    frame(cx, win);
+    frame(cx, win);
+    let (sel, shown) = win.read_with(cx, |r, _| (r.outline_sel, r.outline_sel_in_view())).unwrap_or((0, false));
+    check(sel + 1 == n_out && shown, &format!("End selects the last heading and scrolls the list to it ({} of {n_out})", sel + 1), &mut fails);
+    key(cx, win, rx, "escape");
     let _ = win.update(cx, |r, _, _| r.set_scroll(0.0));
     settle(cx, win, rx, h, true);
     // ctrl-f, type, enter

@@ -11,7 +11,8 @@
 //!     v                  the versions of the marked passage, before and after
 //!     Space, PageDown    one window down;  Shift+Space, b, PageUp  one window up
 //!     Up / Down          a line;  Home / End  top and end
-//!     g                  the outline; j / k / Enter or a click to go to a heading
+//!     g                  the outline; j / k, Home / End, Enter or a click to go to a
+//!                        heading; Esc, g or a click beside it closes it
 //!     Ctrl+F             find; Enter next, Shift+Enter previous, Escape close
 //!     Ctrl+C             copy the selected text (select with the mouse)
 //!     h                  hide Claude's edits, or show them again
@@ -19,42 +20,152 @@
 //!
 //! The page itself is never drawn here: strips arrive from the document thread (worker.rs)
 //! as images and are placed with paint_image(). Everything else is gpui: the mark is a quad,
-//! the outline, the find bar, the ask bar and the versions are elements.
+//! the outline, the find bar, the ask bar and the versions are elements, measured and
+//! coloured by the design tokens (tokens.rs).
 use crate::ask::{self, Op, Turn};
 use crate::client::{self, Net, Req};
 use crate::edits::Version;
 use crate::engine::{BlockBox, Heading, Opts, SCHEME_WAIT};
 use crate::source::Kind;
 use crate::tiles::{TILE_CSS, Tile};
+use crate::tokens as tok;
 use crate::worker::{self, Cmd, EditCmd, Ev};
 use futures::StreamExt;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender};
 use gpui::{
-    App, Bounds, ClipboardItem, Context, Corners, FocusHandle, HighlightStyle, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Render, ScrollDelta, ScrollEvent, SharedString, StrikethroughStyle, StyledText, UnderlineStyle, Window,
-    WindowAppearance, WindowBounds, WindowOptions, canvas, div, fill, point, prelude::*, px, rgb, rgba, size,
+    App, Bounds, BoxShadow, ClipboardItem, Context, Corners, FocusHandle, FontWeight, HighlightStyle, Hsla, IndentAdjustment, KeyDownEvent, LineFragment, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Render, ScrollDelta, ScrollEvent, ScrollHandle, SharedString,
+    StrikethroughStyle, StyledText, TextRun, UnderlineStyle, Window, WindowAppearance, WindowBounds, WindowOptions, canvas, div, fill, font, point, prelude::*, px, rgb, size,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Instant;
 
+/// Theme - the colours of the window's own elements: design/tokens.json (tokens.rs) for the
+/// interface, and the page's default ground where no strip is drawn.
 pub struct Theme {
+    /// the ground of a page without colours of its own (engine.rs paints the same)
     pub bg: Hsla,
-    pub ink: Hsla,
-    pub mute: Hsla,
-    pub mark: Hsla,
-    pub panel: Hsla,
+    pub chrome: Hsla,
+    pub raised: Hsla,
+    pub hover: Hsla,
+    pub press: Hsla,
     pub rule: Hsla,
+    pub ink: Hsla,
+    pub ink2: Hsla,
     pub accent: Hsla,
+    pub mark: Hsla,
+    pub shade1: Hsla,
+    pub shade2: Hsla,
 }
 
 pub fn theme(dark: bool) -> Theme {
-    // the page's own ground and the marker colours of web/lib/mark.js PALETTE
-    if dark {
-        Theme { bg: rgb(0x121212).into(), ink: rgb(0xe2e2e2).into(), mute: rgb(0xa3a3a3).into(), mark: rgb(0x9aa7b5).into(), panel: rgb(0x1b1b1b).into(), rule: rgb(0x3a3a3a).into(), accent: rgb(0xc9a0f7).into() }
-    } else {
-        Theme { bg: rgb(0xffffff).into(), ink: rgb(0x1b1b1b).into(), mute: rgb(0x5a5a5a).into(), mark: rgb(0x5f6b7a).into(), panel: rgb(0xf6f6f4).into(), rule: rgb(0xd4d4d4).into(), accent: rgb(0x6d28a8).into() }
+    let c = tok::colors(dark);
+    let h = |v: u32| -> Hsla { rgb(v).into() };
+    let black = |a: f32| -> Hsla { gpui::Rgba { r: 0.0, g: 0.0, b: 0.0, a }.into() };
+    Theme {
+        bg: h(if dark { 0x121212 } else { 0xffffff }),
+        chrome: h(c.chrome),
+        raised: h(c.raised),
+        hover: h(c.hover),
+        press: h(c.press),
+        rule: h(c.rule),
+        ink: h(c.ink),
+        ink2: h(c.ink2),
+        accent: h(c.accent),
+        mark: h(c.mark),
+        shade1: black(c.shade1),
+        shade2: black(c.shade2),
     }
+}
+
+/// raised() - the shadow of a panel above the page (tokens shadow.raised:
+/// 0 1px 2px shade-1, 0 8px 24px shade-2).
+fn raised(t: &Theme) -> Vec<BoxShadow> {
+    let s = |y: f32, blur: f32, color: Hsla| BoxShadow { color, offset: point(px(0.0), px(y)), blur_radius: px(blur), spread_radius: px(0.0), inset: false };
+    vec![s(1.0, 2.0, t.shade1), s(tok::S2, tok::S6, t.shade2)]
+}
+
+/// ty() - set @d in the type style @t of the interface face (tokens type).
+fn ty<E: Styled>(d: E, t: tok::Type) -> E {
+    d.font_family(tok::UI_FACE).text_size(px(t.size)).line_height(px(t.line)).font_weight(FontWeight(t.weight))
+}
+
+/// heading_number() - split a heading into its number and its title: "3.2 Second step"
+/// into ("3.2", "Second step"), "4. Results" into ("4.", "Results"), "A.1 Proofs" into
+/// ("A.1", "Proofs").
+///
+/// Return: None for a heading without a number ("Part I. Basics", "A tour").
+pub fn heading_number(text: &str) -> Option<(&str, &str)> {
+    let (num, rest) = text.trim().split_once(char::is_whitespace)?;
+    let rest = rest.trim_start();
+    if rest.is_empty() || num.len() > 12 {
+        return None;
+    }
+    // digits and dots, a digit first ("1.", "2.3.4"); or a capital letter and a dot, then
+    // digits and dots ("A.", "B.2")
+    let digits = |s: &str| s.chars().all(|c| c.is_ascii_digit() || c == '.') && !s.contains("..");
+    let ok = match num.as_bytes() {
+        [d, ..] if d.is_ascii_digit() => digits(num),
+        [l, b'.', ..] if l.is_ascii_uppercase() => digits(&num[2..]),
+        _ => false,
+    };
+    ok.then_some((num, rest))
+}
+
+/// OutlineFit - the outline panel measured for its entries: the width that shows the longest
+/// entry on one line, within limits, and the width of the number column of each level.
+pub struct OutlineFit {
+    /// the outline it was measured for (outline_sig())
+    sig: u64,
+    /// the window width it was fitted to
+    view_w: f32,
+    /// the width of the panel, logical px: at least width.side-min, at most 40 % of the window
+    pub width: f32,
+    /// the width the longest entry asks for, logical px
+    pub want: f32,
+    /// per heading: the width of its title on one line
+    title_w: Vec<f32>,
+    /// per level 1..=6: the widest number of that level (0 when none)
+    num_w: [f32; 7],
+    /// the lowest level in the outline: its entries are not indented
+    top: u8,
+}
+
+/// the hanging indent of an entry without a number that takes more than one line
+const HANG: f32 = tok::S3;
+/// from the panel's left edge to an entry's text: the row's margin and its padding
+const ENTRY_LEFT: f32 = tok::S2 + tok::S2;
+/// from an entry's text to the panel's right edge: padding, margin and the panel's rule
+const ENTRY_RIGHT: f32 = tok::S2 + tok::S2 + tok::L_HAIR;
+/// the indent of each level below the top one
+const STEP: f32 = tok::S3;
+/// the scrim over the page beside the outline: the page's own ground at this opacity. At 0.95
+/// the page's text still showed (5 L* units from the ground, read in the shots of both
+/// schemes); at 0.98 it is about 2, which does not read as text.
+pub const SCRIM: f32 = 0.98;
+
+fn outline_sig(o: &[Heading]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for x in o {
+        x.level.hash(&mut h);
+        x.text.hash(&mut h);
+    }
+    h.finish()
+}
+
+/// entry_type() - the type of an outline entry of @level: the top two levels strong.
+fn entry_type(level: u8) -> tok::Type {
+    if level <= 2 { tok::T_STRONG } else { tok::T_UI }
+}
+
+/// outline_width() - the panel width for entries that ask for @want px in a window @view_w
+/// wide: @want within [width.side-min, 40 % of the window], never wider than the window.
+pub fn outline_width(want: f32, view_w: f32) -> f32 {
+    let lo = tok::W_SIDE_MIN;
+    let hi = (view_w * 0.4).max(lo);
+    want.clamp(lo, hi).min(view_w).ceil()
 }
 
 #[derive(Default)]
@@ -113,7 +224,11 @@ pub struct Reader {
     /// the marked passage's id: the mark stays on it when the layout changes
     mark_id: Option<String>,
     pub outline_open: bool,
-    outline_sel: usize,
+    pub outline_sel: usize,
+    /// the outline panel's width and columns, measured when it opens (outline_fit())
+    pub outline_fit: Option<OutlineFit>,
+    /// the outline's list: keeps the selected entry in view
+    outline_scroll: ScrollHandle,
     pub edits_shown: bool,
     pub edits: (usize, usize),
     pub find: Option<Find>,
@@ -261,6 +376,8 @@ impl Reader {
             mark_id: None,
             outline_open: false,
             outline_sel: 0,
+            outline_fit: None,
+            outline_scroll: ScrollHandle::new(),
             edits_shown: true,
             edits: (0, 0),
             find: None,
@@ -743,6 +860,45 @@ impl Reader {
     // ---------------------------------------------------------------- the rest
 
     /// failed() - the document could not be shown.
+    /// outline_reveal() - scroll the outline's list to the selected entry. @d = 0 (the outline
+    /// opens): the entry a third of the way down the list, the entries before it above;
+    /// @d > 0 or < 0 (a step down or up): as little as shows the entry and the one after it in
+    /// the direction of the step. The list's first child is its heading, entry i is child i + 1.
+    fn outline_reveal(&self, d: i32) {
+        let (sel, n) = (self.outline_sel, self.outline.len());
+        if n == 0 {
+            return;
+        }
+        let s = &self.outline_scroll;
+        if d == 0 {
+            let before = (((self.view.1 - tok::H_BAR * 3.0) / tok::H_MD) / 3.0).max(1.0) as usize;
+            if sel < before {
+                // the top of the list, with its heading and padding
+                s.set_offset(point(px(0.0), px(0.0)));
+            } else {
+                s.scroll_to_top_of_item(sel - before + 1);
+            }
+        } else if d > 0 {
+            s.scroll_to_item((sel + 1).min(n - 1) + 1);
+        } else {
+            s.scroll_to_item(sel);
+        }
+    }
+
+    /// view() - the window's size in logical px and its scale factor.
+    pub fn view(&self) -> (f32, f32, f32) {
+        self.view
+    }
+
+    /// outline_sel_in_view() - whether the selected outline entry is within the list's
+    /// visible part (as of the last frame drawn).
+    pub fn outline_sel_in_view(&self) -> bool {
+        let s = &self.outline_scroll;
+        let Some(b) = s.bounds_for_item(self.outline_sel + 1) else { return false };
+        let (view, dy) = (s.bounds(), s.offset().y);
+        b.top() + dy >= view.top() - px(0.5) && b.bottom() + dy <= view.bottom() + px(0.5)
+    }
+
     pub fn failed(&self) -> bool {
         self.error.is_some()
     }
@@ -875,13 +1031,28 @@ impl Reader {
             return;
         }
         if self.outline_open {
+            let last = self.outline.len().saturating_sub(1);
             match k {
                 "escape" | "g" => self.outline_open = false,
-                "j" | "down" => self.outline_sel = (self.outline_sel + 1).min(self.outline.len().saturating_sub(1)),
-                "k" | "up" => self.outline_sel = self.outline_sel.saturating_sub(1),
+                "j" | "down" => {
+                    self.outline_sel = (self.outline_sel + 1).min(last);
+                    self.outline_reveal(1);
+                }
+                "k" | "up" => {
+                    self.outline_sel = self.outline_sel.saturating_sub(1);
+                    self.outline_reveal(-1);
+                }
+                "home" => {
+                    self.outline_sel = 0;
+                    self.outline_reveal(-1);
+                }
+                "end" => {
+                    self.outline_sel = last;
+                    self.outline_reveal(1);
+                }
                 "enter" => {
                     if let Some(h) = self.outline.get(self.outline_sel) {
-                        let y = h.y - 16.0;
+                        let y = h.y - tok::S4;
                         self.scroll_to(y);
                     }
                     self.outline_open = false;
@@ -926,8 +1097,9 @@ impl Reader {
             ("end", _, _) => self.scroll_to(self.max_scroll()),
             ("g", false, _) => {
                 self.outline_open = !self.outline_open;
-                // the heading of the part on screen
+                // the heading of the part on screen, in view in the list
                 self.outline_sel = self.outline.iter().rposition(|h| h.y <= self.scroll + 40.0).unwrap_or(0);
+                self.outline_reveal(0);
             }
             ("h", false, _) => {
                 self.edits_shown = !self.edits_shown;
@@ -997,60 +1169,190 @@ impl Reader {
         }
     }
 
-    fn outline_panel(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    /// fit_outline() - measure the outline's entries in the interface face and choose the
+    /// panel's width (outline_width()): the longest entry on one line where the window allows.
+    /// An entry without a number that is still too wide is cut into lines here, so that its
+    /// second and later lines can hang (HANG); a numbered one wraps in its title column.
+    fn fit_outline(&mut self, window: &mut Window) {
+        let sig = outline_sig(&self.outline);
+        let vw = self.view.0;
+        if self.outline_fit.as_ref().is_some_and(|f| f.sig == sig && f.view_w == vw) {
+            return;
+        }
+        let ts = window.text_system().clone();
+        let face = |t: tok::Type| gpui::Font { weight: FontWeight(t.weight), ..font(tok::UI_FACE) };
+        let measure = |s: &str, t: tok::Type| -> f32 {
+            if s.is_empty() {
+                return 0.0;
+            }
+            let run = TextRun { len: s.len(), font: face(t), color: gpui::black(), background_color: None, underline: None, strikethrough: None };
+            f32::from(ts.layout_line(s.to_string(), px(t.size), &[run], None).width)
+        };
+        let top = self.outline.iter().map(|h| h.level).min().unwrap_or(1);
+        let mut num_w = [0.0f32; 7];
+        for h in &self.outline {
+            if let Some((n, _)) = heading_number(&h.text) {
+                let l = h.level.min(6) as usize;
+                num_w[l] = num_w[l].max(measure(n, entry_type(h.level)).ceil());
+            }
+        }
+        let mut want: f32 = 0.0;
+        let mut title_w = Vec::with_capacity(self.outline.len());
+        for h in &self.outline {
+            let (num, title) = match heading_number(&h.text) {
+                Some((_, title)) => (num_w[h.level.min(6) as usize] + tok::S2, title),
+                None => (0.0, h.text.trim()),
+            };
+            let w = measure(title, entry_type(h.level));
+            title_w.push(w);
+            want = want.max(ENTRY_LEFT + STEP * h.level.saturating_sub(top) as f32 + num + w + ENTRY_RIGHT);
+        }
+        // a pixel for the text's own rounding, so that an entry that fits is not wrapped
+        let want = want.ceil() + 1.0;
+        self.outline_fit = Some(OutlineFit { sig, view_w: vw, width: outline_width(want, vw), want, title_w, num_w, top });
+    }
+
+    /// entry_lines() - the lines of outline entry @i when it has no number and does not fit
+    /// on one line in the panel; None when it fits or has a number.
+    fn entry_lines(&self, i: usize, cx: &App) -> Option<Vec<String>> {
+        let fit = self.outline_fit.as_ref()?;
+        let h = self.outline.get(i)?;
+        if heading_number(&h.text).is_some() {
+            return None;
+        }
+        let room = fit.width - ENTRY_LEFT - STEP * h.level.saturating_sub(fit.top) as f32 - ENTRY_RIGHT;
+        if fit.title_w.get(i).is_none_or(|&w| w <= room) {
+            return None;
+        }
+        let t = entry_type(h.level);
+        let text = h.text.trim();
+        let mut wrapper = cx.text_system().line_wrapper(gpui::Font { weight: FontWeight(t.weight), ..font(tok::UI_FACE) }, px(t.size));
+        let frag = [LineFragment::text(text)];
+        let mut lines = vec![];
+        let mut at = 0;
+        // every line is measured against the narrower room of a hanging line
+        for b in wrapper.wrap_line(&frag, px(room - HANG), IndentAdjustment::NoIndent) {
+            lines.push(text[at..b.ix].trim().to_string());
+            at = b.ix;
+        }
+        lines.push(text[at..].trim().to_string());
+        Some(lines)
+    }
+
+    /// outline_panel() - the outline as a drawer: the headings on the chrome colour, at the
+    /// left of the window, over a scrim of the page's own ground (@ground) that leaves the page
+    /// beside it too faint to read and closes the drawer when clicked.
+    fn outline_panel(&self, t: &Theme, ground: Hsla, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let sel = self.outline_sel;
+        let (width, top, num_w) = self.outline_fit.as_ref().map(|f| (f.width, f.top, f.num_w)).unwrap_or((tok::W_SIDE_MIN, 1, [0.0; 7]));
+        let hover = t.hover;
         let rows = self.outline.iter().enumerate().map(|(i, h)| {
             let y = h.y;
-            div()
+            let indent = STEP * h.level.saturating_sub(top) as f32;
+            let body = match heading_number(&h.text) {
+                // the number in a column as wide as the widest of its level: the titles of a
+                // level line up, and a title that wraps hangs under itself
+                Some((n, title)) => div()
+                    .flex()
+                    .items_start()
+                    .child(div().flex_none().w(px(num_w[h.level.min(6) as usize])).mr(px(tok::S2)).child(SharedString::from(n.to_string())))
+                    .child(div().flex_1().min_w_0().child(SharedString::from(title.to_string()))),
+                None => match self.entry_lines(i, cx) {
+                    Some(lines) => div().children(lines.into_iter().enumerate().map(|(j, l)| div().when(j > 0, |d| d.pl(px(HANG))).child(SharedString::from(l)))),
+                    None => div().child(SharedString::from(h.text.trim().to_string())),
+                },
+            };
+            ty(div(), entry_type(h.level))
                 .id(("h", i))
-                .px(px(14.0 + 14.0 * (h.level.saturating_sub(1)) as f32))
-                .py(px(3.0))
-                .text_size(px(if h.level <= 2 { 15.0 } else { 14.0 }))
-                .text_color(if h.level <= 2 { t.ink } else { t.mute })
-                .when(i == sel, |d| d.bg(t.rule))
-                .child(SharedString::from(h.text.clone()))
+                .mx(px(tok::S2))
+                .pl(px(tok::S2 + indent))
+                .pr(px(tok::S2))
+                .py(px(tok::S1))
+                .rounded(px(tok::R_SM))
+                .text_color(if h.level <= 2 || i == sel { t.ink } else { t.ink2 })
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .when(i == sel, |d| d.bg(t.press))
+                .child(body)
                 .on_click(cx.listener(move |r, _e, _w, cx| {
                     r.outline_open = false;
-                    r.scroll_to(y - 16.0);
+                    r.scroll_to(y - tok::S4);
                     cx.notify();
                 }))
         });
-        div()
+        let head = div()
+            .px(px(tok::S4))
+            .pb(px(tok::S2))
+            .mb(px(tok::S2))
+            .border_b_1()
+            .border_color(t.rule)
+            .child(ty(div(), tok::T_CAP).text_color(t.ink2).child("OUTLINE"))
+            .when(!self.title.is_empty(), |d| d.child(ty(div(), tok::T_STRONG).text_color(t.ink).child(SharedString::from(self.title.clone()))))
+            .child(ty(div(), tok::T_META).pt(px(tok::S1)).text_color(t.ink2).child("j k move · Enter goes there · Esc closes"));
+        let panel = div()
             .id("outline")
             .absolute()
             .left_0()
             .top_0()
             .h_full()
-            .w(px(380.0))
-            .bg(t.panel)
+            .w(px(width))
+            .bg(t.chrome)
             .border_r_1()
             .border_color(t.rule)
+            .shadow(raised(t))
+            .occlude()
             .overflow_y_scroll()
-            .py(px(12.0))
-            .font_family("IBM Plex Sans")
-            .child(div().px(px(14.0)).pb(px(8.0)).text_size(px(13.0)).text_color(t.mute).child(SharedString::from(format!("Outline · {}", self.title))))
-            .children(rows)
+            .track_scroll(&self.outline_scroll)
+            .pt(px(tok::S4))
+            .pb(px(tok::S4))
+            .child(head)
+            .children(rows);
+        let scrim = div()
+            .id("outline-scrim")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .bg(Hsla { a: SCRIM, ..ground })
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|r, _e, _w, cx| {
+                    r.outline_open = false;
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            );
+        div().absolute().top_0().left_0().size_full().child(scrim).child(panel)
     }
 
     fn find_bar(&self, f: &Find, t: &Theme) -> impl IntoElement {
         let n = if f.query.is_empty() { String::new() } else if f.count == 0 { "no match".into() } else { format!("{} of {}", f.index + 1, f.count) };
-        div()
+        ty(div(), tok::T_UI)
             .absolute()
-            .top(px(12.0))
-            .right(px(16.0))
+            .top(px(tok::S3))
+            .right(px(tok::S4))
             .flex()
-            .gap(px(10.0))
-            .px(px(12.0))
-            .py(px(6.0))
-            .bg(t.panel)
+            .items_center()
+            .gap(px(tok::S3))
+            .h(px(tok::H_BOX))
+            .min_w(px(tok::W_MENU))
+            .px(px(tok::S3))
+            .bg(t.raised)
             .border_1()
-            .border_color(t.rule)
-            .rounded(px(6.0))
-            .font_family("IBM Plex Sans")
-            .text_size(px(15.0))
+            .border_color(t.accent)
+            .rounded(px(tok::R_LG))
+            .shadow(raised(t))
             .text_color(t.ink)
-            .child(SharedString::from(format!("Find: {}▏", f.query)))
-            .child(div().text_color(t.mute).child(SharedString::from(n)))
+            .child(div().flex_none().text_color(t.ink2).child("Find"))
+            .child(ty(div(), tok::T_INPUT).flex_1().min_w_0().child(SharedString::from(format!("{}▏", f.query))))
+            .child(div().flex_none().text_color(t.ink2).child(SharedString::from(n)))
+    }
+
+    /// ask_bar_h() - the height of the ask bar as ask_bar() draws it, logical px.
+    fn ask_bar_h(&self) -> f32 {
+        let status = self.offline.is_some() || self.turn_line.is_some() || self.running();
+        tok::S3 + tok::T_META.line + if self.ask.is_some() { tok::S1 + tok::H_BOX } else { 0.0 } + if status { tok::S1 + tok::H_SM } else { 0.0 } + tok::L_HAIR
     }
 
     /// ask_bar() - the line at the foot of the window: what the question is about, what is
@@ -1076,47 +1378,78 @@ impl Reader {
             _ => None,
         };
         let running = self.running();
+        let column = ty(div(), tok::T_UI)
+            .flex()
+            .flex_col()
+            .gap(px(tok::S1))
+            .w_full()
+            .max_w(px(tok::W_ASK))
+            .text_color(t.ink)
+            .child(ty(div(), tok::T_META).px(px(tok::S2)).text_color(t.ink2).whitespace_nowrap().overflow_hidden().text_ellipsis().child(SharedString::from(about)))
+            .when(self.ask.is_some(), |d| {
+                d.child(
+                    ty(div(), tok::T_INPUT)
+                        .flex()
+                        .items_center()
+                        .h(px(tok::H_BOX))
+                        .px(px(tok::S3))
+                        .bg(t.raised)
+                        .border_1()
+                        .border_color(t.accent)
+                        .rounded(px(tok::R_LG))
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .when(placeholder, |d| d.text_color(t.ink2))
+                        .child(SharedString::from(line)),
+                )
+            })
+            .when(status.is_some() || running, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(tok::S3))
+                        .h(px(tok::H_SM))
+                        .px(px(tok::S2))
+                        .when_some(status, |d, s| d.child(div().min_w_0().text_color(t.ink2).whitespace_nowrap().overflow_hidden().text_ellipsis().child(SharedString::from(s))))
+                        .when(running, |d| {
+                            d.child(
+                                ty(div(), tok::T_STRONG)
+                                    .id("ask-stop")
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .h(px(tok::H_SM))
+                                    .px(px(tok::S2))
+                                    .border_1()
+                                    .border_color(t.accent)
+                                    .rounded(px(tok::R_SM))
+                                    .text_color(t.accent)
+                                    .cursor_pointer()
+                                    .child("Stop (Esc)")
+                                    .on_click(cx.listener(|r, _e, _w, cx| {
+                                        r.stop();
+                                        cx.notify();
+                                    })),
+                            )
+                        }),
+                )
+            });
         div()
             .id("askbar")
             .absolute()
             .left_0()
             .bottom_0()
             .w_full()
-            .px(px(18.0))
-            .py(px(8.0))
-            .bg(t.panel)
+            .flex()
+            .justify_center()
+            .px(px(tok::S3))
+            .py(px(tok::S3 / 2.0))
+            .bg(t.chrome)
             .border_t_1()
             .border_color(t.rule)
-            .font_family("IBM Plex Sans")
-            .text_color(t.ink)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(div().text_size(px(12.0)).text_color(t.mute).child(SharedString::from(about)))
-            .when(self.ask.is_some(), |d| d.child(div().py(px(4.0)).text_size(px(16.0)).when(placeholder, |d| d.text_color(t.mute)).child(SharedString::from(line))))
-            .child(
-                div()
-                    .flex()
-                    .gap(px(12.0))
-                    .items_center()
-                    .text_size(px(13.0))
-                    .when_some(status, |d, s| d.child(div().text_color(t.mute).child(SharedString::from(s))))
-                    .when(running, |d| {
-                        d.child(
-                            div()
-                                .id("ask-stop")
-                                .px(px(10.0))
-                                .py(px(2.0))
-                                .border_1()
-                                .border_color(t.accent)
-                                .rounded(px(4.0))
-                                .text_color(t.accent)
-                                .child("Stop (Esc)")
-                                .on_click(cx.listener(|r, _e, _w, cx| {
-                                    r.stop();
-                                    cx.notify();
-                                })),
-                        )
-                    }),
-            )
+            .child(column)
     }
 
     /// versions_panel() - the versions of a passage: the list, and the version selected beside
@@ -1133,47 +1466,54 @@ impl Reader {
         };
         let rows = v.list.iter().enumerate().map(|(i, x)| {
             div()
-                .px(px(10.0))
-                .py(px(2.0))
-                .text_size(px(14.0))
-                .when(i == v.sel, |d| d.bg(t.rule))
+                .flex()
+                .items_center()
+                .h(px(tok::H_MD))
+                .mx(px(tok::S2))
+                .px(px(tok::S2))
+                .rounded(px(tok::R_SM))
+                .when(i == v.sel, |d| d.bg(t.press))
                 .child(SharedString::from(format!("{} {}{}", if x.now { "●" } else { "○" }, label(x), if x.now { "  (shows now)" } else { "" })))
         });
         let b = v.sel;
         let a = if b > 0 { b - 1 } else { (b + 1).min(v.list.len() - 1) };
         let (before, after) = (&v.list[a], &v.list[b]);
         let (da, db) = crate::ask::diff(&before.text, &after.text);
-        let red: Hsla = rgba(0xd0342c40).into();
-        let green: Hsla = rgba(0x2a8a4a40).into();
-        let out_hl: Vec<(std::ops::Range<usize>, HighlightStyle)> = da.into_iter().filter(|w| !w.1).map(|w| (w.0, HighlightStyle { background_color: Some(red), strikethrough: Some(StrikethroughStyle { thickness: px(1.0), color: Some(t.ink) }), ..Default::default() })).collect();
-        let in_hl: Vec<(std::ops::Range<usize>, HighlightStyle)> = db.into_iter().filter(|w| !w.1).map(|w| (w.0, HighlightStyle { background_color: Some(green), underline: Some(UnderlineStyle { thickness: px(2.0), color: Some(rgb(0x2a8a4a).into()), wavy: false }), ..Default::default() })).collect();
+        let c = tok::colors(self.dark);
+        let (del, ins): (Hsla, Hsla) = (rgb(c.del).into(), rgb(c.ins).into());
+        let out_hl: Vec<(std::ops::Range<usize>, HighlightStyle)> = da.into_iter().filter(|w| !w.1).map(|w| (w.0, HighlightStyle { background_color: Some(del), strikethrough: Some(StrikethroughStyle { thickness: px(tok::L_HAIR), color: Some(t.ink) }), ..Default::default() })).collect();
+        let in_hl: Vec<(std::ops::Range<usize>, HighlightStyle)> = db.into_iter().filter(|w| !w.1).map(|w| (w.0, HighlightStyle { background_color: Some(ins), underline: Some(UnderlineStyle { thickness: px(tok::L_RULE), color: Some(t.ink), wavy: false }), ..Default::default() })).collect();
         let side = |title: String, text: &str, hl: Vec<(std::ops::Range<usize>, HighlightStyle)>| {
             div()
                 .flex_1()
                 .min_w_0()
-                .p(px(10.0))
-                .child(div().text_size(px(11.0)).text_color(t.accent).child(SharedString::from(title)))
-                .child(div().pt(px(4.0)).text_size(px(15.0)).font_family("Source Serif 4").child(StyledText::new(SharedString::from(text.to_string())).with_highlights(hl)))
+                .p(px(tok::S3))
+                .child(ty(div(), tok::T_CAP).text_color(t.ink2).child(SharedString::from(title)))
+                .child(div().pt(px(tok::S1)).font_family(tok::READ_FACE).text_size(px(tok::T_CAPTION.size)).line_height(px(tok::T_CAPTION.line)).child(StyledText::new(SharedString::from(text.to_string())).with_highlights(hl)))
         };
-        div()
+        // a sheet in the middle of the window, at most width.sheet wide
+        let side_gap = ((self.view.0 - tok::W_SHEET) / 2.0).max(tok::S6);
+        ty(div(), tok::T_UI)
             .id("versions")
             .absolute()
-            .top(px(40.0))
-            .left(px(60.0))
-            .right(px(60.0))
+            .top(px(tok::S8))
+            .left(px(side_gap))
+            .right(px(side_gap))
             .max_h(px(self.view.1 - 140.0))
             .overflow_y_scroll()
-            .bg(t.panel)
+            .pb(px(tok::S2))
+            .bg(t.raised)
             .border_1()
-            .border_color(t.accent)
-            .rounded(px(6.0))
-            .font_family("IBM Plex Sans")
+            .border_color(t.rule)
+            .rounded(px(tok::R_LG))
+            .shadow(raised(t))
             .text_color(t.ink)
-            .child(div().px(px(10.0)).py(px(6.0)).text_size(px(13.0)).text_color(t.mute).border_b_1().border_color(t.rule).child(SharedString::from(format!("Versions of this passage · {} · ←/→ select · Enter shows it · Esc closes", v.list.len()))))
+            .child(div().flex().items_center().h(px(tok::H_BAR)).px(px(tok::S4)).mb(px(tok::S2)).text_color(t.ink2).border_b_1().border_color(t.rule).child(SharedString::from(format!("Versions of this passage · {} · ←/→ select · Enter shows it · Esc closes", v.list.len()))))
             .children(rows)
             .child(
                 div()
                     .flex()
+                    .mt(px(tok::S2))
                     .border_t_1()
                     .border_color(t.rule)
                     .child(side(format!("{} {}", if a < b { "BEFORE" } else { "AFTER" }, label(before)), &before.text, out_hl))
@@ -1285,8 +1625,10 @@ impl Render for Reader {
         if self.hide_tiles {
             draw.clear();
         }
-        let mark = self.mark.and_then(|i| self.boxes.get(i)).map(|b| (b.x, b.y, b.h));
-        let mark_color = t.mark;
+        // the marker stands 12 px left of the passage, 30 px left of a list item (its bullet
+        // is there), as web/doc.js #placeMarker() puts it
+        let mark = self.mark.and_then(|i| self.boxes.get(i)).map(|b| (b.x - if b.tag == "li" { 30.0 } else { 12.0 }, b.y, b.h));
+        let mark_color = Hsla { a: 0.9, ..t.mark };
         let painted_any = !draw.is_empty();
         if painted_any && self.trace.first_paint.is_none() {
             self.trace.first_paint = self.trace.t0.map(|t0| t0.elapsed().as_secs_f64() * 1000.0);
@@ -1311,9 +1653,9 @@ impl Render for Reader {
                     }
                 }
                 if let Some((x, y, h)) = mark {
-                    // the marker of the passage in focus: a 2 px bar in the left gutter (web: #mg-focus)
-                    let r = Bounds::new(point(bounds.origin.x + px((x - 14.0).max(2.0)), bounds.origin.y + px(y - scroll)), size(px(3.0), px(h)));
-                    window.paint_quad(fill(r, mark_color));
+                    // the marker of the passage in focus: a line.rule bar in the left gutter (web: #mg-focus)
+                    let r = Bounds::new(point(bounds.origin.x + px(x.max(2.0)), bounds.origin.y + px(y - scroll)), size(px(tok::L_RULE), px(h)));
+                    window.paint_quad(fill(r, mark_color).corner_radii(px(1.0)));
                 }
             },
         )
@@ -1322,16 +1664,15 @@ impl Render for Reader {
         // a document that cannot be shown says so in the middle of the window
         let error = self.error.clone().map(|e| {
             div().absolute().top_0().left_0().size_full().flex().items_center().justify_center().child(
-                div()
-                    .max_w(px(640.0))
-                    .px(px(20.0))
-                    .py(px(14.0))
-                    .bg(t.panel)
+                ty(div(), tok::T_INPUT)
+                    .max_w(px(tok::W_PAGE))
+                    .px(px(tok::S6))
+                    .py(px(tok::S4))
+                    .bg(t.raised)
                     .border_1()
                     .border_color(t.rule)
-                    .rounded(px(6.0))
-                    .font_family("IBM Plex Sans")
-                    .text_size(px(16.0))
+                    .rounded(px(tok::R_LG))
+                    .shadow(raised(&t))
                     .text_color(t.ink)
                     .child(SharedString::from(e)),
             )
@@ -1344,7 +1685,23 @@ impl Render for Reader {
         };
         let bar = self.ask.is_some() || self.running() || (self.turn_line.is_some() && self.turns.values().any(|t| t.result.is_some() && t.t0.elapsed().as_secs() < 8));
         let ask_bar = bar.then(|| self.ask_bar(&t, cx));
+        let bar_h = if bar { self.ask_bar_h() } else { 0.0 };
         let versions = self.versions.as_ref().map(|v| self.versions_panel(v, &t));
+        // the outline: measured for its entries, over a scrim of the ground of the page on screen
+        let outline = self.outline_open.then(|| {
+            self.fit_outline(window);
+            let ground = self
+                .tiles
+                .values()
+                .filter(|tl| tl.y < scroll + vh && tl.y + tl.h > scroll && tl.fill >> 24 != 0)
+                .min_by(|a, b| a.y.total_cmp(&b.y))
+                .map(|tl| {
+                    let [r, g, b, _] = tl.fill.to_le_bytes();
+                    Hsla::from(gpui::Rgba { r: r as f32 / 255.0, g: g as f32 / 255.0, b: b as f32 / 255.0, a: 1.0 })
+                })
+                .unwrap_or(desk);
+            self.outline_panel(&t, ground, cx)
+        });
         div()
             .size_full()
             .bg(desk)
@@ -1356,25 +1713,27 @@ impl Render for Reader {
             .on_mouse_move(cx.listener(Self::moved))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::up))
             .child(page)
-            .when(self.outline_open, |d| d.child(self.outline_panel(&t, cx)))
+            .when_some(outline, |d, o| d.child(o))
             .when_some(self.find.as_ref(), |d, f| d.child(self.find_bar(f, &t)))
             .when_some(versions, |d, v| d.child(v))
             .when_some(ask_bar, |d, b| d.child(b))
             .when_some(error, |d, e| d.child(e))
             .when_some(status, |d, s| {
+                // the status line: a toast at the foot of the window, above the ask bar (web: #toast)
                 d.child(
-                    div()
-                        .absolute()
-                        .bottom(px(if bar { 96.0 } else { 10.0 }))
-                        .right(px(14.0))
-                        .px(px(10.0))
-                        .py(px(4.0))
-                        .rounded(px(4.0))
-                        .bg(rgba(0x00000099))
-                        .text_color(rgb(0xffffff))
-                        .font_family("IBM Plex Sans")
-                        .text_size(px(13.0))
-                        .child(SharedString::from(s)),
+                    div().absolute().left_0().bottom(px(bar_h + tok::S4)).w_full().flex().justify_center().child(
+                        ty(div(), tok::T_UI)
+                            .flex()
+                            .items_center()
+                            .min_h(px(tok::H_LG))
+                            .px(px(tok::S3))
+                            .py(px(tok::S1))
+                            .rounded(px(tok::R_LG))
+                            .bg(t.ink)
+                            .text_color(t.chrome)
+                            .shadow(raised(&t))
+                            .child(SharedString::from(s)),
+                    ),
                 )
             })
     }
@@ -1455,4 +1814,39 @@ pub fn run(args: crate::Args) -> Result<(), String> {
         std::process::exit(1);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heading_numbers_are_split_from_titles() {
+        assert_eq!(heading_number("3.2 Second step: the rule"), Some(("3.2", "Second step: the rule")));
+        assert_eq!(heading_number("4. Results"), Some(("4.", "Results")));
+        assert_eq!(heading_number("10.12  Two spaces"), Some(("10.12", "Two spaces")));
+        assert_eq!(heading_number("A.1 Proofs"), Some(("A.1", "Proofs")));
+        assert_eq!(heading_number("B. Glossary"), Some(("B.", "Glossary")));
+        // not numbers: words, a part, a year in a title, a number alone
+        assert_eq!(heading_number("Part I. Basics"), None);
+        assert_eq!(heading_number("A tour of the code"), None);
+        assert_eq!(heading_number("I/O and memory"), None);
+        assert_eq!(heading_number("1..2 ranges"), None);
+        assert_eq!(heading_number("7."), None);
+        assert_eq!(heading_number("A title without a number"), None);
+    }
+
+    #[test]
+    fn the_outline_fits_its_entries_within_limits() {
+        // what the entries ask, while it is within [280, 40 % of the window]
+        assert_eq!(outline_width(390.0, 1280.0), 390.0);
+        assert_eq!(outline_width(390.4, 1920.0), 391.0);
+        // never narrower than width.side-min
+        assert_eq!(outline_width(150.0, 1920.0), tok::W_SIDE_MIN);
+        // never wider than 40 % of the window, the longest entries wrap
+        assert_eq!(outline_width(700.0, 1280.0), 512.0);
+        // a narrow window: side-min wins over 40 %, the window wins over side-min
+        assert_eq!(outline_width(500.0, 600.0), tok::W_SIDE_MIN);
+        assert_eq!(outline_width(500.0, 200.0), 200.0);
+    }
 }

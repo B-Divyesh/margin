@@ -21,6 +21,7 @@ mod store;
 mod sys;
 mod svgfix;
 mod tiles;
+mod tokens;
 mod ui;
 mod worker;
 #[cfg(feature = "shots")]
