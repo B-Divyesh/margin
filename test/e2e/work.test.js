@@ -860,12 +860,14 @@ test('"Try this code" in a project: the code block in focus goes to a scratch fi
 });
 
 test('the flow card has one place at the top of the margin, can be put away as a tab and brought back; with no margin it is a tab over the document', async () => {
+	const arrived = () => W(() => Promise.all(document.getElementById('flow-card').getAnimations().map(a => a.finished)));
 	const id = await docId(), card = () => W(() => { const c = document.getElementById('flow-card'), q = c.getBoundingClientRect(); return { x: Math.round(q.x), y: Math.round(q.y), w: Math.round(q.width), h: Math.round(q.height), hidden: c.hidden, tab: c.classList.contains('tab'), over: c.classList.contains('over'), title: c.querySelector('.flow-title')?.textContent, steps: [...c.querySelectorAll('.flow-step')].filter(b => b.getClientRects().length).map(b => `${b.querySelector('.n').textContent} ${b.querySelector('.l').textContent}`) }; });
 	await W(id => localStorage.removeItem('margin.flow.' + id), id);
 	await r.doc(() => window.scrollTo(0, 0)); await r.settle();
 	await r.page.click('#side-toggle');                                  // close the pane: the document has the window
 	await r.page.waitForFunction(() => !window.__margin.sideOpen && !document.getElementById('flow-card').hidden && !document.getElementById('flow-card').classList.contains('tab'), { timeout: 3000 });
-	await sleep(300);
+	// The card was beside the narrower document while the pane was open, and slides to its new place (.35 s): measure where it stops.
+	await sleep(50); await arrived();
 	const blocks = await r.doc(() => [...document.querySelectorAll('p[data-mg], li[data-mg], h2[data-mg]')].map(e => { const q = e.getBoundingClientRect(); return { id: e.dataset.mg, left: q.left, right: q.right, bottom: q.bottom }; }).filter(b => b.bottom > 0));
 	const frame = await prect('#doc'), col = { left: frame.x + Math.min(...blocks.map(b => b.left)), right: frame.x + Math.max(...blocks.map(b => b.right)) };
 	let c = await card();
@@ -877,13 +879,14 @@ test('the flow card has one place at the top of the margin, can be put away as a
 	const p0 = [c.x, c.y];
 	for (const rel of [0.2, 0.8, 0.5]) {
 		await r.ev((rel, bid) => { const a = window.__margin; a.gaze = { x: 300, y: rel * document.getElementById('doc').clientHeight, t: Date.now(), sigma: 40, inDoc: true }; a.view.setFocus(bid, 'gaze'); a.extensions.find(e => e.workspace).onScroll(); }, rel, blocks[Math.floor(rel * (blocks.length - 1))].id);
-		await r.doc(y => window.scrollTo(0, y), rel * 300); await sleep(350);
+		await r.doc(y => window.scrollTo(0, y), rel * 300); await sleep(350); await arrived();
 		c = await card(); assert.deepEqual([c.x, c.y], p0, `eyes at ${rel * 100} % of the window: the card has not moved`);
 	}
 	await r.ev(() => { window.__margin.gaze = null; });
-	// the passage in focus picks the step, with the pane closed too
+	// the passage in focus picks the step, with the pane closed too: this one names shop/address.py first, step 1.
+	// (The passage the eyes were on above may have marked another step: wait for this one's.)
 	await clickBlock(await blockWith('The total is computed by'));
-	await r.page.waitForFunction(() => !!document.querySelector('#flow-card .flow-step.on'), { timeout: 4000 });
+	await r.page.waitForFunction(() => document.querySelector('#flow-card .flow-step.on')?.dataset.i === '0', { timeout: 4000 });
 	// put away: a small tab in the same corner that says where the reader is; the choice is kept for the document
 	await r.page.click('#flow-card .flow-x');
 	c = await card();
@@ -891,7 +894,7 @@ test('the flow card has one place at the top of the margin, can be put away as a
 	assert.ok(c.h <= 32 && (c.x >= col.right || c.x + c.w <= col.left), 'one line high, beside the text');
 	assert.equal(await stored(`flow.${id}`), '"tab"');
 	await shot('flow-tab-1500');
-	await r.page.click('#flow-card .flow-title');
+	await r.page.click('#flow-card .flow-title'); await arrived();
 	c = await card(); assert.deepEqual([c.tab, c.steps.length, [c.x, c.y]], [false, 2, p0], 'a click brings it back to its place');
 	await r.page.click('#focus-chip').catch(() => {});                 // the keyboard is not in a text box
 	await W(() => document.activeElement.blur());
