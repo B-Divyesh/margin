@@ -376,22 +376,32 @@ cut off; what gives way is decided by what fits.
 
 | Window width | Edits control | Kind chip and codebase chip |
 |--------------|---------------|-----------------------------|
-| 1100 px or more, and it fits | three positions in the bar (section 3) | shown; the codebase chip drops its branch, then the spacing tightens, before the three positions give way |
+| 1100 px or more, and it fits | three positions in the bar (section 3) | shown; the codebase chip drops its branch, then the spacing tightens, then the codebase chip is hidden, before the three positions give way |
 | narrower | one button that opens the same three positions below it | shown while they fit |
 | under 760 px | the button, with a shorter face | not shown |
 
 The forms are tried in this order by `fitBar()` (`web/app.js`); the first in which every
 control fits and the title keeps about fourteen characters is kept:
 
-    wide → wide sq0 → wide sq0 sq1 → sq0 → sq0 sq1 → sq0 sq1 sq2 → … sq3 → … sq4
+    wide → wide sq0 → wide sq0 sq1 → wide sq0 sq1 sqc → sq0 → sq0 sq1 → sq0 sq1 sq2 → … sq3 → … sq4
 
     sq0  the codebase chip shows its name and dot, not the branch (the name stops at 18ch, the
          whole chip at 34ch; its tooltip keeps everything)
     sq1  tighter spacing          sq2  "Eyes: paused" reads "Eyes"
+    sqc  the codebase chip is hidden (tried in the wide form only)
     sq3  the shortest Edits face, no chips          sq4  the title may shrink to nothing
 
 Measured (headless, `sample.html` inside a checkout, one edit, 1280 px): `wide sq0 sq1`, title
 166 px of 180 px; without sq1 the title would get 102 px, under its floor of 110 px.
+
+Program output (`test/e2e/connections.test.js`, "the codebase chip never costs the bar its
+wide form"; a 46-character repository name, a 47-character branch, a 69-character title):
+
+    1100 px  wide sq0 sq1 sqc   chip 0 px     title 117 px
+    1180 px  wide sq0 sq1 sqc   chip 0 px     title 197 px
+    1250 px  wide sq0 sq1       chip 144 px   title 115 px
+    1280 px  wide sq0 sq1       chip 144 px   title 145 px
+    1500 px  wide               chip 246 px   title 208 px
 
 The title is cut with "…" before any control is; its tooltip is the path. **Calibrate** is in
 the bar only while eye tracking is on. With no document open the bar holds **Margin** and
@@ -2521,8 +2531,8 @@ counts at those models' prices; a larger model may think longer, which was not m
   lists every candidate with its reasons, switches the root, lets Claude read a second
   codebase, and clones a linked repository that is not on the machine (7.11.2, 7.11.3).
   `git status` runs only in a checkout the reader stands behind (under `projectRoots`, cloned
-  by Margin, or chosen), and even there no program the repository's own config names runs;
-  any other checkout shows its branch only.
+  by Margin, or chosen), and even there with fsmonitor, hooks, filter drivers and lazy fetch
+  switched off; any other checkout shows its branch only.
 - The GitHub tab shows the repository's pull requests, issues, CI and README; the Connections
   tab switches MCP servers and claude.ai connectors per document. The choices are stored in the
   document's `connections.json`, whose format is fixed in 7.11.4.
@@ -2639,8 +2649,8 @@ Git is read from its files for the resolver and the branch: `.git` as a director
 `reftable/tables.list`, and only for a checkout the document's file links point at. The chip's
 `git status` runs only in a checkout `status_trust()` allows (7.11.2). Every git Margin runs
 gets `--no-optional-locks`, `-c core.fsmonitor=false`, `-c core.hooksPath=/dev/null`,
-`GIT_TERMINAL_PROMPT=0`, and none of `GIT_DIR`, `GIT_WORK_TREE`, `GIT_CONFIG_PARAMETERS` and the
-other variables that would point it elsewhere (section 8). Linked
+`GIT_TERMINAL_PROMPT=0`, `GIT_NO_LAZY_FETCH=1`, and none of `GIT_DIR`, `GIT_WORK_TREE`,
+`GIT_CONFIG_PARAMETERS` and the other variables that would point it elsewhere (section 8). Linked
 worktrees of an indexed repository are candidates even outside `projectRoots`.
 
 The checkouts under `projectRoots` (to `connections.scanDepth`, hidden directories and
@@ -2737,10 +2747,22 @@ untracked files, and the reasons. The status comes from `git status --porcelain=
 --ignore-submodules=all`, kept 3 s, asked again every 15 s while the window has focus and when
 it gets focus.
 
-git status runs programs that a repository's own `.git/config` names: `core.fsmonitor`, and
-the `clean` filter of a driver that `.gitattributes` assigns, for each file whose size or time
-changed. A repository from an archive or a download can name any program there. So the status
-is read only where `status_trust()` allows, and always with those programs off:
+git status runs programs that a repository's own `.git/config` names, in three ways:
+
+`core.fsmonitor`
+    a program asked which files changed, on every status.
+filter driver
+    the `clean` (or `process`) command of a driver that `.gitattributes` or
+    `.git/info/attributes` assigns, for each file whose size or time changed.
+lazy fetch
+    a repository that declares itself a partial clone (`extensions.partialClone`,
+    `remote.<name>.promisor`) and lacks an object status needs, such as the tree of `HEAD`,
+    starts `git fetch` from its promisor remote. The fetch runs `remote.<name>.uploadpack`
+    through the shell (a local path as the remote), `core.sshCommand` (ssh), or a credential
+    helper.
+
+A repository from an archive or a download can name any program there. So the status is read
+only where `status_trust()` allows, and always with all three off:
 
     GET /api/doc/:id/connections/status, workspace root R
       │
@@ -2749,18 +2771,26 @@ is read only where `status_trust()` allows, and always with those programs off:
       ├─ R chosen by the reader (the chip, the ├─▶ git config --list --null   (runs nothing)
       │  kind chip, or "Show its changes") ───┘      every filter.<name>: clean, smudge, process
       │                                              empty, required false (at most 64 drivers)
-      │                                          ─▶ git -c core.fsmonitor=false -c core.hooksPath=/dev/null
-      │                                               status --porcelain=v2 --branch --ignore-submodules=all
+      │                                          ─▶ GIT_NO_LAZY_FETCH=1 git -c core.fsmonitor=false
+      │                                               -c core.hooksPath=/dev/null status --porcelain=v2
+      │                                               --branch --ignore-submodules=all
       │                                               (the filters off through GIT_CONFIG_COUNT)
       └─ otherwise ─▶ no git: {ok: false, trusted: false, branch (from git's files), why}
 
+git honours `GIT_NO_LAZY_FETCH` from version 2.45. With an older git, `no_filters()` refuses a
+partial clone (either key above in `git config --list`): it gets no status, and its tooltip
+says why. With git 2.45 or later a partial clone keeps its status (Margin's own clones are
+partial); one that lacks an object status needs gets `ok: false` and the tooltip "git status
+failed here … (a partial clone that lacks an object is not fetched from)", never a fetch.
+
 A checkout that is not trusted shows its branch and no dot; the tooltip says "Changes are not
-shown: this folder is outside your project roots, and git status would run programs its own
-.git/config names. Add it to projectRoots, or choose it in the codebase list, to see them." In
-the popover its entry has **Show its changes**, which records the checkout in
-`<data>/connections/trusted.json` (`{root: {by, t}}`, at most 400) and reads the status at
-once. Choosing a root (**Root the workspace here**, the kind chip's project list) and a clone
-record it too.
+shown: this folder is outside your project roots, and git status can run programs a
+repository's own .git/config names. Add it to projectRoots, or choose it in the codebase list,
+to see them." In the popover its entry has **Show its changes** (tooltip: "Lets Margin run git
+status here, with its fsmonitor, hooks, filter drivers and fetching switched off. Kept for this
+folder."), which records the checkout in `<data>/connections/trusted.json` (`{root: {by, t}}`,
+at most 400) and reads the status at once. Choosing a root (**Root the workspace here**, the
+kind chip's project list) and a clone record it too.
 
 Note: with the filters off, a Git LFS file whose size or time changed is counted as changed.
 
@@ -2789,9 +2819,13 @@ the browser.
 
 Only a repository the document links (a remote candidate) can be cloned, into
 `<cloneDir>/<name>`, or `<cloneDir>/<owner>/<name>` when the name is taken by another
-repository. The destination must not exist; one clone per repository runs at a time. The
-request returns at once; the clone's thread waits for the GitHub token if gh is still being
-asked (7.11.6), then chooses the command, and its first event names it.
+repository. The request makes the destination with `create_dir()`, which fails when it
+exists (409 "exists already"), so the empty directory is Margin's own; one clone per
+repository runs at a time. git writes into a hidden staging directory beside it,
+`<parent>/.<name>.margin-clone-<10 hex digits>`, which is renamed onto the empty destination
+at the end. The request returns at once; the clone's thread waits for the GitHub token if gh
+is still being asked (7.11.6), then chooses the command, and its first event names it (with
+DEST shown as the destination).
 
     gh repo clone OWNER/NAME DEST -- --filter=blob:none --progress     gh installed and signed in
     git clone --filter=blob:none --progress https://HOST/OWNER/NAME.git DEST    otherwise
@@ -2804,11 +2838,14 @@ the chip and the popover show the phase and the percentage. At the end the clone
 document's root (`work.json`, the history, `connections.json` with `by: "clone"`) and enters
 the index of checkouts; a failure shows git's last line, with any token removed. The command
 runs in a process group of its own; after 20 minutes the whole group (gh and the git it
-started) is stopped. A clone that fails or is stopped leaves no directory: Margin made the
-destination (it refuses one that exists), so it removes it, and a retry is not refused with
-"exists already". When the server stops (`margin stop`, SIGTERM, SIGINT, the idle exit),
-`connections::shutdown()` kills the process group of every clone under way and removes its
-destination; a signal to Margin alone would not reach the group.
+started) is stopped. A clone that fails or is stopped removes its staging directory, and the
+destination only while it is still empty (`remove_dir()`), so a retry is not refused with
+"exists already". A destination that someone fills meanwhile (the reader running the shown
+command, say) is never written to or removed: `rename()` replaces only an empty directory, so
+the clone fails with "DEST was filled while Margin cloned, and is left as it is" and its
+staging directory goes. When the server stops (`margin stop`, SIGTERM, SIGINT, the idle exit),
+`connections::shutdown()` kills the process group of every clone under way and removes the
+same two; a signal to Margin alone would not reach the group.
 
 Program output of `node scripts/conntime.mjs --real-clone BurntSushi/ripgrep`: from **Clone**
 to the workspace rooted at the clone, 1.63 s; 6.8 MB on disk.
@@ -2976,17 +3013,29 @@ The latency of the real GitHub API was not measured.
   (7.11.1, header trust); a second repository reaches Claude's `--add-dir` only when the text
   cites it and the workspace is a project (7.11.2).
 - Opening a document runs no program of a repository it lies in or names. git status, which
-  would run `core.fsmonitor` and filter drivers from the repository's own `.git/config`, runs
-  only in a checkout under `projectRoots`, one Margin cloned or one the reader chose, and then
-  with `core.fsmonitor=false`, `core.hooksPath=/dev/null`, every filter driver emptied and
-  submodules not entered (7.11.2). Every git Margin runs drops `GIT_DIR`, `GIT_CONFIG_PARAMETERS`
-  and the like from its environment. Tested with a repository in which each of these writes
-  to a file: its fsmonitor; the clean command of a driver its `.gitattributes` assigns (marked
-  required); the clean and process commands of a driver defined in a file its config includes
-  and assigned in `.git/info/attributes`. After reading its status (cargo test
-  `a_repository_config_runs_nothing_when_margin_reads_its_status`), and after opening a
-  document in it and asking for its changes (`test/e2e/connections.test.js`), the file is
-  empty; plain `git status` in the same repository writes to it.
+  would run `core.fsmonitor`, filter drivers and, in a partial clone that lacks an object, a
+  fetch (`remote.<name>.uploadpack`, `core.sshCommand`) from the repository's own
+  `.git/config`, runs only in a checkout under `projectRoots`, one Margin cloned or one the
+  reader chose. It then runs with `core.fsmonitor=false`, `core.hooksPath=/dev/null`,
+  `GIT_NO_LAZY_FETCH=1`, every filter driver emptied and submodules not entered (7.11.2); with
+  git older than 2.45, which ignores `GIT_NO_LAZY_FETCH`, a partial clone gets no status. Every
+  git Margin runs (status, `config --list`, the reftable `rev-parse`) gets the same settings
+  and drops `GIT_DIR`, `GIT_CONFIG_PARAMETERS` and the like from its environment. These are
+  the three ways, known at the time of writing, in which git status starts a program a
+  repository names; a fourth, added in a later git, would not be covered.
+- Tested with two repositories in which each program writes to a file. The first has an
+  fsmonitor; the clean command of a driver its `.gitattributes` assigns (marked required); the
+  clean and process commands of a driver defined in a file its config includes and assigned in
+  `.git/info/attributes` (the included clean command is run once by the shell in the test, to
+  show it is a working command). The second is a partial clone that lacks its `HEAD` tree,
+  with `remote.origin.uploadpack` (a local path) and a second promisor remote over ssh with
+  `core.sshCommand`. After Margin reads their status (cargo test
+  `a_repository_config_runs_nothing_when_margin_reads_its_status`,
+  `a_partial_clone_fetches_nothing_when_margin_reads_its_status`), and after opening a
+  document in each, under `projectRoots` and from elsewhere before and after **Show its
+  changes** (`test/e2e/connections.test.js`), the file is empty; plain `git status` in the
+  same repositories writes to it. With `GIT_NO_LAZY_FETCH` taken out of `run_git()`, the
+  partial-clone test fails with `ssh`, `ssh`, `uploadpack` in the file.
 - The release build aborts on a panic, so one panic ends the server. The resolver reads every
   document, so its parsers are tested on random text made of the pieces they look for and of
   letters whose lower case has another length (`İ`, the Kelvin sign); their byte offsets come
@@ -3206,17 +3255,18 @@ Not measured: the real GitHub API from Margin, `claude mcp list` with the reader
 
 ## 10. Tests
 
-    cargo test                            # 101 tests: HTTP parser, reply parser, store, speech text, terminal,
+    cargo test                            # 103 tests: HTTP parser, reply parser, store, speech text, terminal,
                                           #   document triage, index, links, credential hiding, typed paths, editor
                                           #   excerpt, plugin commands, prompts, coach filter and ceilings, window
                                           #   class, browser arguments, profile, recording storage, codebase
                                           #   resolver (remotes, worktrees, packed refs, reftable, links, header
                                           #   trust, second codebases, random text, made clones, a repository
-                                          #   whose config names programs, status trust, 10,000 links, the leader)
+                                          #   whose config names programs, a partial clone that would fetch, git
+                                          #   versions, status trust, 10,000 links, the leader)
     node --test test/unit/                # 122 tests: time filter, word differences, placement, scenes, marks, contrast, fuzzy match,
                                           #   highlighter, coach policy, gaze (simulator, model, learning, scroll
                                           #   rules, recording and evaluator), focus vote, forge links
-    node --test --test-concurrency=1 test/e2e/     # 205 browser, launcher and protocol tests
+    node --test --test-concurrency=1 test/e2e/     # 208 browser, launcher and protocol tests
     MARGIN_E2E_LIVE=1 node --test test/e2e/live.test.js    # 4 tests against the real services
 
 | File | Tests | Subject |
@@ -3231,7 +3281,7 @@ Not measured: the real GitHub API from Margin, `claude mcp list` with the reader
 | `test/e2e/coach.test.js` | 20 | the page side of 7.10 with real clicks and keys: a lesson opens with its code; `open`, `propose` with Keep and Discard byte for byte, a proposal cut by Stop, a new file; Hint and its three buttons; `goto` while typing; walk keys; no request while typing, one after a pause, a reply after renewed typing dropped; budgets, back-off and away on the coach's clock; a failed command; Quiet, off, off in config.json; `<none/>`; the document follows the code; a coach note; the log in the Machine tab; the strip at 944 x 504. One more test calls the real service and is skipped unless `MARGIN_E2E_LIVE=1`; it has not been run. |
 | `test/unit/coach.test.js` | 20 | the policy against a scripted clock (the 34 checks of the design research and a count of them), attention, places, line difference, proposals |
 | `test/e2e/coachapi.test.js` | 21 | no browser: workspace tags, the path check, coach turns, ceilings, stopping, settings files, the log, the passage lookup, `--setting-sources`. Two more tests in the file call the real service and are skipped unless `MARGIN_E2E_LIVE=1`; they have not been run. |
-| `test/e2e/connections.test.js` | 9 | a document inside a repository roots the workspace, chip with branch and changes, terminal in the codebase; a linked repository found under `projectRoots` by its remote, a deep link opens the file at its lines, an issue in the GitHub tab, **Ask about this**, ETag, offline; clone on demand with a stand-in gh; connectors per document; the tab without a sign-in; a header that names a hidden directory roots nothing and Claude does not start there, a folder it names waits for the reader's click; `--add-dir` only for a cited repository and none after **no project**; a gh that never answers holds up no request but the GitHub tab; a repository from elsewhere whose fsmonitor and clean filter write to a file: opening it and reading its status, before and after **Show its changes**, writes nothing |
+| `test/e2e/connections.test.js` | 12 | a document inside a repository roots the workspace, chip with branch and changes, terminal in the codebase; a linked repository found under `projectRoots` by its remote, a deep link opens the file at its lines, an issue in the GitHub tab, **Ask about this**, ETag, offline; clone on demand with a stand-in gh; connectors per document; the tab without a sign-in; a header that names a hidden directory roots nothing and Claude does not start there, a folder it names waits for the reader's click; `--add-dir` only for a cited repository and none after **no project**; a gh that never answers holds up no request but the GitHub tab; a repository from elsewhere whose fsmonitor and clean filter write to a file: opening it and reading its status, before and after **Show its changes**, writes nothing; a partial clone whose fetch would run `uploadpack` or `core.sshCommand`, under `projectRoots` and from elsewhere, fetches nothing; a destination filled while Margin clones is left as it is, and the staging directory goes; the bar keeps its wide form from 1100 to 1500 px with a long repository name and branch |
 | `test/e2e/ux.test.js` | 30 | the bar at tile sizes, ask line, keys and the `?` sheet, line editing, palettes, start screen, typed paths and refusals, Workspace placement, reading position, colour scheme |
 | `test/e2e/launch.test.js` | 15 | the `margin` command: own profile and arguments, already open, several files, the page limit, shared profile, a server of an earlier version, an update under a running server, status, stop; the install script in a home of its own |
 | `test/e2e/shell.test.js` | 7 | camera and microphone allowed in advance for one address, lifetime of the server, web links, one window of another program |
@@ -3344,7 +3394,10 @@ is not used: in this browser it makes every page report `reduce`.
 - git status with the filter drivers off counts a Git LFS file whose size or time changed as
   changed. A repository that defines more than 64 filter drivers gets no status at all.
 - A clone killed together with Margin by SIGKILL (no shutdown path runs) leaves its process
-  group running and its partial directory behind.
+  group running, its hidden staging directory (`.<name>.margin-clone-…`) and its empty
+  destination behind; the empty destination makes a retry go to `<cloneDir>/<owner>/<name>`.
+- With git older than 2.45, a partial clone, Margin's own clones included, gets no changes in
+  the chip: such a git cannot be kept from fetching (7.11.2).
 - The connectors switched on in `connections.json` take effect only when the agent starts a
   tool session with them; Margin's own Claude process has no MCP servers (7.11.4).
 - With gh present but its keyring locked, `gh auth token` does not answer; the GitHub tab waits

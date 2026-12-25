@@ -479,21 +479,22 @@ $('recent-unit').addEventListener('change', e => setFilter({ unit: e.target.valu
  *   sq0    the chips beside the title shorten (the codebase chip drops its branch)
  *   sq1    tighter spacing            sq2   "Eyes: paused" reads "Eyes" (the dashed outline says paused)
  *   sq3    the shortest Edits face, no kind chip        sq4   the title may shrink to nothing
+ *   sqc    (wide form only) the codebase chip is hidden
  *
  * The title gives way first, but only down to about fourteen characters: below that the next
  * form is tried, and only the last one lets the title go under its six. The wide form is kept
- * with sq0, then sq0 and sq1, before it is given up.
+ * with sq0, then sq0 and sq1, then without the codebase chip, before it is given up.
  */
 function fitBar() {
 	if (pop.matches(':popover-open')) return;                              // changing its form would close it; fitted again when it closes
 	const t = $('doc-title'), id = $('doc-id');
 	const room = () => bar.scrollWidth <= bar.clientWidth && id.scrollWidth <= id.clientWidth;
 	const good = () => room() && (t.scrollWidth <= t.clientWidth || t.clientWidth >= 110);
-	bar.classList.remove('sq0', 'sq1', 'sq2', 'sq3', 'sq4');
+	bar.classList.remove('sq0', 'sq1', 'sq2', 'sq3', 'sq4', 'sqc');
 	const wide = innerWidth >= 1100;
 	bar.classList.toggle('wide', wide); pop.toggleAttribute('popover', !wide);
 	if (wide && good()) return;
-	if (wide) { for (const c of ['sq0', 'sq1']) { bar.classList.add(c); if (good()) return; } bar.classList.remove('wide', 'sq0', 'sq1'); pop.setAttribute('popover', ''); }
+	if (wide) { for (const c of ['sq0', 'sq1', 'sqc']) { bar.classList.add(c); if (good()) return; } bar.classList.remove('wide', 'sq0', 'sq1', 'sqc'); pop.setAttribute('popover', ''); }
 	for (const c of ['sq0', 'sq1', 'sq2', 'sq3']) { if (good()) return; bar.classList.add(c); }
 	if (!room()) bar.classList.add('sq4');
 }

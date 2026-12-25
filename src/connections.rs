@@ -18,7 +18,7 @@
 //! Git is read from its files: `.git` directory or file (linked worktree, submodule), `commondir`,
 //! every remote of the config, loose refs, then `packed-refs`. A reftable repository (git 3's
 //! default) is read through `git rev-parse`. `git status` runs only in a checkout the reader
-//! stands behind (status_trust()), with every program the repository's config names switched
+//! stands behind (status_trust()), with fsmonitor, hooks, lazy fetch and every filter driver
 //! off (run_git(), no_filters()). Nothing here asks the network.
 mod github;
 mod mcp;
@@ -138,7 +138,12 @@ const GIT_ENV_OUT: &[&str] = &["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GI
     "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_EXTERNAL_DIFF", "GIT_ASKPASS", "GIT_SSH", "GIT_SSH_COMMAND", "GIT_PAGER"];
 
 /// run_git() - run git in @root with a time limit. Every call gets GIT_SAFE, no terminal prompt,
-/// and none of GIT_ENV_OUT. @env: more settings, as GIT_CONFIG_COUNT pairs (key, value).
+/// none of GIT_ENV_OUT, and GIT_NO_LAZY_FETCH=1: a repository that calls itself a partial clone
+/// (extensions.partialClone, remote.<name>.promisor) and lacks an object git needs would
+/// otherwise start `git fetch`, which runs what its config names for the remote
+/// (remote.<name>.uploadpack through the shell, core.sshCommand, a credential helper). git
+/// older than 2.45 ignores the variable; no_filters() refuses such a repository there.
+/// @env: more settings, as GIT_CONFIG_COUNT pairs (key, value).
 ///
 /// Return: its standard output, or None (git failed, or ran out of time and was stopped).
 fn run_git(root: &Path, args: &[&str], limit: Duration) -> Option<String> { run_git_with(root, args, &[], limit) }
@@ -146,6 +151,7 @@ fn run_git_with(root: &Path, args: &[&str], env: &[(String, String)], limit: Dur
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(root).args(["--no-optional-locks"]).args(GIT_SAFE).args(args);
     for v in GIT_ENV_OUT { cmd.env_remove(v); }
+    cmd.env("GIT_NO_LAZY_FETCH", "1");
     if !env.is_empty() {
         cmd.env("GIT_CONFIG_COUNT", env.len().to_string());
         for (i, (k, v)) in env.iter().enumerate() { cmd.env(format!("GIT_CONFIG_KEY_{i}"), k).env(format!("GIT_CONFIG_VALUE_{i}"), v); }
@@ -772,7 +778,8 @@ pub fn trust(root: &Path, by: &str) {
 /// status_trust() - whether Margin may run `git status` in the checkout at @root.
 ///
 /// git status runs programs a repository's own .git/config names (core.fsmonitor, filter
-/// drivers). Margin switches those off (git_status()), and runs status at all only in a checkout
+/// drivers, and the fetch of a partial clone that lacks an object). Margin switches those off
+/// (git_status()), and runs status at all only in a checkout
 /// the reader stands behind: one under projectRoots, one Margin cloned, or one the reader chose
 /// or asked about (trust(); history.json from before trust.json). A repository a document merely
 /// lies in, or one beside it, may come from an archive or a download.
@@ -786,7 +793,7 @@ pub fn status_trust(root: &Path) -> Result<&'static str, String> {
     if read_json(&trusted_file()).is_some_and(|m| m[key.as_ref()].is_object()) { return Ok("chosen"); }
     let hist = read_json(&history_file()).and_then(|m| m.as_object().cloned()).unwrap_or_default();
     if hist.values().any(|e| e["root"].as_str() == Some(key.as_ref()) && (e["by"] == "reader" || e["by"] == "clone")) { return Ok("chosen"); }
-    Err("Changes are not shown: this folder is outside your project roots, and git status would run programs its own .git/config names. Add it to projectRoots, or choose it in the codebase list, to see them.".into())
+    Err("Changes are not shown: this folder is outside your project roots, and git status can run programs a repository's own .git/config names. Add it to projectRoots, or choose it in the codebase list, to see them.".into())
 }
 
 /// front_targets() - what front matter or <meta> names: forge repositories and local directories.
@@ -1131,6 +1138,27 @@ fn status_cache() -> &'static Mutex<HashMap<PathBuf, (Instant, Value)>> { static
 /// At most this many filter drivers are switched off; a repository that defines more gets no status.
 const MAX_FILTERS: usize = 64;
 
+/// git_version() - (major, minor) of the git on PATH, asked once per process; (0, 0) when its
+/// answer cannot be read.
+fn git_version() -> (u32, u32) {
+    static V: OnceLock<(u32, u32)> = OnceLock::new();
+    *V.get_or_init(|| {
+        let out = Command::new("git").arg("--version").env_clear().env("PATH", std::env::var_os("PATH").unwrap_or_default()).current_dir("/")
+            .stdin(Stdio::null()).stderr(Stdio::null()).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+        version_of(&out)
+    })
+}
+
+/// version_of() - "git version 2.39.3 (Apple Git-146)" -> (2, 39); (0, 0) when it is no such line.
+fn version_of(line: &str) -> (u32, u32) {
+    let v = line.trim().strip_prefix("git version ").unwrap_or("");
+    let mut p = v.split(|c: char| !c.is_ascii_digit()).map(|x| x.parse::<u32>().ok());
+    match (p.next().flatten(), p.next().flatten()) { (Some(a), Some(b)) => (a, b), _ => (0, 0) }
+}
+
+/// lazy_fetch_off() - whether a git of version @v honours GIT_NO_LAZY_FETCH (2.45 and later).
+fn lazy_fetch_off(v: (u32, u32)) -> bool { v >= (2, 45) }
+
 /// no_filters() - settings that switch off every filter driver git's config defines for @root
 /// (filter.<name>.clean, .smudge and .process empty, .required false), read with `git config
 /// --list`, which runs nothing. git status hashes a file whose stat data changed, and that runs
@@ -1138,34 +1166,51 @@ const MAX_FILTERS: usize = 64;
 /// or a file it includes, can name. The .gitattributes that assign drivers cannot be switched
 /// off from the command line; the commands can.
 ///
-/// Return: the (key, value) pairs; None when the config cannot be read or names more than
-/// MAX_FILTERS drivers.
-fn no_filters(root: &Path) -> Option<Vec<(String, String)>> {
-    let out = run_git(root, &["config", "--list", "--null"], Duration::from_secs(2))?;
+/// A partial clone (extensions.partialclone, or remote.<name>.promisor true) is refused when git
+/// is older than 2.45: such a git cannot be kept from fetching (run_git()).
+///
+/// Return: the (key, value) pairs, or why git status is not run: the config cannot be read,
+/// names more than MAX_FILTERS drivers, or is a partial clone for an old git.
+fn no_filters(root: &Path) -> Result<Vec<(String, String)>, String> { filters_off(root, git_version()) }
+/// filters_off() - no_filters() for a git of version @git.
+fn filters_off(root: &Path, git: (u32, u32)) -> Result<Vec<(String, String)>, String> {
+    let out = run_git(root, &["config", "--list", "--null"], Duration::from_secs(2)).ok_or("Changes are not shown: git could not read this repository's config.")?;
     let mut names: Vec<&str> = Vec::new();
     for entry in out.split('\0') {
-        let key = entry.split('\n').next().unwrap_or("");
+        let (key, val) = entry.split_once('\n').unwrap_or((entry, "true"));
+        let partial = key == "extensions.partialclone" || (key.starts_with("remote.") && key.ends_with(".promisor") && !matches!(val.to_ascii_lowercase().as_str(), "false" | "no" | "off" | "0" | ""));
+        if partial && !lazy_fetch_off(git) {
+            let (a, b) = git;
+            return Err(format!("Changes are not shown: this is a partial clone, and git {a}.{b} cannot be kept from fetching what it lacks, which runs programs its .git/config names. git 2.45 or later can."));
+        }
         let Some(rest) = key.strip_prefix("filter.") else { continue };
         let Some((name, _)) = rest.rsplit_once('.') else { continue };
         if !names.contains(&name) { names.push(name); }
-        if names.len() > MAX_FILTERS { return None; }
+        if names.len() > MAX_FILTERS { return Err(format!("Changes are not shown: this repository defines more than {MAX_FILTERS} filter drivers.")); }
     }
-    Some(names.iter().flat_map(|n| [("clean", ""), ("smudge", ""), ("process", ""), ("required", "false")].map(|(k, v)| (format!("filter.{n}.{k}"), v.to_string()))).collect())
+    Ok(names.iter().flat_map(|n| [("clean", ""), ("smudge", ""), ("process", ""), ("required", "false")].map(|(k, v)| (format!("filter.{n}.{k}"), v.to_string()))).collect())
 }
 
-/// git_status() - {branch, head, upstream, ahead, behind, changed, untracked, ms} of the checkout at
-/// @root; kept 3 seconds. Run only for a checkout status_trust() allows (route()), and even then
-/// with GIT_SAFE, every filter driver off (no_filters()) and submodules not entered (each has a
-/// config of its own). `--no-optional-locks`: Margin never takes the index lock from under the
-/// reader's own git.
+/// git_status() - {branch, head, upstream, ahead, behind, changed, untracked, ok, why, ms} of the
+/// checkout at @root; kept 3 seconds. Run only for a checkout status_trust() allows (route()),
+/// and even then with GIT_SAFE, no lazy fetch (run_git()), every filter driver off
+/// (no_filters()) and submodules not entered (each has a config of its own).
+/// `--no-optional-locks`: Margin never takes the index lock from under the reader's own git.
 ///
-/// Note: with filters off, a Git LFS file whose stat data changed is counted as changed.
+/// Note: with filters off, a Git LFS file whose stat data changed is counted as changed. A
+/// partial clone that lacks an object status needs gets no status (ok false), rather than a fetch.
 pub fn git_status(root: &Path) -> Value {
     if let Some((t, v)) = status_cache().lock().unwrap().get(root) { if t.elapsed() < Duration::from_secs(3) { return v.clone(); } }
     let t0 = Instant::now();
     let (branch0, head0) = head(root);
-    let out = no_filters(root).and_then(|env| run_git_with(root, &["status", "--porcelain=v2", "--branch", "--untracked-files=normal", "--ignore-submodules=all"], &env, Duration::from_secs(3)));
+    let env = no_filters(root);
+    let out = env.as_ref().ok().and_then(|env| run_git_with(root, &["status", "--porcelain=v2", "--branch", "--untracked-files=normal", "--ignore-submodules=all"], env, Duration::from_secs(3)));
     let mut v = json!({ "branch": branch0, "head": head0, "upstream": null, "ahead": 0, "behind": 0, "changed": 0, "untracked": 0, "ok": out.is_some(), "trusted": true });
+    match (&env, &out) {
+        (Err(why), _) => v["why"] = json!(why),
+        (Ok(_), None) => v["why"] = json!("Changes are not shown: git status failed here, or took more than 3 s (a partial clone that lacks an object is not fetched from)."),
+        _ => {}
+    }
     for l in out.as_deref().unwrap_or("").lines() {
         if let Some(b) = l.strip_prefix("# branch.head ") { if b != "(detached)" { v["branch"] = json!(b); } }
         else if let Some(u) = l.strip_prefix("# branch.upstream ") { v["upstream"] = json!(u); }
@@ -1293,32 +1338,46 @@ pub fn progress_of(line: &str) -> Option<(String, u32)> {
 /// the document's project (work.json), the reader's choice is remembered for the directory, and
 /// a `clone_done` event tells the page to set the workspace up again. Nothing of the clone is
 /// run: no hook, no .envrc, no .mcp.json (Claude Code starts with --setting-sources "").
+///
+/// The destination is made here with create_dir(), which fails if it exists, so it is Margin's
+/// own. git writes into a hidden staging directory beside it (stage_of()), which is renamed onto
+/// the empty destination at the end: a directory that someone fills meanwhile (the reader running
+/// the shown command, say) is never written to or removed. A failure removes the staging
+/// directory and the destination only while it is still empty.
 fn start_clone(ctx: &Arc<Ctx>, doc: &Doc, key: &str) -> Result<Value, (u16, String)> {
     let res = latest(&doc.id).ok_or((409, "the document was not analysed yet".to_string()))?;
     let k = res.cands.iter().filter(|c| c.root.is_none()).find_map(|c| c.key.clone().filter(|k| k.id() == key)).ok_or((403, "only a repository this document links to, and that is not on this machine, is cloned".to_string()))?;
-    let dest = clone_dest(&k);
-    if dest.exists() { return Err((409, format!("{} exists already", tilde(&dest)))); }
-    {
+    let (dest, stage) = {
         let mut running = clones().lock().unwrap();
-        if running.get(key).is_some_and(|v| v["running"] == true) { return Ok(json!({ "started": false, "running": true, "dest": dest })); }
-        running.insert(key.to_string(), json!({ "running": true }));
-    }
+        if let Some(v) = running.get(key).filter(|v| v["running"] == true) { return Ok(json!({ "started": false, "running": true, "dest": v["dest"] })); }
+        let dest = clone_dest(&k);
+        if let Some(p) = dest.parent() { mkdirs(p); }
+        match fs::create_dir(&dest) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err((409, format!("{} exists already", tilde(&dest)))),
+            Err(e) => return Err((500, format!("{}: {e}", tilde(&dest)))),
+        }
+        let stage = stage_of(&dest);
+        if let Err(e) = fs::create_dir(&stage) { let _ = fs::remove_dir(&dest); return Err((500, format!("{}: {e}", tilde(&stage)))); }
+        running.insert(key.to_string(), json!({ "running": true, "dest": dest }));
+        running_clones().lock().unwrap().insert(stage.clone(), (None, dest.clone()));
+        (dest, stage)
+    };
     // The answer goes back at once with the command as it looks now; the thread asks for the token
     // (which may wait for gh) and runs the command it decides on.
     let guess = clone_command(&k, &dest, k.host == "github.com" && github::signed_in_known() == Some(true)).join(" ").replace(&dest.to_string_lossy().into_owned(), &tilde(&dest));
     let (ctx2, doc2, key2, dest2, k2) = (ctx.clone(), doc.clone(), key.to_string(), dest.clone(), k.clone());
     std::thread::spawn(move || {
         let t0 = Instant::now();
-        // a clone that did not finish leaves no directory behind: Margin made it (start_clone() refuses one that exists), and a retry would find it in the way
+        // a clone that did not finish leaves no directory behind: the staging directory is Margin's, and so is the destination while it is empty
         let failed = |error: String| {
-            if dest2.starts_with(clone_dir()) && dest2 != clone_dir() { let _ = fs::remove_dir_all(&dest2); }
+            if running_clones().lock().unwrap().remove(&stage).is_some() { unstage(&stage, &dest2); }
             clones().lock().unwrap().remove(&key2);
             ctx2.hub.push(&doc2.id, &json!({ "kind": "connections", "type": "clone_failed", "key": key2, "ms": t0.elapsed().as_millis() as u64, "error": error }));
         };
         let gh_ok = k2.host == "github.com" && github::token().is_ok();
-        let argv = clone_command(&k2, &dest2, gh_ok);
-        let shown = argv.join(" ").replace(&dest2.to_string_lossy().into_owned(), &tilde(&dest2));
-        if let Some(p) = dest2.parent() { mkdirs(p); }
+        let argv = clone_command(&k2, &stage, gh_ok);
+        let shown = argv.join(" ").replace(&stage.to_string_lossy().into_owned(), &tilde(&dest2));
         let mut cmd = Command::new(&argv[0]);
         {
             use std::os::unix::process::CommandExt;
@@ -1327,9 +1386,12 @@ fn start_clone(ctx: &Arc<Ctx>, doc: &Doc, key: &str) -> Result<Value, (u16, Stri
         }
         cmd.args(&argv[1..]).current_dir(dest2.parent().unwrap_or(Path::new("/"))).env("GIT_TERMINAL_PROMPT", "0").env("GCM_INTERACTIVE", "never").env("GH_PROMPT_DISABLED", "1")
             .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = match cmd.spawn() { Ok(c) => c, Err(e) => return failed(format!("{}: {e}", argv[0])) };
-        let group = child.id() as i32;
-        running_clones().lock().unwrap().insert(group, dest2.clone());
+        let mut child = {
+            // shutdown() may have come while the token was asked for: then nothing is started
+            let mut run = running_clones().lock().unwrap();
+            let Some(slot) = run.get_mut(&stage) else { return };
+            match cmd.spawn() { Ok(c) => { slot.0 = Some(c.id() as i32); c } Err(e) => { drop(run); return failed(format!("{}: {e}", argv[0])); } }
+        };
         ctx2.hub.push(&doc2.id, &json!({ "kind": "connections", "type": "clone", "key": key2, "phase": "Starting", "pct": 0, "ms": 0, "command": shown }));
         // stdout of gh is drained so that it never blocks; git writes its progress to stderr, read
         // line by line (\r or \n) in a thread of its own, so that the time limit holds while it is quiet
@@ -1351,9 +1413,11 @@ fn start_clone(ctx: &Arc<Ctx>, doc: &Doc, key: &str) -> Result<Value, (u16, Stri
             });
         }
         let mut tail: Vec<String> = Vec::new();
+        let (stage_shown, dest_shown) = (stage.to_string_lossy().into_owned(), tilde(&dest2));          // git names the directory it writes to
         let mut last_push = Instant::now() - Duration::from_secs(1);
         let mut on_line = |line: String, tail: &mut Vec<String>| {
             let p = progress_of(&line);
+            let line = line.replace(stage_shown.as_str(), &dest_shown);
             if p.is_none() { tail.push(redact_token(&line)); if tail.len() > 8 { tail.remove(0); } }
             if last_push.elapsed() > Duration::from_millis(120) || p.as_ref().is_some_and(|(_, pct)| *pct == 100) {
                 last_push = Instant::now();
@@ -1379,8 +1443,14 @@ fn start_clone(ctx: &Arc<Ctx>, doc: &Doc, key: &str) -> Result<Value, (u16, Stri
             }
         };
         let ms = t0.elapsed().as_millis() as u64;
-        if running_clones().lock().unwrap().remove(&group).is_none() { return; }          // shutdown() stopped it and cleared up
-        if ok && dest2.join(".git").exists() {
+        match running_clones().lock().unwrap().get_mut(&stage) { Some(slot) => slot.0 = None, None => return }          // None: shutdown() stopped it and cleared up
+        // rename() replaces only an empty directory: a destination that was filled meanwhile stays as it is
+        let moved = ok && stage.join(".git").exists() && match fs::rename(&stage, &dest2) {
+            Ok(()) => true,
+            Err(e) => { tail = vec![format!("{} was filled while Margin cloned, and is left as it is ({e}).", tilde(&dest2))]; false }
+        };
+        if moved {
+            running_clones().lock().unwrap().remove(&stage);
             clones().lock().unwrap().remove(&key2);
             remember(&doc2.dir, &dest2, "clone");
             forget_index();
@@ -1404,18 +1474,34 @@ fn start_clone(ctx: &Arc<Ctx>, doc: &Doc, key: &str) -> Result<Value, (u16, Stri
 /// How long a clone may take before it is stopped.
 const CLONE_LIMIT: Duration = Duration::from_secs(1200);
 
-/// The clones under way: the process group of each (gh and the git it starts) and its destination.
-fn running_clones() -> &'static Mutex<HashMap<i32, PathBuf>> { static S: OnceLock<Mutex<HashMap<i32, PathBuf>>> = OnceLock::new(); S.get_or_init(Default::default) }
+/// The clones under way, by staging directory: the process group of each (gh and the git it
+/// starts; None while the token is asked for) and its destination.
+type Running = HashMap<PathBuf, (Option<i32>, PathBuf)>;
+fn running_clones() -> &'static Mutex<Running> { static S: OnceLock<Mutex<Running>> = OnceLock::new(); S.get_or_init(Default::default) }
+
+/// stage_of() - the hidden directory beside @dest that a clone is written to:
+/// `<parent>/.<name>.margin-clone-<10 hex digits>`.
+fn stage_of(dest: &Path) -> PathBuf {
+    let name = dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    dest.with_file_name(format!(".{name}.margin-clone-{}", random_hex(5)))
+}
+
+/// unstage() - remove the staging directory @stage of a clone that did not finish, and its
+/// destination @dest if it is still empty (remove_dir() removes nothing else).
+fn unstage(stage: &Path, dest: &Path) {
+    if stage.file_name().is_some_and(|n| n.to_string_lossy().contains(".margin-clone-")) { let _ = fs::remove_dir_all(stage); }
+    let _ = fs::remove_dir(dest);
+}
 
 /// shutdown() - stop the clones under way and remove what they had written (server.rs, on
 /// SIGINT, SIGTERM, `margin stop` and the idle exit). A clone runs in a process group of its
 /// own, which a signal to Margin does not reach.
 pub fn shutdown() {
-    let all: Vec<(i32, PathBuf)> = running_clones().lock().unwrap().drain().collect();
+    let all: Vec<(PathBuf, (Option<i32>, PathBuf))> = running_clones().lock().unwrap().drain().collect();
     if all.is_empty() { return; }
-    for (g, _) in &all { unsafe { libc::kill(-g, libc::SIGKILL); } }
+    for (_, (g, _)) in &all { if let Some(g) = g { unsafe { libc::kill(-g, libc::SIGKILL); } } }
     std::thread::sleep(Duration::from_millis(100));          // the killed processes are gone before their directory is
-    for (_, d) in &all { if d.starts_with(clone_dir()) && *d != clone_dir() { let _ = fs::remove_dir_all(d); } }
+    for (stage, (_, dest)) in &all { unstage(stage, dest); }
 }
 
 // ------------------------------------------------------------------------------------ routes

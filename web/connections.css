@@ -1,12 +1,13 @@
 /* connections.css - the codebase chip, its popover, the GitHub and Connections tabs (connections.js). */
 /* the chip: name, branch, dot. At most 34ch; the branch shortens first, the name stops at 18ch, the dot always shows.
-   A bar short of room (app.js fitBar() sq0) drops the branch before it gives up its wide form. */
+   A bar short of room (app.js fitBar()) drops the branch (sq0), then the chip (sqc), before it gives up its wide form. */
 #bar #cx-chip{display:inline-flex;align-items:baseline;max-width:34ch;color:var(--ink);font-family:var(--mono);font-size:12px}
 #cx-chip>span{white-space:pre;overflow:hidden;text-overflow:ellipsis}
 #cx-chip .cx-n{flex:0 0 auto;max-width:18ch}
 #cx-chip .cx-b{flex:0 1 auto;min-width:0;color:var(--mute)}
 #cx-chip .cx-d{flex:0 0 auto}
 #bar.sq0 #cx-chip .cx-b{display:none}
+#bar.sqc #cx-chip{display:none}
 #bar #cx-chip[data-dirty="1"]{border-color:var(--accent)}
 #bar #cx-chip[data-offer="1"]{border-style:dashed;color:var(--accent)}
 #bar.sq3 #cx-chip{display:none}

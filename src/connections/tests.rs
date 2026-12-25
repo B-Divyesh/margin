@@ -424,7 +424,8 @@ fn hostile(at: &Path, marks: &Path) {
     git(at, &["config", "core.fsmonitor", &hook.to_string_lossy()]);
     git(at, &["config", "filter.x.clean", &format!("sh -c 'echo clean-x >> {}; cat'", marks.display())]);
     git(at, &["config", "filter.x.required", "true"]);
-    fs::write(at.join(".git/more.cfg"), format!("[filter \"y.z\"]\n\tclean = sh -c 'echo clean-yz >> {}; cat'\n\tprocess = sh -c 'echo process-yz >> {}'\n", marks.display(), marks.display())).unwrap();
+    // quoted: in a config file an unquoted ';' starts a comment
+    fs::write(at.join(".git/more.cfg"), format!("[filter \"y.z\"]\n\tclean = \"sh -c 'echo clean-yz >> {}; cat'\"\n\tprocess = \"sh -c 'echo process-yz >> {}'\"\n", marks.display(), marks.display())).unwrap();
     git(at, &["config", "include.path", "more.cfg"]);
     mkdirs(&at.join(".git/info"));
     fs::write(at.join(".git/info/attributes"), "*.md filter=y.z\n").unwrap();
@@ -440,6 +441,12 @@ fn a_repository_config_runs_nothing_when_margin_reads_its_status() {
     let _ = Command::new("git").arg("-C").arg(&r).args(["--no-optional-locks", "status", "--porcelain=v2"]).output().unwrap();
     assert!(fs::read_to_string(&marks).unwrap_or_default().contains("fsmonitor"), "the hostile repository works: plain git status ran its fsmonitor");
     fs::remove_file(&marks).unwrap();
+    // the included driver's clean command is one the shell runs, as git would run it (git prefers its process command)
+    let clean = Command::new("git").arg("-C").arg(&r).args(["config", "filter.y.z.clean"]).output().unwrap();
+    let clean = String::from_utf8_lossy(&clean.stdout).trim().to_string();
+    let _ = Command::new("sh").arg("-c").arg(&clean).stdin(std::process::Stdio::null()).output().unwrap();
+    assert!(fs::read_to_string(&marks).unwrap_or_default().contains("clean-yz"), "the included clean command {clean:?} works: {:?}", fs::read_to_string(&marks));
+    fs::remove_file(&marks).unwrap();
     // every filter is found, the included one too
     let env = no_filters(&r).expect("the config is read");
     for k in ["filter.x.clean", "filter.x.required", "filter.y.z.clean", "filter.y.z.process"] { assert!(env.iter().any(|(a, _)| a == k), "{k} in {env:?}"); }
@@ -454,6 +461,69 @@ fn a_repository_config_runs_nothing_when_margin_reads_its_status() {
     // and it is not even asked for: the repository lies outside projectRoots and nobody chose it
     assert!(status_trust(&r).is_err_and(|w| w.contains("outside your project roots")));
     fs::remove_dir_all(&d).unwrap();
+}
+
+/// lazy() - a repository at @at that calls itself a partial clone and lacks its HEAD tree, so that
+/// git status would fetch it: from `origin` (a local path; remote.origin.uploadpack runs through
+/// the shell), then from `mirror` (ssh; core.sshCommand). Each program, if run, writes to @marks.
+fn lazy(at: &Path, marks: &Path) {
+    repo(at, &[("a.txt", "a\n")], &[]);
+    let far = at.with_extension("far");
+    mkdirs(&far);
+    git(at, &["config", "core.repositoryformatversion", "1"]);
+    git(at, &["config", "extensions.partialClone", "origin"]);
+    git(at, &["remote", "add", "origin", &far.to_string_lossy()]);
+    git(at, &["config", "remote.origin.promisor", "true"]);
+    git(at, &["config", "remote.origin.uploadpack", &format!("echo uploadpack >> '{}'; false", marks.display())]);
+    git(at, &["remote", "add", "mirror", "ssh://git@example.invalid/x"]);
+    git(at, &["config", "remote.mirror.promisor", "true"]);
+    git(at, &["config", "core.sshCommand", &format!("echo ssh >> '{}'; false", marks.display())]);
+    let o = Command::new("git").arg("-C").arg(at).args(["rev-parse", "HEAD^{tree}"]).output().unwrap();
+    let t = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    fs::remove_file(at.join(".git/objects").join(&t[..2]).join(&t[2..])).unwrap();
+}
+
+#[test]
+fn a_partial_clone_fetches_nothing_when_margin_reads_its_status() {
+    let d = tmp("lazy");
+    let (r, marks) = (d.join("dl/repo"), d.join("marks"));
+    lazy(&r, &marks);
+    // the rig: plain git status fetches the missing tree, and so runs both programs
+    let _ = Command::new("git").arg("-C").arg(&r).env_remove("GIT_NO_LAZY_FETCH").args(["--no-optional-locks", "status", "--porcelain=v2"]).output().unwrap();
+    let ran = fs::read_to_string(&marks).unwrap_or_default();
+    assert!(ran.contains("uploadpack") && ran.contains("ssh"), "the partial clone works: plain git status ran {ran:?}");
+    fs::remove_file(&marks).unwrap();
+    // Margin's status: nothing is fetched, nothing runs, and the chip is told why there is no count
+    assert!(lazy_fetch_off(git_version()), "this machine's git ({:?}) honours GIT_NO_LAZY_FETCH", git_version());
+    assert!(no_filters(&r).is_ok(), "a partial clone keeps its status where git can be kept from fetching (Margin's own clones are partial)");
+    status_cache().lock().unwrap().clear();
+    let st = git_status(&r);
+    assert_eq!((st["ok"].clone(), st["branch"].clone()), (json!(false), json!("main")), "{st}");
+    assert!(st["why"].as_str().is_some_and(|w| w.contains("partial clone")), "{st}");
+    let _ = head(&r);
+    let _ = run_git(&r, &["rev-parse", "HEAD", "--symbolic-full-name", "HEAD"], Duration::from_secs(2));
+    assert_eq!(fs::read_to_string(&marks).unwrap_or_default(), "", "no program of the repository ran");
+    // a git older than 2.45 ignores GIT_NO_LAZY_FETCH: there a partial clone gets no git status at all
+    assert!(filters_off(&r, (2, 44)).is_err_and(|w| w.contains("partial clone") && w.contains("2.44")));
+    assert!(filters_off(&r, (2, 45)).is_ok());
+    let plain = d.join("plain");
+    repo(&plain, &[("f", "")], &[("origin", "https://github.com/acme/plain")]);
+    assert!(filters_off(&plain, (2, 30)).is_ok(), "an ordinary repository keeps its status on an old git");
+    git(&plain, &["config", "remote.origin.promisor", "false"]);
+    assert!(filters_off(&plain, (2, 30)).is_ok(), "promisor false is no partial clone");
+    git(&plain, &["config", "remote.origin.promisor", "yes"]);
+    assert!(filters_off(&plain, (2, 30)).is_err(), "promisor yes is");
+    fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn git_versions_are_read_as_numbers() {
+    assert_eq!(version_of("git version 2.56.0\n"), (2, 56));
+    assert_eq!(version_of("git version 2.39.3 (Apple Git-146)"), (2, 39));
+    assert_eq!(version_of("git version 2.45.0.windows.1"), (2, 45));
+    assert_eq!(version_of("hub version 2.14.2"), (0, 0));
+    assert_eq!(version_of(""), (0, 0));
+    assert!((2, 44) < (2, 45) && (2, 45) <= (2, 45) && (3, 0) >= (2, 45), "versions compare as numbers");
 }
 
 #[test]

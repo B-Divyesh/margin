@@ -67,6 +67,11 @@ test('the chip says name, branch and whether anything changed', () => {
 	assert.equal(u.text, 'shop ⎇ main');
 	assert.match(u.title, /Changes are not shown: this folder is outside your project roots/);
 	assert.doesNotMatch(u.title, /nothing changed/);
+	// a trusted checkout whose status could not be read (a partial clone that lacks an object): why, and no count
+	const f = chipText(p, { ok: false, trusted: true, branch: 'main', why: 'Changes are not shown: git status failed here.' });
+	assert.equal(f.text, 'shop ⎇ main');
+	assert.match(f.title, /git status failed here/);
+	assert.doesNotMatch(f.title, /nothing changed/);
 });
 
 test('an issue tells Claude its head, text and last comments, and no more', () => {

@@ -88,7 +88,7 @@ export function chipText(p, st, clone, offer, ask) {
 	if (branch) lines.push(`branch ${branch}${st?.upstream ? ` (${st.upstream}${st.ahead ? `, ${st.ahead} ahead` : ''}${st.behind ? `, ${st.behind} behind` : ''})` : ''}`);
 	else if (p.head) lines.push(`detached at ${p.head}`);
 	if (st && st.ok !== false) lines.push(dirty ? `${st.changed || 0} changed, ${st.untracked || 0} untracked` : 'nothing changed');
-	else if (st?.trusted === false && st.why) lines.push(st.why);
+	else if (st?.why) lines.push(st.why);
 	if (p.why?.length) lines.push('Why: ' + p.why.join('; '));
 	lines.push('Click to switch codebase, add another, or clone one.');
 	return { text: `${p.name}${branch ? ' ⎇ ' + branch : ''}${dirty ? ' ●' : ''}`, title: lines.join('\n'), dirty, parts: { name: p.name, branch: branch ? ' ⎇ ' + branch : '', dot: dirty ? ' ●' : '' } };

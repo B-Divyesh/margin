@@ -246,7 +246,8 @@ test('a linked repository that is not on this machine is offered for cloning; th
 	const w = await work();
 	assert.equal(w.project.root, path.join(clones, 'tool'), 'the workspace is rooted at the clone');
 	const ghLog = fs.readFileSync(path.join(logDir, 'gh.log'), 'utf8');
-	assert.match(ghLog, new RegExp(`repo clone acme/tool ${clones}/tool -- --filter=blob:none --progress`), 'a partial clone with gh, signed in');
+	assert.match(ghLog, new RegExp(`repo clone acme/tool ${clones}/\\.tool\\.margin-clone-[0-9a-f]{10} -- --filter=blob:none --progress`), 'a partial clone with gh, signed in, into a staging directory beside the destination');
+	assert.deepEqual(fs.readdirSync(clones), ['tool'], 'the staging directory became the destination');
 	const stored = JSON.parse(fs.readFileSync(path.join(server.dir, 'data/docs', await W(() => window.__margin.doc.id), 'connections.json'), 'utf8'));
 	assert.equal(stored.codebase.primary.root, path.join(clones, 'tool'));
 	assert.equal(stored.codebase.primary.by, 'clone', 'the root came from the clone, and stays so when the document is looked at again');
@@ -420,5 +421,94 @@ test('a repository from elsewhere runs none of its own programs; its changes are
 	// the rig: plain git status in the same repository does run them
 	execFileSync('git', ['--no-optional-locks', 'status', '--porcelain=v2'], { cwd: evil, stdio: 'pipe' });
 	assert.ok(ran().includes('fsmonitor'), `plain git status runs the repository's fsmonitor: ${ran().join(', ')}`);
+	assert.deepEqual(r.errors, []);
+});
+
+test('a partial clone that lacks an object fetches nothing, under projectRoots or after the reader asks', async () => {
+	// lazy(): a repository that calls itself a partial clone and lacks its HEAD tree. git status would fetch the tree:
+	// from origin (a local path: remote.origin.uploadpack runs through the shell), then from mirror (ssh: core.sshCommand).
+	const marks = path.join(dir, 'marks-lazy'), far = path.join(dir, 'far');
+	fs.mkdirSync(far, { recursive: true });
+	const lazy = at => {
+		repo(at, { 'notes.md': '# Notes\n\nA plan for the parser.\n' }, far);
+		git(at, 'config', 'core.repositoryformatversion', '1');
+		git(at, 'config', 'extensions.partialClone', 'origin');
+		git(at, 'config', 'remote.origin.promisor', 'true');
+		git(at, 'config', 'remote.origin.uploadpack', `echo uploadpack >> '${marks}'; false`);
+		git(at, 'remote', 'add', 'mirror', 'ssh://git@example.invalid/x');
+		git(at, 'config', 'remote.mirror.promisor', 'true');
+		git(at, 'config', 'core.sshCommand', `echo ssh >> '${marks}'; false`);
+		const t = git(at, 'rev-parse', 'HEAD^{tree}').trim();
+		fs.rmSync(path.join(at, '.git/objects', t.slice(0, 2), t.slice(2)));
+	};
+	const ran = () => fs.existsSync(marks) ? fs.readFileSync(marks, 'utf8').trim().split('\n') : [];
+	const status = async () => (await server.api(`/api/doc/${await W(() => window.__margin.doc.id)}/connections/status`)).json();
+	// under projectRoots: the status is read on opening, with no click
+	const mine = path.join(roots, 'lazy');
+	lazy(mine);
+	await open(path.join(mine, 'notes.md'));
+	assert.equal((await work()).project?.root, mine);
+	await r.page.waitForFunction(() => /partial clone/.test(document.getElementById('cx-chip').title), { timeout: 5000 });
+	const st = await status();
+	assert.deepEqual([st.ok, st.trusted, st.branch], [false, true, 'main']);
+	assert.match(st.why, /partial clone/);
+	assert.equal((await chip()).text, 'lazy ⎇ main', 'the branch, and no count');
+	assert.deepEqual(ran(), [], 'reading its status fetched nothing and ran nothing');
+	// from elsewhere: nothing on opening, nothing after the reader asks for its changes
+	const dl = path.join(dir, 'dl/lazy');
+	lazy(dl);
+	await open(path.join(dl, 'notes.md'));
+	assert.equal((await work()).project?.root, dl);
+	assert.equal((await status()).trusted, false);
+	await r.page.click('#cx-chip');
+	await r.page.waitForSelector('.cx-pop:not([hidden]) .cx-trust');
+	assert.match(await W(() => document.querySelector('.cx-pop .cx-trust').title), /fsmonitor, hooks, filter drivers and fetching switched off/);
+	await r.page.click('.cx-pop .cx-trust');
+	await r.page.waitForFunction(() => /partial clone/.test(document.getElementById('cx-chip').title), { timeout: 5000 });
+	assert.equal((await status()).trusted, true);
+	assert.deepEqual(ran(), [], 'git status, now allowed, fetched nothing and ran nothing');
+	// the rig: plain git status in the same repository runs both
+	try { execFileSync('git', ['--no-optional-locks', 'status', '--porcelain=v2'], { cwd: dl, stdio: 'pipe', env: { ...process.env, GIT_NO_LAZY_FETCH: '0' } }); } catch { /* it fails: the tree cannot be fetched */ }
+	assert.ok(ran().includes('uploadpack') && ran().includes('ssh'), `plain git status fetches, running the repository's programs: ${ran().join(', ')}`);
+	assert.deepEqual(r.errors, []);
+});
+
+test('a destination that is filled while Margin clones is left as it is', async () => {
+	fs.writeFileSync(path.join(dir, 'notes/gadget.md'), '# Gadget\n\nWe build on [acme/gadget](https://github.com/acme/gadget).\n');
+	await open(path.join(dir, 'notes/gadget.md'));
+	assert.equal((await conn()).offer?.key, 'github.com/acme/gadget');
+	const id = await W(() => window.__margin.doc.id), dest = path.join(clones, 'gadget');
+	const post = () => server.api(`/api/doc/${id}/connections/clone`, { method: 'POST', body: JSON.stringify({ key: 'github.com/acme/gadget' }) });
+	const first = await post();
+	assert.equal(first.status, 200);
+	assert.equal((await first.json()).dest, dest);
+	assert.deepEqual(fs.readdirSync(dest), [], 'the destination is made at once, empty: it is Margin\'s');
+	assert.equal((await (await post()).json()).running, true, 'a second click joins the clone under way');
+	// the reader fills the destination while the stand-in gh is still writing (it takes about 1.6 s)
+	fs.writeFileSync(path.join(dest, 'my-work.txt'), 'mine\n');
+	await r.page.waitForFunction(() => document.getElementById('cx-chip').textContent === 'clone acme/gadget?', { timeout: 8000 });
+	assert.deepEqual(fs.readdirSync(dest), ['my-work.txt'], 'the reader\'s directory is untouched');
+	assert.deepEqual(fs.readdirSync(clones).filter(n => n.includes('margin-clone')), [], 'the staging directory is gone');
+	assert.match(await W(() => document.getElementById('toast')?.textContent || ''), /gadget was filled while Margin cloned, and is left as it is/, 'the reader is told why');
+	assert.deepEqual(r.errors, []);
+});
+
+test('the codebase chip never costs the bar its wide form', async t => {
+	const name = 'a-rather-long-repository-name-for-the-bar-test', branch = 'feature/an-equally-long-branch-name-for-the-bar';
+	const at = path.join(roots, name);
+	repo(at, { 'docs/plan.md': '# A plan with a long title that takes room in the bar, as real plans do\n\nText.\n' }, 'https://github.com/acme/long.git');
+	git(at, 'checkout', '-q', '-b', branch);
+	await open(path.join(at, 'docs/plan.md'));
+	assert.equal((await chip()).text, `${name} ⎇ ${branch}`);
+	const forms = {};
+	for (const width of [1100, 1180, 1250, 1280, 1500]) {
+		await r.page.setViewport({ width, height: 900 }); await sleep(250);
+		const f = await W(() => ({ bar: document.getElementById('bar').className, chip: document.getElementById('cx-chip').getBoundingClientRect().width, title: document.getElementById('doc-title').getBoundingClientRect().width }));
+		forms[width] = `${f.bar} (chip ${Math.round(f.chip)} px, title ${Math.round(f.title)} px)`;
+		assert.match(f.bar, /\bwide\b/, `at ${width} px the bar keeps its wide form: ${f.bar}`);
+		assert.equal(f.chip === 0, /\bsqc\b/.test(f.bar), `the chip is hidden exactly when the bar has sqc: ${forms[width]}`);
+	}
+	t.diagnostic(`bar forms: ${JSON.stringify(forms)}`);
+	assert.ok(!/\bsqc\b/.test(forms[1500]), `at 1500 px the chip shows: ${forms[1500]}`);
 	assert.deepEqual(r.errors, []);
 });

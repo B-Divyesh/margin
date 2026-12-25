@@ -92,7 +92,7 @@ export function init(app) {
 			if (k.why?.length) { const why = el('ul', 'cx-why'); for (const r of k.why) why.append(el('li', '', r)); li.append(why); }
 			const acts = el('div', 'cx-acts');
 			if (k.role === 'primary' && C.st?.trusted === false) {
-				acts.append(btn('chip cx-trust', 'Show its changes', 'Lets Margin run git status here, with the programs its .git/config names switched off. Kept for this folder.', () => trustRoot(k.root)));
+				acts.append(btn('chip cx-trust', 'Show its changes', 'Lets Margin run git status here, with its fsmonitor, hooks, filter drivers and fetching switched off. Kept for this folder.', () => trustRoot(k.root)));
 				acts.append(el('span', 'cx-mute', 'Changes are not read: outside your project roots.'));
 			}
 			if (k.root && k.role !== 'primary') {
