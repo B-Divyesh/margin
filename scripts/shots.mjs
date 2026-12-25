@@ -94,7 +94,9 @@ for (const [w, h] of sizes) {
 		await r.page.close();
 	}
 
-	r = await open(path.join(FIXTURES, 'sample.html'));
+	// The shell takes its scheme from the page (followScheme() in app.js): sample.html is white and would set it light,
+	// so the dark pass reads a Markdown page, which follows the scheme.
+	r = await open(path.join(FIXTURES, process.env.SHOTS_DARK ? 'lesson.md' : 'sample.html'));
 	await step('reading', async () => { await sleep(500); });
 	await step('question-typed', async () => { await r.click('p', 2); await r.page.keyboard.press('/'); await r.page.keyboard.type('why is this so?', { delay: 2 }); });
 	await step('note-written', async () => { await r.page.keyboard.press('Enter'); await r.page.waitForFunction(() => (window.__margin.turnsDone || 0) > 0, { timeout: 20e3 }); await r.ev(() => document.activeElement.blur()); await sleep(400); });
