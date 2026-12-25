@@ -917,6 +917,20 @@ test('Settings has a name; Esc and Cancel change nothing, Done saves', async () 
 	await r.page.click('#set-done');
 	await r.page.waitForFunction(() => !document.getElementById('settings-dlg').open);
 	assert.equal((await effort()).now, was);
+	// in a quarter tile the dialog is taller than the window and scrolls; Done and Cancel stay in view at its foot
+	await size(944, 504);
+	await r.page.keyboard.press(',');
+	await r.page.waitForFunction(() => document.getElementById('settings-dlg').open);
+	const foot = () => r.ev(() => { const d = document.getElementById('settings-dlg'), b = document.getElementById('set-done').getBoundingClientRect(), q = d.getBoundingClientRect();
+		return { scrolls: d.scrollHeight - d.clientHeight, inside: b.top >= q.top && b.bottom <= q.bottom + 0.5, hit: document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2)?.id }; });
+	const f = await foot();
+	assert.ok(f.scrolls > 0, `at 944 x 504 the dialog scrolls (by ${f.scrolls} px)`);
+	assert.deepEqual([f.inside, f.hit], [true, 'set-done'], 'Done is in view and on top before any scrolling');
+	await r.ev(() => { const d = document.getElementById('settings-dlg'); d.scrollTop = d.scrollHeight / 2; });
+	assert.deepEqual(await foot().then(g => [g.inside, g.hit]), [true, 'set-done'], 'and halfway down');
+	await r.page.keyboard.press('Escape');
+	await r.page.waitForFunction(() => !document.getElementById('settings-dlg').open);
+	await size(1280, 800);
 });
 
 test('the shell takes the brightness of the document it frames, not of the system', async () => {
